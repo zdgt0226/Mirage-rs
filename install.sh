@@ -201,18 +201,22 @@ url_decode() {
 # 注: 不支持带 [] 的 IPv6 主机 (regex 限制), 这种情况手动模式输入。
 # Brutal 是服务端单边加速 (下行发送侧), 客户端无需感知, 不进节点串。
 build_node_uri() {
-    local pwd=$1 host=$2 port=$3 sni=$4
-    local epwd esni
+    local pwd=$1 host=$2 port=$3 sni=$4 pfs=${5:-}
+    local epwd esni base
     epwd=$(url_encode "$pwd")
     esni=$(url_encode "$sni")
-    echo "mirage://${epwd}@${host}:${port}?sni=${esni}"
+    base="mirage://${epwd}@${host}:${port}?sni=${esni}"
+    case "${pfs,,}" in
+        1|true|yes|on) echo "${base}&pfs=1" ;;
+        *)             echo "$base" ;;
+    esac
 }
 
 # 解析 URI 写入全局 NODE_*。成功返回 0, 失败返回 1。
 parse_node_uri() {
-    local uri=$1
-    NODE_PWD=""; NODE_HOST=""; NODE_PORT=""; NODE_SNI=""
-    if [[ ! "$uri" =~ ^mirage://([^@]+)@([^:/?]+):([0-9]+)(\?(.*))?$ ]]; then
+    local uri="${1%%#*}"
+    NODE_PWD=""; NODE_HOST=""; NODE_PORT=""; NODE_SNI=""; NODE_PFS=""
+    if [[ ! "$uri" =~ ^mirage://([^@]+)@([^:/?]+):([0-9]+)/?(\?(.*))?$ ]]; then
         return 1
     fi
     NODE_PWD=$(url_decode "${BASH_REMATCH[1]}")
@@ -225,8 +229,14 @@ parse_node_uri() {
     fi
     for p in "${pairs[@]}"; do
         local k="${p%%=*}" v="${p#*=}"
-        case "$k" in
+        case "${k,,}" in
             sni)    NODE_SNI=$(url_decode "$v") ;;
+            pfs)
+                case "${v,,}" in
+                    1|true|yes|on) NODE_PFS="1" ;;
+                    0|false|no|off) NODE_PFS="" ;;
+                esac
+                ;;
         esac
     done
     [[ -n "$NODE_PWD" && -n "$NODE_HOST" && -n "$NODE_PORT" && -n "$NODE_SNI" ]]
@@ -866,7 +876,7 @@ try:
 except Exception:
     pass'
     else
-        grep -oE "\"$key\"[[:space:]]*:[[:space:]]*(\"[^\"]*\"|[0-9]+)" "$file" | head -1 \
+        grep -oE "\"$key\"[[:space:]]*:[[:space:]]*(\"[^\"]*\"|[0-9]+|true|false)" "$file" | head -1 \
             | sed -E "s/\"$key\"[[:space:]]*:[[:space:]]*//; s/^\"//; s/\"$//"
     fi
 }
@@ -1226,15 +1236,18 @@ show_server_node() {
     [[ -f "$export_file" ]] && node_uri=$(cat "$export_file")
 
     if [[ -f "$cfg" ]]; then
-        local port pwd sni brutal
+        local port pwd sni brutal pfs
         port=$(json_get "$cfg" port)
         pwd=$(json_get "$cfg" password)
         sni=$(json_get "$cfg" camouflage_host)
         brutal=$(json_get "$cfg" brutal_rate_mbps); [[ -n "$brutal" ]] || brutal=0
+        pfs=$(json_get "$cfg" pfs)
 
         echo "  监听端口:   $(_c 36 "${port:-?}")" >&2
         echo "  认证密码:   $(_c 36 "${pwd:-?}")" >&2
         echo "  伪装 SNI:   $(_c 36 "${sni:-?}")" >&2
+        [[ "${pfs,,}" == "true" || "$pfs" == "1" ]] && \
+            echo "  前向保密:   $(_c 32 "PFS 已开启")" >&2
         [[ "$brutal" =~ ^[0-9]+$ ]] && (( brutal > 0 )) && \
             echo "  Brutal:     $(_c 36 "${brutal} Mbps")" >&2
         echo >&2
@@ -1285,7 +1298,7 @@ except Exception:
             local ip host
             ip=$(detect_public_ip || true)
             host=$(ask "公网地址 (域名/IP, 用于生成节点串)" "$ip")
-            [[ -n "$host" ]] && node_uri=$(build_node_uri "$pwd" "$host" "$port" "$sni")
+            [[ -n "$host" ]] && node_uri=$(build_node_uri "$pwd" "$host" "$port" "$sni" "$pfs")
         fi
     fi
 
@@ -2594,8 +2607,9 @@ EOM
     \"upstream\": ${ss_up}"
 
     # 前向保密 (PFS): opt-in, 客户端必须同样开启。
-    local pfs_line=""
+    local pfs_line="" pfs_enabled=0
     if ask_yn "开启前向保密 PFS? (客户端须同样开启)" n; then
+        pfs_enabled=1
         pfs_line=",
     \"pfs\": true"
         info "已开启 PFS —— 客户端配置也必须设 \"pfs\": true, 否则连不上。"
@@ -2624,7 +2638,7 @@ EOF
     pub_host=$(ask "公网地址 (域名/IP, 用于生成客户端导入串; 留空跳过)" "$detected_ip")
     if [[ -n "$pub_host" ]]; then
         local node_uri
-        node_uri=$(build_node_uri "$pwd" "$pub_host" "$port" "$sni")
+        node_uri=$(build_node_uri "$pwd" "$pub_host" "$port" "$sni" "$pfs_enabled")
         echo "$node_uri" > "${ETC_DIR}/node-export.txt"
         chmod 600 "${ETC_DIR}/node-export.txt"
         section "客户端节点导入串"
@@ -2649,7 +2663,7 @@ config_lite_client() {
   仅 TCP: QUIC 会自动回落 TCP, 依赖 UDP 的应用不可用 (需要请用完整版)。
 EOM
     # 支持粘贴服务端导出的 mirage:// 串, 免得手抄密码/SNI 出错
-    local server server_port pwd sni local_node_default
+    local server server_port pwd sni pfs_default="n" local_node_default
     local_node_default=$(local_node_uri)
     if ask_yn "是否粘贴服务端的 mirage:// 节点串导入?" y; then
         local uri
@@ -2658,7 +2672,8 @@ EOM
             if parse_node_uri "$uri"; then
                 server="$NODE_HOST"; server_port="$NODE_PORT"
                 pwd="$NODE_PWD";     sni="$NODE_SNI"
-                ok "已解析: ${server}:${server_port} (SNI ${sni})"
+                [[ "$NODE_PFS" == "1" ]] && pfs_default="y"
+                ok "已解析: ${server}:${server_port} (SNI ${sni}${NODE_PFS:+, PFS})"
                 break
             fi
             warn "解析失败, 格式应为 mirage://<密码>@<host>:<port>?sni=<域名>"
@@ -2691,7 +2706,7 @@ EOM
 
     # 前向保密 (PFS): opt-in, 必须与服务端一致。
     local pfs_line=""
-    if ask_yn "开启前向保密 PFS? (须与服务端一致)" n; then
+    if ask_yn "开启前向保密 PFS? (须与服务端一致)" "$pfs_default"; then
         pfs_line=",
     \"pfs\": true"
         info "已开启 PFS —— 服务端配置也必须设 \"pfs\": true, 否则连不上。"
@@ -2870,8 +2885,9 @@ EOM
     fi
 
     # 前向保密 (PFS): opt-in, 两端必须一致。开则握手做一次性 X25519 ECDH, 口令泄露也解不了已录流量。
-    local pfs_line=""
+    local pfs_line="" pfs_enabled=0
     if ask_yn "开启前向保密 PFS? (客户端须同样开启)" n; then
+        pfs_enabled=1
         pfs_line=",
             \"pfs\": true"
         info "已开启 PFS —— 客户端配置也必须设 \"pfs\": true, 否则连不上。"
@@ -2942,7 +2958,7 @@ EOF
         echo "      mirage://<密码>@<host>:${port}?sni=${sni}" >&2
     else
         local node_uri
-        node_uri=$(build_node_uri "$pwd" "$pub_host" "$port" "$sni")
+        node_uri=$(build_node_uri "$pwd" "$pub_host" "$port" "$sni" "$pfs_enabled")
         echo "$node_uri" > "${ETC_DIR}/node-export.txt"
         chmod 600 "${ETC_DIR}/node-export.txt"
 
@@ -3038,7 +3054,7 @@ client_import_additional_nodes() {
 config_client() {
     title "配置 Mirage-rs 客户端"
 
-    local srv_host srv_port pwd sni
+    local srv_host srv_port pwd sni pfs_default="n"
 
     # ── 节点导入: 优先粘贴 URI ──
     local local_node_default
@@ -3062,7 +3078,8 @@ config_client() {
                 srv_port="$NODE_PORT"
                 pwd="$NODE_PWD"
                 sni="$NODE_SNI"
-                ok "节点导入成功: ${srv_host}:${srv_port} (sni=${sni})"
+                [[ "$NODE_PFS" == "1" ]] && pfs_default="y"
+                ok "节点导入成功: ${srv_host}:${srv_port} (sni=${sni}${NODE_PFS:+, PFS})"
                 break
             fi
             warn "节点串格式无效. 期望: mirage://<密码>@<host>:<port>?sni=<域名>"
@@ -3284,7 +3301,7 @@ config_client() {
 
     # 前向保密 (PFS): opt-in, 必须与服务端一致 (服务端开了这里也得开, 否则连不上)。
     local pfs_line=""
-    if ask_yn "开启前向保密 PFS? (须与服务端一致)" n; then
+    if ask_yn "开启前向保密 PFS? (须与服务端一致)" "$pfs_default"; then
         pfs_line=",
             \"pfs\": true"
         info "已开启 PFS —— 服务端配置也必须设 \"pfs\": true, 否则连不上。"

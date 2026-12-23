@@ -14,6 +14,7 @@ pub struct NodeUri {
     pub host: String,
     pub port: u16,
     pub sni: String,
+    pub pfs: Option<bool>,
 }
 
 /// 百分号解码。`+` **不**当空格 —— 这是 URI 的 query 部分而非
@@ -52,6 +53,9 @@ impl NodeUri {
         let (pwd_enc, hostport_query) = rest
             .rsplit_once('@')
             .ok_or_else(|| anyhow!("missing '@' separator (format: mirage://password@host:port?sni=...)"))?;
+        let hostport_query = hostport_query
+            .split_once('#')
+            .map_or(hostport_query, |(before, _)| before);
 
         let (hostport, query) = match hostport_query.split_once('?') {
             Some((hp, q)) => (hp, q),
@@ -70,6 +74,7 @@ impl NodeUri {
                 .rsplit_once(':')
                 .ok_or_else(|| anyhow!("missing port (format: host:port)"))?
         };
+        let port_str = port_str.trim_end_matches('/');
         let port: u16 = port_str
             .parse()
             .map_err(|_| anyhow!("invalid port: `{port_str}`"))?;
@@ -78,10 +83,17 @@ impl NodeUri {
         }
 
         let mut sni = String::new();
+        let mut pfs = None;
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             if let Some((k, v)) = pair.split_once('=') {
                 if k == "sni" {
                     sni = percent_decode(v)?;
+                } else if k.eq_ignore_ascii_case("pfs") {
+                    match v.trim().to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" | "on" => pfs = Some(true),
+                        "0" | "false" | "no" | "off" => pfs = Some(false),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -97,7 +109,7 @@ impl NodeUri {
             return Err(anyhow!("missing sni parameter (camouflage domain, must match server)"));
         }
 
-        Ok(NodeUri { password, host: host.to_string(), port, sni })
+        Ok(NodeUri { password, host: host.to_string(), port, sni, pfs })
     }
 }
 
@@ -174,5 +186,26 @@ mod tests {
         // 未来新增参数不应让旧解析器炸掉
         let n = NodeUri::parse("mirage://p@h:1?sni=x.com&future=1").unwrap();
         assert_eq!(n.sni, "x.com");
+        assert_eq!(n.pfs, None);
+    }
+
+    #[test]
+    fn parses_pfs_query_param_and_strips_fragment() {
+        for v in ["1", "true", "TRUE", "yes", "on"] {
+            let uri = format!("mirage://p@203.0.113.1:443?sni=example.com&pfs={v}");
+            let n = NodeUri::parse(&uri).unwrap();
+            assert_eq!(n.pfs, Some(true), "pfs={v} 应解析为 Some(true)");
+        }
+        for v in ["0", "false", "FALSE", "no", "off"] {
+            let uri = format!("mirage://p@203.0.113.1:443?sni=example.com&pfs={v}");
+            let n = NodeUri::parse(&uri).unwrap();
+            assert_eq!(n.pfs, Some(false), "pfs={v} 应解析为 Some(false)");
+        }
+        let n = NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com&PFS=1#MyNode").unwrap();
+        assert_eq!(n.sni, "example.com");
+        assert_eq!(n.pfs, Some(true));
+        let n_plain = NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com#Tag").unwrap();
+        assert_eq!(n_plain.sni, "example.com");
+        assert_eq!(n_plain.pfs, None);
     }
 }

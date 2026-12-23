@@ -177,21 +177,38 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
-/// 构造 mirage:// 节点链接
+/// 构造 mirage:// 节点链接 (默认不含 pfs)
+#[cfg(test)]
 pub fn build_mirage_node_uri(host: &str, port: u16, password: &str, camouflage_host: &str) -> String {
+    build_mirage_node_uri_with_pfs(host, port, password, camouflage_host, false)
+}
+
+/// 构造 mirage:// 节点链接 (可选附加 `&pfs=1`)
+pub fn build_mirage_node_uri_with_pfs(
+    host: &str,
+    port: u16,
+    password: &str,
+    camouflage_host: &str,
+    pfs: bool,
+) -> String {
     let host_part = if host.contains(':') && !host.starts_with('[') {
         format!("[{}]", host)
     } else {
         host.to_string()
     };
     let scheme = "mirage://";
-    format!(
+    let base = format!(
         "{scheme}{}@{}:{}?sni={}",
         url_encode(password),
         host_part,
         port,
         url_encode(camouflage_host)
-    )
+    );
+    if pfs {
+        format!("{base}&pfs=1")
+    } else {
+        base
+    }
 }
 
 // ============================================================================
@@ -346,7 +363,7 @@ pub fn add_mirage_outbound_from_uri(
 
     let node = mirage_rs::node_uri::NodeUri::parse(uri).map_err(|e| format!("URI 解析失败: {e}"))?;
 
-    let node_json = serde_json::json!({
+    let mut node_json = serde_json::json!({
         "type": "mirage",
         "tag": tag,
         "server": node.host,
@@ -354,6 +371,9 @@ pub fn add_mirage_outbound_from_uri(
         "password": node.password,
         "camouflage_host": node.sni
     });
+    if node.pfs == Some(true) {
+        node_json["pfs"] = serde_json::Value::Bool(true);
+    }
 
     if root.get("outbounds").is_none() {
         root["outbounds"] = serde_json::json!([]);
@@ -1972,11 +1992,9 @@ pub async fn run_interactive_session<R: BufRead, W: Write, E: CommandExecutor>(
                 let main_pwd = ib.get("password").and_then(|p| p.as_str()).unwrap_or("");
                 let users = list_inbound_users(&root, &tag).unwrap_or_default();
 
-                // mirage:// 只含 口令/host/port/sni 四项; 两端须同设的参数无法随链接下发, 需提示客户端手动配置。
+                let pfs = ib.get("pfs").and_then(|v| v.as_bool()).unwrap_or(false);
+                // mirage:// 携带 口令/host/port/sni 与可选 pfs=1; 其余两端须同设的参数无法随链接下发, 需提示客户端手动配置。
                 let mut extra = Vec::new();
-                if ib.get("pfs").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    extra.push("pfs: true".to_string());
-                }
                 if ib.get("transport").and_then(|v| v.as_str()) == Some("quic") {
                     extra.push("transport: \"quic\" + quic_pin (服务端运行 `mirage-rs quic-pin -c <配置>` 获取)".to_string());
                 }
@@ -1994,7 +2012,7 @@ pub async fn run_interactive_session<R: BufRead, W: Write, E: CommandExecutor>(
                     }
                 }
                 if !main_pwd.is_empty() {
-                    let uri = build_mirage_node_uri(&pub_host, port, main_pwd, sni);
+                    let uri = build_mirage_node_uri_with_pfs(&pub_host, port, main_pwd, sni, pfs);
                     writeln!(writer, "主凭据节点链接:").map_err(|e| e.to_string())?;
                     writeln!(writer, "  {uri}").map_err(|e| e.to_string())?;
                 }
@@ -2004,7 +2022,7 @@ pub async fn run_interactive_session<R: BufRead, W: Write, E: CommandExecutor>(
                     let u_obj = ib.get("users").and_then(|arr| arr.as_array()).and_then(|a| a.iter().find(|x| x.get("name").and_then(|n| n.as_str()) == Some(&u.name)));
                     if let Some(user_val) = u_obj {
                         let pwd = user_val.get("password").and_then(|p| p.as_str()).unwrap_or("");
-                        let uri = build_mirage_node_uri(&pub_host, port, pwd, sni);
+                        let uri = build_mirage_node_uri_with_pfs(&pub_host, port, pwd, sni, pfs);
                         writeln!(writer, "用户 `{}` 节点链接:", u.name).map_err(|e| e.to_string())?;
                         writeln!(writer, "  {uri}").map_err(|e| e.to_string())?;
                     }
@@ -2246,6 +2264,14 @@ mod tests {
         assert_eq!(n.port, 443);
         assert_eq!(n.password, "p@ss word/+");
         assert_eq!(n.sni, "www.example.com");
+        assert_eq!(n.pfs, None);
+        let pfs_uri = build_mirage_node_uri_with_pfs("203.0.113.10", 443, "p@ss", "www.example.com", true);
+        assert!(pfs_uri.ends_with("&pfs=1"));
+        let np = mirage_rs::node_uri::NodeUri::parse(&format!("{pfs_uri}#MyTag")).expect("parse pfs");
+        assert_eq!(np.pfs, Some(true));
+        let mut root = json!({ "outbounds": [] });
+        add_mirage_outbound_from_uri(&mut root, &pfs_uri, "n-pfs", None).expect("add pfs uri");
+        assert_eq!(root["outbounds"][0]["pfs"], json!(true));
         let v6 = build_mirage_node_uri("2001:db8::1", 8443, "pw", "www.example.com");
         let n6 = mirage_rs::node_uri::NodeUri::parse(&v6).expect("parse v6");
         assert_eq!(n6.host, "2001:db8::1");

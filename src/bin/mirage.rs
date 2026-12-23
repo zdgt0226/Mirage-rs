@@ -495,14 +495,18 @@ fn adjust_groups_interactive(root: &mut serde_json::Value, new_tags: &[String]) 
 
 /// 由 NodeUri 构造一个 mirage 出站 JSON。import / subscribe 共用。
 fn mirage_outbound_json(tag: &str, node: &mirage_rs::node_uri::NodeUri) -> serde_json::Value {
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "type": "mirage",
         "tag": tag,
         "server": node.host,
         "server_port": node.port,
         "password": node.password,
         "camouflage_host": node.sni,
-    })
+    });
+    if node.pfs == Some(true) {
+        obj["pfs"] = serde_json::Value::Bool(true);
+    }
+    obj
 }
 
 /// 原子写回配置: 先备份 `<path>.bak`, 再写 `<path>.tmp` + rename (中途失败不留半截)。

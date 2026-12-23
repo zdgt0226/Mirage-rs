@@ -661,9 +661,63 @@ pub async fn read_server_handshake<R: tokio::io::AsyncRead + Unpin>(stream: &mut
     })
 }
 
+/// 隧道 TCP 写端未确认超时 (毫秒): Linux/Android 在发送缓冲非空时 SO_KEEPALIVE
+/// 会停止触发, 半开连接(如 NAT 静默掉表/网络切换)可能卡死到 tcp_retries2 (13-30min)。
+/// 设 12s TCP_USER_TIMEOUT 让内核及时以 ETIMEDOUT 失败, 由上层快速切新隧道重试。
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) const TUNNEL_TCP_USER_TIMEOUT_MS: u32 = 12_000;
+
+/// 为上游隧道 TCP socket 设置 TCP KeepAlive (15s/5s/3次) 与 TCP_USER_TIMEOUT (12s),
+/// 防止空闲半开或发送未确认连接长时间挂死。
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn apply_tunnel_tcp_timeouts(fd: std::os::unix::io::RawFd) {
+    unsafe {
+        let on: libc::c_int = 1;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            &on as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let idle: libc::c_int = 15;
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            &idle as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let intvl: libc::c_int = 5;
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            &intvl as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let cnt: libc::c_int = 3;
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            &cnt as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let user_timeout: libc::c_uint = TUNNEL_TCP_USER_TIMEOUT_MS;
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            &user_timeout as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        );
+    }
+}
+
 /// [弹性预热连接池 (WarmPool)]
 /// Mirage 的核心性能组件，用于零延迟转发。
-/// 
+///
 /// 工作原理：
 /// 1. 后台异步维护一个处于 TLS 握手完毕状态的空闲隧道队列。
 /// 2. 客户端请求到达时，直接从池中取出一个已经建好握手的 Tunnel。
@@ -1282,6 +1336,8 @@ impl WarmPool {
             crate::proxy::brutal::apply_brutal(fd, current_rate);
         }
         stream.set_nodelay(true)?; // 关 Nagle, 降首包延迟
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        apply_tunnel_tcp_timeouts(fd);
 
         let (mut read_half, mut write_half) = stream.into_split();
         let hs = Self::do_fake_tls(&mut read_half, &mut write_half, cfg).await?;
@@ -1411,9 +1467,10 @@ impl WarmPool {
                 // 先获取通知句柄（关键：避免检查队列为空和发生通知之间的竞态条件 Race Condition）
                 let notified = self.notify.notified();
 
-                // pop 后立即释放 queue 锁, 别把它持有到整个 if-let body ——
-                // 否则 is_stale() 探测 (syscall) + tokio::spawn 期间都占着锁, 串行化其它 pool.get()。
-                let popped = self.queue.lock().await.pop_front();
+                // LIFO (pop_back): 优先派发最新鲜 (最近入队) 的隧道。队列最老一条已接近
+                // max_age 过期边缘, 易被 NAT/防火墙静默掉表; 新隧道预期寿命更长, 老隧道留给
+                // sweeper 按 max_age 回收。pop 后立即释放 queue 锁, 避免跨 syscall/spawn 串行化。
+                let popped = self.queue.lock().await.pop_back();
                 if let Some(tunnel) = popped {
                     if tunnel.created_at.elapsed().as_secs() > tunnel.max_age_sec {
                         tracing::debug!("Tunnel reached max age ({}s), gracefully closing",
@@ -2277,5 +2334,61 @@ mod backoff_tests {
     async fn test_new_warm_pool_is_not_idle() {
         let pool = WarmPool::new(test_pool_config(), test_brutal_state());
         assert!(!pool.is_idle());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn tunnel_tcp_user_timeout_applied_to_real_socket() {
+        use std::os::unix::io::AsRawFd;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let fd = stream.as_raw_fd();
+        apply_tunnel_tcp_timeouts(fd);
+
+        let mut val: libc::c_uint = 0;
+        let mut len = std::mem::size_of::<libc::c_uint>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                &mut val as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt(TCP_USER_TIMEOUT) 应成功");
+        assert_eq!(val, TUNNEL_TCP_USER_TIMEOUT_MS);
+    }
+
+    #[tokio::test]
+    async fn warm_pool_dispatches_freshest_tunnel_lifo() {
+        let pool = WarmPool::new(test_pool_config(), test_brutal_state());
+        let make_tunnel = |age_secs: u64| {
+            let (a, _b) = tokio::io::duplex(64);
+            let (rh, wh) = tokio::io::split(a);
+            let (reader, writer) = create_crypto_pair(
+                TunnelRead::Boxed(Box::new(rh)),
+                TunnelWrite::Boxed(Box::new(wh)),
+                "pw",
+                &[1u8; 32],
+                &[2u8; 32],
+                true,
+            );
+            let mut t = Tunnel::new(reader, writer);
+            t.created_at = std::time::Instant::now() - Duration::from_secs(age_secs);
+            t.max_age_sec = 60;
+            t
+        };
+        {
+            let mut q = pool.queue.lock().await;
+            q.push_back(make_tunnel(20)); // 最老
+            q.push_back(make_tunnel(1));  // 最新
+        }
+        let got = pool.get().await.expect("应成功取出隧道");
+        assert!(
+            got.created_at.elapsed() < Duration::from_secs(10),
+            "LIFO 应优先派发最新隧道而非 20s 老隧道"
+        );
     }
 }
