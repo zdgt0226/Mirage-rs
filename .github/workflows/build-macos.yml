@@ -73,10 +73,11 @@ jobs:
           MAKE_DMG: "1"
         run: bash apple/scripts/build-macos.sh
 
-      - name: Verify Mach-O architectures
+      - name: Verify Mach-O architectures & code signature
         run: |
           lipo -info apple/build/out/Mirage.app/Contents/MacOS/Mirage
           lipo -info apple/build/out/Mirage.app/Contents/Helpers/mirage-tun-helper
+          codesign --verify --deep --strict apple/build/out/Mirage.app
 
       - name: Run MirageMacTests (native runner arch)
         if: (inputs.arch_mode || 'universal') != 'x86_64'

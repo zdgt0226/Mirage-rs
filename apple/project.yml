@@ -74,6 +74,12 @@ targets:
             if [ -f "$cand" ]; then
               cp -f "$cand" "${HELPER_DST}/mirage-tun-helper"
               chmod 755 "${HELPER_DST}/mirage-tun-helper"
+              # Sign nested helper inside-out before Xcode signs the outer Mirage.app bundle.
+              SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:-}"
+              if [ -z "$SIGN_ID" ]; then
+                SIGN_ID="${CODE_SIGN_IDENTITY:--}"
+              fi
+              /usr/bin/codesign --force --sign "$SIGN_ID" -o runtime --timestamp=none "${HELPER_DST}/mirage-tun-helper"
               exit 0
             fi
           done
