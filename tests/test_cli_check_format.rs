@@ -6,13 +6,9 @@
 use std::io::Write;
 use std::process::Command;
 
-/// 被测二进制路径 (与本集成测试同一 profile)。
+/// 被测二进制路径 (由 Cargo 注入, 兼容新版 build-dir 布局)。
 fn bin() -> std::path::PathBuf {
-    let mut p = std::env::current_exe().unwrap();
-    p.pop(); // deps/
-    p.pop(); // debug/ or release/
-    p.push("mirage");
-    p
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_mirage"))
 }
 
 fn write_tmp(name: &str, content: &str) -> std::path::PathBuf {

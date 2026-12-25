@@ -39,8 +39,13 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
 build_rust_target() {
     local target="$1"
-    echo "    -> cargo build -p mirage-apple ($target / $RUST_PROFILE)"
-    cargo build -p mirage-apple --lib --bin mirage-tun-helper "${CARGO_PROFILE_ARGS[@]}" --target "$target"
+    echo "    -> cargo build mirage-apple ($target / $RUST_PROFILE)"
+    cargo build \
+        --manifest-path "$REPO_ROOT/crates/mirage-apple/Cargo.toml" \
+        --target-dir "$REPO_ROOT/target" \
+        --lib --bin mirage-tun-helper \
+        "${CARGO_PROFILE_ARGS[@]}" \
+        --target "$target"
 }
 
 echo "[1/4] Building Rust libmirage_apple.a & mirage-tun-helper (ARCH_MODE=$ARCH_MODE, $RUST_PROFILE)..."

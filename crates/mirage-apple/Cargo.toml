@@ -5,6 +5,10 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Embedded Mirage-rs static library and C ABI bridge for macOS / Apple clients"
 
+# Standalone workspace so root Cargo.toml stays single-package (avoiding CI workspace
+# conflicts when nested checkouts like mirage-android/ exist under the repo root).
+[workspace]
+
 [lib]
 name = "mirage_apple"
 crate-type = ["staticlib", "rlib"]

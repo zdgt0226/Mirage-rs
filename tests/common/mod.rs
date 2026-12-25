@@ -89,8 +89,11 @@ impl Drop for TempTestDir {
     }
 }
 
-/// 获取 mirage 编译产物路径。
+/// 获取 mirage 编译产物路径 (优先 CARGO_BIN_EXE_mirage 以兼容新版 Cargo build-dir 布局)。
 pub fn mirage_bin() -> PathBuf {
+    if let Some(p) = option_env!("CARGO_BIN_EXE_mirage") {
+        return PathBuf::from(p);
+    }
     let mut p = std::env::current_exe().unwrap();
     p.pop();
     p.pop();

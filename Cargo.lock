@@ -1602,22 +1602,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mirage-apple"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "ipnet",
- "libc",
- "mirage-rs",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "mirage-rs"
 version = "0.17.12"
 dependencies = [

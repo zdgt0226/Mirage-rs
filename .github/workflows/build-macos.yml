@@ -46,8 +46,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Homebrew tools (Bash 5 + XcodeGen)
+        run: brew install bash xcodegen
+
       - name: Security endpoint gate
-        run: bash scripts/check-no-real-endpoints.sh
+        run: |
+          BASH_BIN="$(brew --prefix)/bin/bash"
+          "$BASH_BIN" scripts/check-no-real-endpoints.sh
 
       - name: Setup Rust toolchain (arm64 + x86_64)
         uses: dtolnay/rust-toolchain@stable
@@ -57,12 +62,9 @@ jobs:
 
       - name: Verify mirage-apple Rust fmt, clippy & tests
         run: |
-          cargo fmt -p mirage-apple --check
-          cargo clippy -p mirage-apple --no-deps --all-targets -- -D warnings
-          cargo test -p mirage-apple -- --test-threads=1
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
+          cargo fmt --manifest-path crates/mirage-apple/Cargo.toml --check
+          cargo clippy --manifest-path crates/mirage-apple/Cargo.toml --no-deps --all-targets -- -D warnings
+          cargo test --manifest-path crates/mirage-apple/Cargo.toml -- --test-threads=1
 
       - name: Build Mirage.app & DMG
         env:

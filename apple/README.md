@@ -48,7 +48,7 @@ xattr -dr com.apple.quarantine /Applications/Mirage.app
 ## Unit Tests
 Run Rust core tests on Linux or macOS:
 ```bash
-cargo test -p mirage-apple -- --test-threads=1
+cargo test --manifest-path crates/mirage-apple/Cargo.toml -- --test-threads=1
 ```
 Run Swift model & Click-to-Rule tests on macOS:
 ```bash
