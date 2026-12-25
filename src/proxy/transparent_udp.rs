@@ -13,13 +13,17 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
-use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::io::{FromRawFd, IntoRawFd};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+#[cfg(target_os = "linux")]
 use nix::sys::socket::{
     bind, getsockopt, recvmsg, setsockopt, socket, sockopt, AddressFamily, ControlMessageOwned,
     MsgFlags, SockFlag, SockType, SockaddrIn,
@@ -45,6 +49,7 @@ const UDP_BUF: usize = 65536;
 /// 主收包 socket 的内核接收缓冲。全部 LAN UDP 汇入这一个 socket, 默认 rmem (~208KB)
 /// 只够缓冲约 200 个包: 收包循环一次调度延迟就溢出 (`UdpRcvbufErrors`)。实测 2000 并发
 /// 流时该 socket 丢包由上千降到 0 (docs/real-machine-verification.md D1)。
+#[cfg(target_os = "linux")]
 const MAIN_RCVBUF: usize = 4 * 1024 * 1024;
 // uplink 机会式合帧上限: 一次 send_data 前把此刻已排队的 UDP 数据报榨干打包, 直到累计
 // 超过此阈值。拉大/打散 TLS 记录尺寸 (对抗"UDP-over-TCP 记录众数卡在 ~MTU"的长度指纹),
@@ -177,6 +182,7 @@ impl Drop for FlowGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn new_dgram_fd() -> anyhow::Result<OwnedFd> {
     Ok(socket(
         AddressFamily::Inet,
@@ -187,6 +193,7 @@ fn new_dgram_fd() -> anyhow::Result<OwnedFd> {
 }
 
 /// 主收包 socket: 透明 + 记录原始目的地.
+#[cfg(target_os = "linux")]
 fn build_main_socket(bind_addr: SocketAddrV4) -> anyhow::Result<UdpSocket> {
     let fd = new_dgram_fd()?;
     setsockopt(&fd, sockopt::ReuseAddr, &true)?;
@@ -207,7 +214,15 @@ fn build_main_socket(bind_addr: SocketAddrV4) -> anyhow::Result<UdpSocket> {
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn build_main_socket(_bind_addr: SocketAddrV4) -> anyhow::Result<UdpSocket> {
+    Err(anyhow::anyhow!(
+        "transparent UDP proxy (TPROXY) is only supported on Linux"
+    ))
+}
+
 /// 回包 socket: 绑定到 fake-IP:port (非本地地址, 需 FREEBIND), 透明发源.
+#[cfg(target_os = "linux")]
 fn build_reply_socket(orig_dst: SocketAddrV4) -> anyhow::Result<UdpSocket> {
     let fd = new_dgram_fd()?;
     setsockopt(&fd, sockopt::ReuseAddr, &true)?;
@@ -219,7 +234,15 @@ fn build_reply_socket(orig_dst: SocketAddrV4) -> anyhow::Result<UdpSocket> {
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn build_reply_socket(_orig_dst: SocketAddrV4) -> anyhow::Result<UdpSocket> {
+    Err(anyhow::anyhow!(
+        "transparent UDP proxy (TPROXY) is only supported on Linux"
+    ))
+}
+
 /// recvmsg 一次, 取 (字节数, 客户端源, 原始目的 fake-IP:port).
+#[cfg(target_os = "linux")]
 fn recv_with_origdst(fd: RawFd, buf: &mut [u8]) -> nix::Result<(usize, SocketAddrV4, SocketAddrV4)> {
     let mut iov = [std::io::IoSliceMut::new(buf)];
     let mut cmsg = nix::cmsg_space!(libc::sockaddr_in);
@@ -237,6 +260,14 @@ fn recv_with_origdst(fd: RawFd, buf: &mut [u8]) -> nix::Result<(usize, SocketAdd
         }
     }
     Ok((msg.bytes, client, orig.ok_or(nix::errno::Errno::ENOMSG)?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn recv_with_origdst(
+    _fd: RawFd,
+    _buf: &mut [u8],
+) -> nix::Result<(usize, SocketAddrV4, SocketAddrV4)> {
+    Err(nix::errno::Errno::ENOSYS)
 }
 
 fn nix_to_io(e: nix::errno::Errno) -> std::io::Error {

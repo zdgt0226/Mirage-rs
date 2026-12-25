@@ -7,7 +7,7 @@ on:
       - "apple/**"
       - "crates/mirage-apple/**"
       - "src/monitor.rs"
-      - "src/proxy/proc_lookup.rs"
+      - "src/proxy/**"
       - "src/router/**"
       - ".github/workflows/build-macos.yml"
   pull_request:
@@ -16,7 +16,7 @@ on:
       - "apple/**"
       - "crates/mirage-apple/**"
       - "src/monitor.rs"
-      - "src/proxy/proc_lookup.rs"
+      - "src/proxy/**"
       - "src/router/**"
       - ".github/workflows/build-macos.yml"
   workflow_dispatch:

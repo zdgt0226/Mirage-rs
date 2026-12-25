@@ -297,6 +297,7 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
     let mut gui_listen = "127.0.0.1:9090".to_string();
     let mut gui_token: Option<String> = None;
     let mut stats_persist_path: Option<String> = None;
+    #[cfg(feature = "gui")]
     let mut gui_cors_origins: Vec<String> = Vec::new();
 
     if let Ok(content) = std::fs::read_to_string(config_path) {
@@ -338,7 +339,10 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
                 gui_listen = gui.listen;
                 gui_token = gui.token;
                 stats_persist_path = gui.stats_persist_path;
-                gui_cors_origins = gui.cors_origins;
+                #[cfg(feature = "gui")]
+                {
+                    gui_cors_origins = gui.cors_origins;
+                }
             }
             // 统计持久化: 启动即加载 (在流量累积前), 再挂 60s 周期落盘任务。退出落盘见 shutdown。
             if let Some(path) = stats_persist_path.clone() {

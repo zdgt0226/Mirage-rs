@@ -17,14 +17,24 @@
 //! Byte accounting: 每次 splice→dst 成功后 counter(m) 立即更新 GLOBAL_UP/DOWN,
 //! 出错也保留 partial 已传输字节 (alpha.4 是函数末尾统一 add 会丢 partial).
 
+#[cfg(target_os = "linux")]
 use std::collections::VecDeque;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
 use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
 use tokio::io::Interest;
 use tokio::net::TcpStream;
+
+#[cfg(target_os = "linux")]
+mod linux_splice {
+use super::*;
 
 const PIPE_SIZE: usize = 256 * 1024;
 const SPLICE_FLAGS: libc::c_uint =
@@ -75,7 +85,7 @@ fn pipe_pool() -> &'static Mutex<VecDeque<Pipe>> {
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
 
-fn acquire_pipe() -> io::Result<Pipe> {
+pub(super) fn acquire_pipe() -> io::Result<Pipe> {
     if let Ok(mut pool) = pipe_pool().lock() {
         if let Some(pipe) = pool.pop_front() {
             POOL_HITS.fetch_add(1, Ordering::Relaxed);
@@ -86,7 +96,7 @@ fn acquire_pipe() -> io::Result<Pipe> {
     Pipe::new()
 }
 
-fn release_pipe(pipe: Pipe) {
+pub(super) fn release_pipe(pipe: Pipe) {
     if let Ok(mut pool) = pipe_pool().lock() {
         if pool.len() < POOL_CAPACITY {
             pool.push_back(pipe);
@@ -290,10 +300,28 @@ pub async fn splice_relay(local: TcpStream, target: TcpStream) -> io::Result<(u6
         e = watchdog_fut => Err(e),
     }
 }
+} // mod linux_splice
 
-#[cfg(test)]
+#[cfg(target_os = "linux")]
+pub use linux_splice::{pool_stats, splice_relay};
+
+#[cfg(not(target_os = "linux"))]
+pub fn pool_stats() -> (u64, u64, usize) {
+    (0, 0, 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn splice_relay(mut local: TcpStream, mut target: TcpStream) -> io::Result<(u64, u64)> {
+    let (up, down) = tokio::io::copy_bidirectional(&mut local, &mut target).await?;
+    crate::monitor::add_up(up);
+    crate::monitor::add_down(down);
+    Ok((up, down))
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{acquire_pipe, pool_stats, release_pipe, splice_relay};
+    use super::linux_splice::{acquire_pipe, release_pipe};
+    use super::{pool_stats, splice_relay};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 

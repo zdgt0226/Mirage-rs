@@ -14,17 +14,24 @@
 //! 当前 helper 只做静态 setsockopt; 客户端的动态速率调节 (基于 BPF RTT
 //! 反馈) 仍在 src/proxy/pool.rs 里独立维护.
 
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 // 自适应回落参数. 服务端默认启用 brutal, 但部分链路 (国内访问跨洲 CDN 等)
 // 实际丢包率高, brutal 死磕设定速率会引爆重传, 净吞吐反不如 BBR. 设计:
 // 每条 brutal-enabled 连接起一个 monitor task, 周期性读 TCP_INFO, 重传率
 // 超阈值 → setsockopt TCP_CONGESTION=bbr 切回, 让 kernel 自适应.
+#[cfg(target_os = "linux")]
 const MONITOR_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
 const MIN_SEGS_PER_WINDOW: u32 = 500;        // 不到 500 包不评估 (流量太少噪声大)
+#[cfg(target_os = "linux")]
 const RETRANS_THRESHOLD_PCT: f64 = 5.0;      // 单窗口 retrans 比 > 5% 判定不适合
+#[cfg(target_os = "linux")]
 const MAX_MONITOR_CHECKS: usize = 18;        // 3 分钟 (18 × 10s) 后停止监测
+#[cfg(target_os = "linux")]
 const STABLE_OK_CHECKS: usize = 6;           // 连续 6 个窗口正常即认定该链路稳定
 
 /// 仅在 LISTENER fd 上设 TCP_CONGESTION = "brutal", accept 出来的子 socket
@@ -33,6 +40,7 @@ const STABLE_OK_CHECKS: usize = 6;           // 连续 6 个窗口正常即认�
 /// 导致的吞吐塌方 (alpha.5/alpha.6 的根因, 跟 Python POC 实测对比发现).
 ///
 /// 必须在 bind 后, 第一次 accept 前调用一次.
+#[cfg(target_os = "linux")]
 pub fn set_brutal_on_listener(fd: i32) {
     static CC_WARNED: AtomicBool = AtomicBool::new(false);
     unsafe {
@@ -59,8 +67,12 @@ pub fn set_brutal_on_listener(fd: i32) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn set_brutal_on_listener(_fd: i32) {}
+
 /// tcp-brutal 内核模块版本 (getsockopt TCP_BRUTAL_VERSION=23302 → major<<16|minor<<8|patch)。
 /// 全局探测一次并缓存。返回 0 = 探测失败 / v1 模块无此 getsockopt (即无 groups 支持)。
+#[cfg(target_os = "linux")]
 fn brutal_module_version(fd: i32) -> u32 {
     static VER: AtomicU32 = AtomicU32::new(u32::MAX);
     const TCP_BRUTAL_VERSION: libc::c_int = 23302;
@@ -126,6 +138,7 @@ pub fn group_id_for(ip: std::net::IpAddr, rate_bytes_per_sec: u64) -> u64 {
 /// `group_id`: 非零且内核模块 ≥ 2.0 时, 把本连接并入该 group (同组共享一个总速率); 0 或
 /// v1 模块 → per-socket 速率 (老行为, 发 12B v1 struct)。服务端传 [`group_id_for`] 按客户端
 /// 分组; 客户端出站传 0。
+#[cfg(target_os = "linux")]
 pub fn set_brutal_rate(fd: i32, rate_bytes_per_sec: u64, group_id: u64) {
     static PARAMS_WARNED: AtomicBool = AtomicBool::new(false);
     unsafe {
@@ -174,6 +187,9 @@ pub fn set_brutal_rate(fd: i32, rate_bytes_per_sec: u64, group_id: u64) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn set_brutal_rate(_fd: i32, _rate_bytes_per_sec: u64, _group_id: u64) {}
+
 /// 给已建立的 TCP socket 应用 Brutal CC + 速率.
 ///
 /// `rate_bytes_per_sec` = config 里 `brutal_rate_mbps * 125_000`.
@@ -185,6 +201,7 @@ pub fn set_brutal_rate(fd: i32, rate_bytes_per_sec: u64, group_id: u64) {
 /// 避免中途从默认 CC 切换到 brutal 导致 kernel pacing 状态过渡问题.
 /// 本函数仅给客户端出站 (pool.rs) 用 — 客户端 outbound 是主动 connect,
 /// 没有可继承的 listener, 只能在 connect 后 apply.
+#[cfg(target_os = "linux")]
 pub fn apply_brutal(fd: i32, rate_bytes_per_sec: u64) {
     static CC_WARNED: AtomicBool = AtomicBool::new(false);
     static PARAMS_WARNED: AtomicBool = AtomicBool::new(false);
@@ -257,6 +274,9 @@ pub fn apply_brutal(fd: i32, rate_bytes_per_sec: u64) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn apply_brutal(_fd: i32, _rate_bytes_per_sec: u64) {}
+
 // ── 自适应回落 ──────────────────────────────────────────────────────
 
 // libc 0.2.186 的 tcp_info 只到 tcpi_total_retrans (2.6.27 时代字段).
@@ -264,6 +284,7 @@ pub fn apply_brutal(fd: i32, rate_bytes_per_sec: u64) {
 // 上游 include/uapi/linux/tcp.h, 是 append-only ABI 稳定). 不引新依赖.
 // kernel 返回长度小于本 struct 时尾部字段保留 0, 老内核场景下 segs_out=0
 // 自然就跳过判断 (MIN_SEGS_PER_WINDOW 检查兜底), 安全降级.
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct TcpInfoExt {
@@ -308,6 +329,7 @@ struct TcpInfoExt {
     segs_in: u32,
 }
 
+#[cfg(target_os = "linux")]
 fn get_tcp_info(fd: i32) -> std::io::Result<TcpInfoExt> {
     let mut info = TcpInfoExt::default();
     let mut len: libc::socklen_t = std::mem::size_of::<TcpInfoExt>() as _;
@@ -327,6 +349,7 @@ fn get_tcp_info(fd: i32) -> std::io::Result<TcpInfoExt> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn get_socket_cookie(fd: i32) -> std::io::Result<u64> {
     let mut cookie: u64 = 0;
     let mut len: libc::socklen_t = std::mem::size_of::<u64>() as _;
@@ -346,6 +369,7 @@ fn get_socket_cookie(fd: i32) -> std::io::Result<u64> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn switch_to_bbr(fd: i32) -> std::io::Result<()> {
     let bbr = b"bbr\0";
     let ret = unsafe {
@@ -371,6 +395,7 @@ fn switch_to_bbr(fd: i32) -> std::io::Result<()> {
 ///
 /// 连续 STABLE_OK_CHECKS 个窗口正常 (1 分钟) 或 MAX_MONITOR_CHECKS 次后停止,
 /// 避免长连接永远轮询.
+#[cfg(target_os = "linux")]
 pub fn spawn_fallback_monitor(fd: i32) {
     let initial_cookie = match get_socket_cookie(fd) {
         Ok(c) => c,
@@ -447,6 +472,9 @@ pub fn spawn_fallback_monitor(fd: i32) {
         }
     });
 }
+
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_fallback_monitor(_fd: i32) {}
 
 /// Brutal 动态调速决策 (P3.1): 从一次采样窗口的 TCP 指标算出新目标速率。
 ///

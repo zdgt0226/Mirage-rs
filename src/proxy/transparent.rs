@@ -27,6 +27,7 @@ fn build_transparent_listener(listen_addr: &str) -> anyhow::Result<TcpListener> 
     }
 }
 
+#[cfg(target_os = "linux")]
 fn build_transparent_listener_inner(listen_addr: &str) -> anyhow::Result<TcpListener> {
     use anyhow::Context;
     use nix::sys::socket::{
@@ -55,6 +56,11 @@ fn build_transparent_listener_inner(listen_addr: &str) -> anyhow::Result<TcpList
     let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd.into_raw_fd()) };
     std_listener.set_nonblocking(true)?;
     Ok(TcpListener::from_std(std_listener)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_transparent_listener_inner(_listen_addr: &str) -> anyhow::Result<TcpListener> {
+    Err(anyhow::anyhow!("IP_TRANSPARENT is only supported on Linux"))
 }
 
 /**
