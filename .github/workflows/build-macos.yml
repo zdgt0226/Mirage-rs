@@ -41,7 +41,7 @@ env:
 jobs:
   build-macos:
     name: macOS Client (${{ inputs.arch_mode || 'universal' }})
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

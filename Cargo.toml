@@ -111,6 +111,7 @@ tokio = { version = "1.52.3", features = ["test-util", "macros", "rt"] }
 [workspace]
 members = [".", "crates/mirage-apple"]
 default-members = ["."]
+exclude = ["mirage-android"]
 resolver = "2"
 
 # quinn-proto 本地补丁 (MAX_CHUNKS 1024 -> 8192, 高丢包大窗口不断连), 见 third_party/quinn-proto/MIRAGE-PATCH.md
