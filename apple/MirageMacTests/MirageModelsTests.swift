@@ -344,9 +344,10 @@ final class MirageModelsTests: XCTestCase {
         let globalMatches = CommandPaletteMatcher.filter(query: "global", items: items)
         XCTAssertEqual(globalMatches.map(\.id), ["node.hk", "mode.global"])
 
-        // Keyword match
+        // Keyword match ("ping" in action.check) outranks incidental fuzzy subsequence ("o[p]en sett[ing]s")
         let dnsMatches = CommandPaletteMatcher.filter(query: "ping", items: items)
-        XCTAssertEqual(dnsMatches.map(\.id), ["action.check"])
+        XCTAssertEqual(dnsMatches.first?.id, "action.check")
+        XCTAssertEqual(CommandPaletteMatcher.filter(query: "dns", items: items).map(\.id), ["action.check"])
 
         // Fuzzy subsequence match ("rcsc" -> "Run Connectivity Self-Check")
         let fuzzyMatches = CommandPaletteMatcher.filter(query: "rcsc", items: items)
