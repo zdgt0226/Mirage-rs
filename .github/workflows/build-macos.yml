@@ -1,0 +1,97 @@
+name: Build macOS Client
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - "apple/**"
+      - "crates/mirage-apple/**"
+      - "src/monitor.rs"
+      - "src/proxy/proc_lookup.rs"
+      - "src/router/**"
+      - ".github/workflows/build-macos.yml"
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "apple/**"
+      - "crates/mirage-apple/**"
+      - "src/monitor.rs"
+      - "src/proxy/proc_lookup.rs"
+      - "src/router/**"
+      - ".github/workflows/build-macos.yml"
+  workflow_dispatch:
+    inputs:
+      arch_mode:
+        description: "Target architecture (universal = arm64 + x86_64)"
+        required: false
+        default: "universal"
+        type: choice
+        options:
+          - universal
+          - x86_64
+          - arm64
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+
+jobs:
+  build-macos:
+    name: macOS Client (${{ inputs.arch_mode || 'universal' }})
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Security endpoint gate
+        run: bash scripts/check-no-real-endpoints.sh
+
+      - name: Setup Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          components: rustfmt,clippy
+
+      - name: Verify mirage-apple Rust fmt, clippy & tests
+        run: |
+          cargo fmt -p mirage-apple --check
+          cargo clippy -p mirage-apple --no-deps --all-targets -- -D warnings
+          cargo test -p mirage-apple -- --test-threads=1
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build Mirage.app & DMG
+        env:
+          ARCH_MODE: ${{ inputs.arch_mode || 'universal' }}
+          CONFIGURATION: Release
+          MAKE_DMG: "1"
+        run: bash apple/scripts/build-macos.sh
+
+      - name: Verify Mach-O architectures
+        run: |
+          lipo -info apple/build/out/Mirage.app/Contents/MacOS/Mirage
+          lipo -info apple/build/out/Mirage.app/Contents/Helpers/mirage-tun-helper
+
+      - name: Run MirageMacTests (native runner arch)
+        if: (inputs.arch_mode || 'universal') != 'x86_64'
+        run: |
+          xcodebuild test \
+            -project apple/MirageMac.xcodeproj \
+            -scheme MirageMac \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            CODE_SIGN_IDENTITY="-" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mirage-macos-${{ inputs.arch_mode || 'universal' }}
+          path: |
+            apple/build/out/Mirage-macos-*.dmg
+            apple/build/out/Mirage-macos-*.dmg.sha256
+          if-no-files-found: error

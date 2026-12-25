@@ -1286,10 +1286,18 @@ async fn relay_authenticated_quic_stream(
     let t0 = tokio::time::Instant::now();
     let last_active = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let any_eof = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut cancel_rx = _conn.cancel_rx();
+    let stop_tx_cancel = stop_tx.clone();
+    let cancel_task = tokio::spawn(async move {
+        if cancel_rx.wait_for(|&v| v).await.is_ok() {
+            let _ = stop_tx_cancel.send(true);
+        }
+    });
     let ((q_read, up_write, up_eof), (up_read, q_write, down_eof)) = tokio::join!(
         quic_pump(q_read, up_write, dev_buckets.clone(), session_auth.clone(), true, stop_tx.clone(), stop_rx.clone(), t0, last_active.clone(), any_eof.clone()),
         quic_pump(up_read, q_write, dev_buckets, session_auth, false, stop_tx, stop_rx, t0, last_active, any_eof),
     );
+    cancel_task.abort();
     // 异常结束 (流 RESET / 目标 RST / 超额 / 吊销 / 空闲): 未正常结束的方向以 RST 收尾, 别让 drop
     // 的隐式 finish / FIN 把截断伪装成完整结束 (quinn SendStream drop 会 finish)。已经 EOF 半关闭
     // 的方向不动 —— 它是完整的, reset/RST 反而会丢掉其未被确认的尾部。

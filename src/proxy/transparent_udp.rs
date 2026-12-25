@@ -572,6 +572,8 @@ async fn setup_flow(
     let _conn = crate::monitor::register(target_str, inbound_tag.to_string(), tag.clone(), "udp", None, Some(client.ip().to_string()), None);
     _conn.counter().up(first_payload.len() as u64);
     let conn_ctr = _conn.counter();
+    let mut cancel_rx = _conn.cancel_rx();
+    let conn_id = _conn.id();
 
     // 下行限速 (device_profiles rate_limit_kbps): 按 LAN 设备源 IP 取桶, policing (令牌不足丢包)。
     // 每流解析一次 (跨该 IP 全部流共享同一桶)。上行在主循环逐包 policing (见 start_transparent_udp)。
@@ -580,6 +582,7 @@ async fn setup_flow(
         .rate_limiter
         .buckets_for(std::net::IpAddr::V4(*client.ip()));
 
+    let flow_fut = async {
     match route {
         // ── Direct 腿: 本地解析 + 直发 UDP socket ──
         Route::Direct => {
@@ -951,6 +954,14 @@ async fn setup_flow(
                 _ = downlink => {},
             }
         }
+    }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|&v| v) => {
+            debug!("[TPROXY-UDP] conn #{} ({:?}) cancelled via monitor", conn_id, key);
+        }
+        _ = flow_fut => {}
     }
 
     // teardown (session 移除 + reply refs--) 由 FlowGuard::drop 保证执行。

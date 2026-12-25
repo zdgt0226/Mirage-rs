@@ -1,0 +1,106 @@
+name: MirageMac
+options:
+  bundleIdPrefix: com.mirage
+  deploymentTarget:
+    macOS: "13.0"
+  xcodeVersion: "15.0"
+  generateEmptyDirectories: false
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MACOSX_DEPLOYMENT_TARGET: "13.0"
+    ARCHS: "arm64 x86_64"
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    ENABLE_APP_SANDBOX: NO
+  configs:
+    Debug:
+      ONLY_ACTIVE_ARCH: YES
+    Release:
+      ONLY_ACTIVE_ARCH: NO
+
+targets:
+  MirageMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "13.0"
+    sources:
+      - path: MirageMac
+        excludes:
+          - "**/*.md"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mirage.macos
+        PRODUCT_NAME: Mirage
+        INFOPLIST_KEY_CFBundleDisplayName: Mirage
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        INFOPLIST_KEY_NSPrincipalClass: NSApplication
+        SWIFT_OBJC_BRIDGING_HEADER: MirageMac/Bridge/MirageMac-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../crates/mirage-apple/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../target/apple-universal/release"
+          - "$(PROJECT_DIR)/../target/apple-universal/debug"
+          - "$(PROJECT_DIR)/../target/aarch64-apple-darwin/release"
+          - "$(PROJECT_DIR)/../target/aarch64-apple-darwin/debug"
+          - "$(PROJECT_DIR)/../target/x86_64-apple-darwin/release"
+          - "$(PROJECT_DIR)/../target/x86_64-apple-darwin/debug"
+          - "$(PROJECT_DIR)/../target/release"
+          - "$(PROJECT_DIR)/../target/debug"
+        OTHER_LDFLAGS:
+          - "-lmirage_apple"
+          - "-framework Security"
+          - "-framework SystemConfiguration"
+          - "-framework Network"
+          - "-lresolv"
+    postBuildScripts:
+      - name: Bundle mirage-tun-helper
+        basedOnDependencyAnalysis: false
+        script: |
+          HELPER_DST="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Helpers"
+          mkdir -p "${HELPER_DST}"
+          for cand in \
+            "${PROJECT_DIR}/../target/apple-universal/release/mirage-tun-helper" \
+            "${PROJECT_DIR}/../target/apple-universal/debug/mirage-tun-helper" \
+            "${PROJECT_DIR}/../target/aarch64-apple-darwin/release/mirage-tun-helper" \
+            "${PROJECT_DIR}/../target/x86_64-apple-darwin/release/mirage-tun-helper" \
+            "${PROJECT_DIR}/../target/aarch64-apple-darwin/debug/mirage-tun-helper" \
+            "${PROJECT_DIR}/../target/x86_64-apple-darwin/debug/mirage-tun-helper" \
+            "${PROJECT_DIR}/../target/release/mirage-tun-helper" \
+            "${PROJECT_DIR}/../target/debug/mirage-tun-helper"; do
+            if [ -f "$cand" ]; then
+              cp -f "$cand" "${HELPER_DST}/mirage-tun-helper"
+              chmod 755 "${HELPER_DST}/mirage-tun-helper"
+              exit 0
+            fi
+          done
+          echo "warning: mirage-tun-helper binary not found; run apple/scripts/build-macos.sh to build it"
+    info:
+      path: MirageMac/Info.plist
+      properties:
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "13.0"
+        NSHighResolutionCapable: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.mirage.macos.uri
+            CFBundleURLSchemes:
+              - mirage
+
+  MirageMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "13.0"
+    sources:
+      - path: MirageMacTests
+    dependencies:
+      - target: MirageMac
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mirage.macos.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Mirage.app/Contents/MacOS/Mirage"
+        BUNDLE_LOADER: "$(TEST_HOST)"

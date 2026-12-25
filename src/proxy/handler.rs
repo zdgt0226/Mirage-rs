@@ -332,7 +332,11 @@ pub async fn proxy_tcp_target(
         routing_req.domain = Some(&final_host);
     }
 
-    let outbound_tag = current_state.router.route(routing_req);
+    let (outbound_tag, matched_rule_id) = current_state.router.route_with_rule(routing_req);
+    let matched_rule = Some(match matched_rule_id {
+        Some(id) => format!("rule#{id}"),
+        None => "default".to_string(),
+    });
     
     // Crucial: Use the reversed Fake-IP domain (if any) as the target for proxy and direct connections
     let target = final_target;
@@ -341,7 +345,7 @@ pub async fn proxy_tcp_target(
 
     // 活跃连接登记 (WebUI 域名连接信息数据源); _conn drop (fn 退出) 时注销并入最近关闭环。
     // 字节数按下面各出站路径累加: Mirage live 累加, splice/WG 关闭时补总量。
-    let _conn = crate::monitor::register(
+    let _conn = crate::monitor::register_with_rule(
         target.clone(),
         inbound_tag.as_deref().unwrap_or("-").to_string(),
         outbound_tag.to_string(),
@@ -349,6 +353,7 @@ pub async fn proxy_tcp_target(
         process_name.clone(),
         source_ip.map(|ip| ip.to_string()), // LAN 设备 IP (WebUI 设备视图)
         None, // 客户端侧无多用户维度
+        matched_rule,
     );
 
     let outbound = match current_state.outbounds.get(&outbound_tag) {
@@ -361,6 +366,9 @@ pub async fn proxy_tcp_target(
 
     let leaf = outbound.resolve_leaf_active();
     drop(current_state);
+    let mut cancel_rx = _conn.cancel_rx();
+    let conn_id = _conn.id();
+    let relay_fut = async {
     match &*leaf {
         OutboundNode::Mirage { tag: node_tag, pool, .. } => {
             let target_bytes = target.as_bytes();
@@ -1055,6 +1063,14 @@ pub async fn proxy_tcp_target(
                 tracing::warn!("Unexpected leaf type {:?} for {}, dropping", leaf.tag(), target);
             }
         }
+    }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|&v| v) => {
+            debug!("[CONN] #{} ({}) cancelled via monitor", conn_id, target);
+        }
+        _ = relay_fut => {}
     }
 }
 

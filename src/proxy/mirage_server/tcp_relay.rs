@@ -102,13 +102,23 @@ pub(super) async fn handle_tcp_relay(
             ip: client_ip.and_then(crate::proxy::rate_limit::server_buckets_for),
             auth: session_auth.clone(),
         };
-        match &*outlet {
-            crate::proxy::upstream::UpstreamOutlet::Shadowsocks(ss) => {
-                relay_via_shadowsocks(target, initial_payload, reader, writer, ss, limits).await;
+        let mut cancel_rx = _conn.cancel_rx();
+        let conn_id = _conn.id();
+        tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|&v| v) => {
+                debug!("Mirage Server: conn #{} cancelled via monitor", conn_id);
             }
-            crate::proxy::upstream::UpstreamOutlet::Wireguard(wg) => {
-                relay_via_wireguard(target, initial_payload, reader, writer, wg, limits).await;
-            }
+            _ = async {
+                match &*outlet {
+                    crate::proxy::upstream::UpstreamOutlet::Shadowsocks(ss) => {
+                        relay_via_shadowsocks(target, initial_payload, reader, writer, ss, limits).await;
+                    }
+                    crate::proxy::upstream::UpstreamOutlet::Wireguard(wg) => {
+                        relay_via_wireguard(target, initial_payload, reader, writer, wg, limits).await;
+                    }
+                }
+            } => {}
         }
         return;
     }
@@ -346,7 +356,17 @@ pub(super) async fn handle_tcp_relay(
         dn_done_dn.set();
     };
 
-    tokio::join!(upload, download);
+    let mut cancel_rx = _conn.cancel_rx();
+    tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|&v| v) => {
+            abort_upstream(stop_fd);
+            debug!("Mirage Server: conn #{} cancelled via monitor", _conn.id());
+        }
+        _ = async {
+            tokio::join!(upload, download);
+        } => {}
+    }
 }
 
 /// 经 Shadowsocks 上游中转的 TCP 转发。

@@ -674,15 +674,23 @@ impl RouterEngine {
 
     /// 命中即 default 的包装: route_matched 无命中时回落 default_outbound。
     pub fn route(&self, req: RoutingRequest) -> OutboundTag {
-        self.route_matched(&req).unwrap_or_else(|| {
-            tracing::debug!(
-                "[ROUTE] {} :{}/{} -> [{}] (default outbound, no rule matched)",
-                req.domain.map(|d| d.to_string()).or_else(|| req.ip.map(|i| i.to_string())).unwrap_or_else(|| "?".into()),
-                req.port, req.protocol, self.default_outbound
-            );
-            self.default_hits.fetch_add(1, Ordering::Relaxed);
-            self.default_outbound.clone()
-        })
+        self.route_with_rule(req).0
+    }
+
+    /// 返回 `(outbound_tag, matched_rule_id)`：`None` 表示无显式规则命中，走默认出站。
+    pub fn route_with_rule(&self, req: RoutingRequest) -> (OutboundTag, Option<RuleId>) {
+        match self.route_matched_with_id(&req) {
+            Some((id, tag)) => (tag, Some(id)),
+            None => {
+                tracing::debug!(
+                    "[ROUTE] {} :{}/{} -> [{}] (default outbound, no rule matched)",
+                    req.domain.map(|d| d.to_string()).or_else(|| req.ip.map(|i| i.to_string())).unwrap_or_else(|| "?".into()),
+                    req.port, req.protocol, self.default_outbound
+                );
+                self.default_hits.fetch_add(1, Ordering::Relaxed);
+                (self.default_outbound.clone(), None)
+            }
+        }
     }
 
     /// 只读的默认出站 tag (供 DNS auto_classify 判定"未命中规则")。
@@ -693,6 +701,11 @@ impl RouterEngine {
     /// 返回命中的显式规则出站; **无任何规则命中 → None** (由调用方决定回落 default_outbound
     /// 还是走 auto_classify)。语义/顺序与 route() 完全一致, 只是不替调用方兜 default。
     pub fn route_matched(&self, req: &RoutingRequest) -> Option<OutboundTag> {
+        self.route_matched_with_id(req).map(|(_, tag)| tag)
+    }
+
+    /// 返回命中的 `(rule_id, outbound_tag)`；无规则命中返回 `None`。
+    pub fn route_matched_with_id(&self, req: &RoutingRequest) -> Option<(RuleId, OutboundTag)> {
         let mut candidate_counts: std::collections::HashMap<RuleId, usize> = std::collections::HashMap::new();
 
         if let Some(domain) = req.domain {
@@ -748,7 +761,7 @@ impl RouterEngine {
                     id
                 );
                 self.hit_counts[id].fetch_add(1, Ordering::Relaxed);
-                return Some(rule.outbound.clone());
+                return Some((id, rule.outbound.clone()));
             }
         }
         None

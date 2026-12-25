@@ -44,9 +44,11 @@ pub struct ConnInfo {
     pub process: Option<String>,
     pub source: Option<String>, // 发起方 IP (LAN 设备 / 连接的客户端); None=不适用
     pub user: Option<String>,   // 多用户: 命中的用户名 (服务端 mirage_server); None=不适用 (客户端侧)
+    pub matched_rule: Option<String>, // 命中的路由规则标识/名称 (如 "rule#0" / "default"); None=未提供
     pub start: Instant,
     pub up: AtomicU64,
     pub down: AtomicU64,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 /// API/环形 buffer 用的连接快照 (脱离锁与原子)。
@@ -59,6 +61,7 @@ pub struct ConnSnapshot {
     pub proto: &'static str,
     pub process: Option<String>,
     pub source: Option<String>,
+    pub matched_rule: Option<String>,
     pub age_ms: u128,
     pub up: u64,
     pub down: u64,
@@ -74,6 +77,7 @@ fn snapshot(c: &ConnInfo, closed: bool) -> ConnSnapshot {
         proto: c.proto,
         process: c.process.clone(),
         source: c.source.clone(),
+        matched_rule: c.matched_rule.clone(),
         age_ms: c.start.elapsed().as_millis(),
         up: c.up.load(Ordering::Relaxed),
         down: c.down.load(Ordering::Relaxed),
@@ -383,6 +387,26 @@ fn target_host(target: &str) -> String {
     }
 }
 
+/// 归一目标主机名用于按目标断开匹配: 去空白、剥 `:port`、去外层 `[..]`、去尾点并转小写。
+fn normalize_host_for_match(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let host = if trimmed.starts_with('[') {
+        target_host(trimmed)
+    } else if trimmed.matches(':').count() == 1 {
+        // host:port 形态才剥端口; 裸 IPv6 (多个冒号) 完整保留
+        target_host(trimmed)
+    } else {
+        trimmed.to_string()
+    };
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 /// relay 侧无锁累加字节的句柄 (Arc 克隆, 可 move 进各方向的 async 块)。
 #[derive(Clone)]
 pub struct ConnCounter(Arc<ConnInfo>);
@@ -400,8 +424,32 @@ impl ConnCounter {
 pub struct ConnGuard(Arc<ConnInfo>);
 
 impl ConnGuard {
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
     pub fn counter(&self) -> ConnCounter {
         ConnCounter(self.0.clone())
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.cancel_tx.borrow()
+    }
+
+    /// 订阅该连接的取消信号 (`watch::Receiver<bool>`)，供 `tokio::select!` 监听。
+    pub fn cancel_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.0.cancel_tx.subscribe()
+    }
+
+    /// 异步等待该连接被取消；若在 await 前已被取消则立即返回（无丢唤醒）。
+    pub async fn cancelled(&self) {
+        let mut rx = self.cancel_rx();
+        let _ = rx.wait_for(|&v| v).await;
+    }
+
+    /// 触发该连接的取消信号。
+    pub fn cancel(&self) {
+        let _ = self.0.cancel_tx.send_replace(true);
     }
 }
 
@@ -466,7 +514,23 @@ pub fn register(
     source: Option<String>,
     user: Option<String>,
 ) -> ConnGuard {
+    register_with_rule(target, inbound, outbound, proto, process, source, user, None)
+}
+
+/// 登记一条新连接并记录命中的路由规则标识/名称 (如 `"rule#0"` 或 `"default"`)。
+#[allow(clippy::too_many_arguments)]
+pub fn register_with_rule(
+    target: String,
+    inbound: String,
+    outbound: String,
+    proto: &'static str,
+    process: Option<String>,
+    source: Option<String>,
+    user: Option<String>,
+    matched_rule: Option<String>,
+) -> ConnGuard {
     let id = CONN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
     let info = Arc::new(ConnInfo {
         id,
         target,
@@ -476,9 +540,11 @@ pub fn register(
         process,
         source,
         user,
+        matched_rule,
         start: Instant::now(),
         up: AtomicU64::new(0),
         down: AtomicU64::new(0),
+        cancel_tx,
     });
     // per-出站累计连接数 +1 (登记即计, 与字节在 drop 时补齐)。
     OUTBOUND_STATS.lock().unwrap_or_else(|e| e.into_inner())
@@ -595,6 +661,45 @@ pub fn conn_snapshots() -> (Vec<ConnSnapshot>, Vec<ConnSnapshot>) {
 /// 当前活跃连接数 (供 overview 卡片, 替换此前硬编码的 0)。
 pub fn live_conn_count() -> usize {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).live.len()
+}
+
+/// 按连接 ID 触发单条活跃连接的取消信号；找到并通知返回 `true`，连接不存在返回 `false`。
+pub fn cancel_connection(id: u64) -> bool {
+    let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(info) = reg.live.get(&id) {
+        let _ = info.cancel_tx.send_replace(true);
+        true
+    } else {
+        false
+    }
+}
+
+/// 按目标主机名（不区分大小写、容忍尾点/IPv6 方括号/可选端口）取消所有匹配的活跃连接，返回命中数量。
+pub fn cancel_connections_by_target(host: &str) -> usize {
+    let want = normalize_host_for_match(host);
+    if want.is_empty() {
+        return 0;
+    }
+    let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cancelled = 0usize;
+    for info in reg.live.values() {
+        if normalize_host_for_match(&target_host(&info.target)) == want {
+            let _ = info.cancel_tx.send_replace(true);
+            cancelled += 1;
+        }
+    }
+    cancelled
+}
+
+/// 取消当前所有活跃连接，返回触发取消的连接总数。
+pub fn cancel_all_connections() -> usize {
+    let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cancelled = 0usize;
+    for info in reg.live.values() {
+        let _ = info.cancel_tx.send_replace(true);
+        cancelled += 1;
+    }
+    cancelled
 }
 
 #[derive(Clone)]
@@ -1119,6 +1224,103 @@ mod conn_registry_tests {
         let s2 = after.iter().find(|s| s.name == uname).expect("终态仍在 (累计量保留)");
         assert_eq!((s2.up, s2.down), (500, 1500), "per-user 字节定格");
         assert_eq!(s2.active, s.active - 1, "drop 后 active 减 1");
+    }
+
+    #[test]
+    fn matched_rule_recorded_in_live_and_closed_snapshots() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let g = register_with_rule(
+            "api.example.com:443".into(),
+            "mixed".into(),
+            "proxy".into(),
+            "tcp",
+            Some("Safari".into()),
+            Some("127.0.0.1".into()),
+            None,
+            Some("rule#2".into()),
+        );
+        let id = g.id();
+        let (live, _) = conn_snapshots();
+        let snap = live.iter().find(|s| s.id == id).expect("live snapshot present");
+        assert_eq!(snap.matched_rule.as_deref(), Some("rule#2"));
+        drop(g);
+
+        let (_, closed) = conn_snapshots();
+        let csnap = closed.iter().find(|s| s.id == id).expect("closed snapshot present");
+        assert_eq!(csnap.matched_rule.as_deref(), Some("rule#2"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 测试序列化锁, 避免并发单测读写全局 REGISTRY 互相干扰
+    async fn cancel_connection_by_id_target_and_all() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let g1 = register_with_rule(
+            "api.example.com:443".into(),
+            "mixed".into(),
+            "proxy".into(),
+            "tcp",
+            None,
+            None,
+            None,
+            Some("default".into()),
+        );
+        let g2 = register_with_rule(
+            "API.EXAMPLE.COM:8443".into(),
+            "mixed".into(),
+            "proxy".into(),
+            "tcp",
+            None,
+            None,
+            None,
+            Some("rule#0".into()),
+        );
+        let g3 = register_with_rule(
+            "[2001:db8::10]:443".into(),
+            "mixed".into(),
+            "direct".into(),
+            "tcp",
+            None,
+            None,
+            None,
+            Some("rule#1".into()),
+        );
+
+        assert!(!g1.is_cancelled());
+        assert!(!cancel_connection(u64::MAX));
+        assert!(cancel_connection(g1.id()));
+        assert!(g1.is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_millis(100), g1.cancelled())
+            .await
+            .expect("already cancelled future must resolve immediately");
+
+        // Empty target cancels nothing
+        assert_eq!(cancel_connections_by_target("   "), 0);
+        // Case-insensitive host match cancels both g1 and g2 (not g3)
+        assert_eq!(cancel_connections_by_target("api.example.com."), 2);
+        assert!(g2.is_cancelled());
+        assert!(!g3.is_cancelled());
+
+        // IPv6 match without brackets
+        assert_eq!(cancel_connections_by_target("2001:db8::10"), 1);
+        assert!(g3.is_cancelled());
+
+        // cancel_all_connections covers all remaining live entries and wakes active subscribers
+        let g4 = register("other.example.com:80".into(), "mixed".into(), "direct".into(), "tcp", None, None, None);
+        let mut rx4 = g4.cancel_rx();
+        let waiter = tokio::spawn(async move {
+            rx4.wait_for(|&v| v).await.is_ok()
+        });
+        let total = cancel_all_connections();
+        assert!(total >= 4);
+        assert!(g4.is_cancelled());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
+                .await
+                .expect("live cancel_rx subscriber must wake immediately")
+                .unwrap()
+        );
+
+        drop((g1, g2, g3, g4));
     }
 }
 
