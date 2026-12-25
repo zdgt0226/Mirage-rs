@@ -240,11 +240,7 @@ pub fn egress_allowed(ip: std::net::IpAddr, allow_local: bool) -> bool {
     }
 
     // 4. 本机网卡自身地址 (含公网 IP、docker 网桥等): 默认拒绝
-    if is_local_ip(&ip) {
-        return false;
-    }
-
-    true
+    !is_local_ip(&ip)
 }
 
 #[cfg(test)]
