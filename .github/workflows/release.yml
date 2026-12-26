@@ -241,8 +241,45 @@ jobs:
           path: android-out/libmirage_jni-*.so
           if-no-files-found: error
 
+  # === macOS 通用客户端 (.dmg: arm64 + x86_64, macOS 13+) ===
+  macos-client:
+    name: Build macOS Universal Client (.dmg)
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Setup Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build Mirage-macos-universal.dmg
+        env:
+          ARCH_MODE: universal
+          CONFIGURATION: Release
+          MAKE_DMG: "1"
+        run: bash apple/scripts/build-macos.sh
+
+      - name: Verify Mach-O architectures & code signature
+        run: |
+          lipo -info apple/build/out/Mirage.app/Contents/MacOS/Mirage
+          lipo -info apple/build/out/Mirage.app/Contents/Helpers/mirage-tun-helper
+          codesign --verify --deep --strict apple/build/out/Mirage.app
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-client-dmg
+          path: apple/build/out/Mirage-macos-universal.dmg
+          if-no-files-found: error
+
   release:
-    needs: [build, android-core]
+    needs: [build, android-core, macos-client]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
@@ -256,22 +293,23 @@ jobs:
       - name: Display structure of downloaded files
         run: ls -R artifacts
 
-      # 把 8 个 target 的二进制 + Android 内核 .so 拍平到一层, 便于聚合 SHA256SUMS 与后续引用。
+      # 把 8 个 target 的二进制 + Android 内核 .so + macOS 通用 .dmg 拍平到一层, 便于聚合 SHA256SUMS 与后续引用。
       - name: Flatten artifacts
         run: |
           set -euo pipefail
           mkdir -p dist
           find artifacts -type f -name 'mirage-rs-*' ! -name '*.sha256' -exec cp {} dist/ \;
           find artifacts -type f -name 'libmirage_jni-*.so' -exec cp {} dist/ \;
+          find artifacts -type f -name 'Mirage-macos-*.dmg' -exec cp {} dist/ \;
           ls -l dist
 
-      # 聚合校验和到单文件 SHA256SUMS (二进制 + Android .so; basename 相对, 用户下载后同目录
-      # `sha256sum -c` 可校验)。.so 一并纳入 → 经下面 cosign keyless 签名覆盖。
+      # 聚合校验和到单文件 SHA256SUMS (二进制 + Android .so + macOS .dmg; basename 相对, 用户下载后同目录
+      # `sha256sum -c` 可校验)。全部产物经下面 cosign keyless 签名覆盖。
       - name: Aggregate SHA256SUMS
         run: |
           set -euo pipefail
           cd dist
-          sha256sum mirage-rs-* libmirage_jni-*.so > SHA256SUMS
+          sha256sum mirage-rs-* libmirage_jni-*.so Mirage-macos-*.dmg > SHA256SUMS
           echo "=== SHA256SUMS ==="; cat SHA256SUMS
 
       - name: Install cosign
@@ -294,10 +332,19 @@ jobs:
           files: |
             dist/mirage-rs-*
             dist/libmirage_jni-*.so
+            dist/Mirage-macos-*.dmg
             dist/SHA256SUMS
             dist/SHA256SUMS.cosign.bundle
           generate_release_notes: true
           body: |
+            ## macOS 客户端 (`.dmg`)
+
+            `Mirage-macos-universal.dmg` = macOS 13+ 原生毛玻璃客户端通用安装包（同时支持 **Apple Silicon `arm64`** 与 **Intel `x86_64`**，内嵌同版 `mirage-rs` 核心与可选 `mirage-tun-helper`）。因无付费 Apple 公证，拖入 `/Applications` 后首次打开前执行一次：
+
+            ```bash
+            xattr -dr com.apple.quarantine /Applications/Mirage.app
+            ```
+
             ## Android 内核 (`.so`)
 
             `libmirage_jni-arm64-v8a.so` / `libmirage_jni-x86_64.so` = Android 客户端用的协议内核

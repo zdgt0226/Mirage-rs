@@ -137,7 +137,7 @@ if [[ "$MAKE_DMG" == "1" ]]; then
         -ov -format UDZO \
         "$DMG_PATH"
     rm -rf "$DMG_STAGE"
-    shasum -a 256 "$DMG_PATH" > "${DMG_PATH}.sha256"
+    (cd "$OUT_DIR" && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$DMG_PATH").sha256")
     echo "[✓] Packaged $DMG_PATH"
 else
     echo "[4/4] Skipping .dmg packaging (set MAKE_DMG=1 to enable)."
