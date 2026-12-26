@@ -849,6 +849,7 @@ impl WarmPool {
             let flush_q = queue.clone();
             let flush_stats = stats.clone();
             let flush_demand = demand_notify.clone();
+            let flush_probe = probe_notify.clone();
             let mut net_rx = crate::net_monitor::subscribe();
             let shutdown_net = shutdown.clone();
             let net_exit = net_shutdown_notify.clone();
@@ -878,6 +879,7 @@ impl WarmPool {
                                 let mut s = flush_stats.write().unwrap_or_else(|e| e.into_inner());
                                 s.on_network_change();
                             }
+                            flush_probe.notify_one();
                             flush_demand.notify_one();
                         }
                     }
@@ -2277,5 +2279,20 @@ mod backoff_tests {
     async fn test_new_warm_pool_is_not_idle() {
         let pool = WarmPool::new(test_pool_config(), test_brutal_state());
         assert!(!pool.is_idle());
+    }
+
+    #[tokio::test]
+    async fn test_network_change_triggers_probe_notify() {
+        let _g = crate::net_monitor::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = WarmPool::new_with_connect_fn(
+            test_pool_config(),
+            test_brutal_state(),
+            Arc::new(|_, _| Box::pin(async { anyhow::bail!("test") })),
+        );
+        let probe = pool.probe_notify();
+        tokio::task::yield_now().await;
+        crate::net_monitor::bump_for_test();
+        let notified = tokio::time::timeout(Duration::from_secs(1), probe.notified()).await;
+        assert!(notified.is_ok(), "网络变更应立即唤醒 probe_notify");
     }
 }

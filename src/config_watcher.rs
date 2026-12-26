@@ -143,6 +143,10 @@ impl ConfigWatcher {
         };
 
         let outbounds = if let Some(old) = old_outbounds {
+            let new_fp = OutboundManager::compute_fingerprint(&config);
+            if new_fp != old.fingerprint {
+                warn!("Outbound or outbound group configuration changed, but hot-reload for outbounds is not supported; restart the service to apply outbound changes (rules and other changes have been applied).");
+            }
             info!("Preserving existing outbounds (hot-reload for outbounds is disabled to prevent connection disruption/task leaks).");
             // NOTE: Stateful components like pool/fake_ip_mapper are preserved during reload.
             // If inbounds, outbounds, or fakeip ranges need to be modified, a full restart is required.
@@ -481,7 +485,7 @@ impl ConfigWatcher {
                     match Self::build_state(&config_path, &geodata_dir, Some(current_outbounds)) {
                         Ok(new_state) => {
                             state.store(Arc::new(new_state));
-                            info!("Hot-reload successful! New rules and outbounds applied (existing connections kept; sessions of removed/re-keyed users are revoked).");
+                            info!("Hot-reload successful! New rules applied; outbounds preserved (restart to apply outbound changes); existing connections kept; sessions of removed/re-keyed users are revoked.");
                             // 刷新 eBPF direct_cidr map (若已注入 hook)
                             if let Some(hook) = reload_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                                 hook(&state.load());

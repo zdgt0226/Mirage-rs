@@ -8,6 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub type OutboundTag = String;
 pub type RuleId = usize;
 
+/// 域名归一化: DNS 域名大小写不敏感, FQDN 尾点等价。规则构建与查询匹配两侧共用。
+fn normalize_domain(s: &str) -> String {
+    s.trim_end_matches('.').to_ascii_lowercase()
+}
+
 /// 规则命中统计: (每条规则的 (index, outbound, hits), (默认出口, 默认命中数))。见 hit_stats()。
 pub type RuleHitStats = (Vec<(usize, String, u64)>, (String, u64));
 
@@ -341,14 +346,15 @@ impl RouterEngine {
                 }
             }
             for suffix in &rule.domain_suffix {
-                domain_trie.insert(suffix, rule.id);
+                domain_trie.insert(&normalize_domain(suffix), rule.id);
             }
             for kw in &rule.domain_keyword {
-                patterns.push(kw.clone());
+                patterns.push(normalize_domain(kw));
                 pattern_to_rule_id.push(rule.id);
             }
             for rx in &rule.domain_regex {
-                regex_patterns.push(rx.clone());
+                // 域名大小写不敏感: 编译期统一加 case-insensitive 标志, 查询侧已归一化为小写。
+                regex_patterns.push(format!("(?i:{rx})"));
                 regex_to_rule_id.push(rule.id);
             }
             
@@ -374,18 +380,18 @@ impl RouterEngine {
                             for d in domains {
                                 match d.dtype {
                                     DomainType::Plain => {
-                                        patterns.push(d.value);
+                                        patterns.push(normalize_domain(&d.value));
                                         pattern_to_rule_id.push(rule.id);
                                     }
                                     DomainType::Regex => {
-                                        regex_patterns.push(d.value);
+                                        regex_patterns.push(format!("(?i:{})", d.value));
                                         regex_to_rule_id.push(rule.id);
                                     }
                                     DomainType::RootDomain => {
-                                        domain_trie.insert(&d.value, rule.id);
+                                        domain_trie.insert(&normalize_domain(&d.value), rule.id);
                                     }
                                     DomainType::Full => {
-                                        exact_domain.entry(d.value).or_default().push(rule.id);
+                                        exact_domain.entry(normalize_domain(&d.value)).or_default().push(rule.id);
                                     }
                                 }
                             }
@@ -404,18 +410,18 @@ impl RouterEngine {
                             for d in domains {
                                 match d.dtype {
                                     DomainType::Plain => {
-                                        patterns.push(d.value);
+                                        patterns.push(normalize_domain(&d.value));
                                         pattern_to_rule_id.push(rule.id);
                                     }
                                     DomainType::Regex => {
-                                        regex_patterns.push(d.value);
+                                        regex_patterns.push(format!("(?i:{})", d.value));
                                         regex_to_rule_id.push(rule.id);
                                     }
                                     DomainType::RootDomain => {
-                                        domain_trie.insert(&d.value, rule.id);
+                                        domain_trie.insert(&normalize_domain(&d.value), rule.id);
                                     }
                                     DomainType::Full => {
-                                        exact_domain.entry(d.value).or_default().push(rule.id);
+                                        exact_domain.entry(normalize_domain(&d.value)).or_default().push(rule.id);
                                     }
                                 }
                             }
@@ -433,18 +439,18 @@ impl RouterEngine {
                             for d in domains {
                                 match d.dtype {
                                     DomainType::Plain => {
-                                        patterns.push(d.value);
+                                        patterns.push(normalize_domain(&d.value));
                                         pattern_to_rule_id.push(rule.id);
                                     }
                                     DomainType::Regex => {
-                                        regex_patterns.push(d.value);
+                                        regex_patterns.push(format!("(?i:{})", d.value));
                                         regex_to_rule_id.push(rule.id);
                                     }
                                     DomainType::RootDomain => {
-                                        domain_trie.insert(&d.value, rule.id);
+                                        domain_trie.insert(&normalize_domain(&d.value), rule.id);
                                     }
                                     DomainType::Full => {
-                                        exact_domain.entry(d.value).or_default().push(rule.id);
+                                        exact_domain.entry(normalize_domain(&d.value)).or_default().push(rule.id);
                                     }
                                 }
                             }
@@ -594,19 +600,21 @@ impl RouterEngine {
 
     /// 返回匹配指定域名的所有规则 ID（按升序去重）。
     pub fn match_domain_rule_ids(&self, domain: &str) -> Vec<RuleId> {
+        // 与规则构建侧同口径归一化 (大小写不敏感 + 去尾点), 防 `BLOCKED.EXAMPLE` / `x.` 绕过。
+        let domain = normalize_domain(domain);
         let mut matched_domain_ids = Vec::new();
-        if let Some(ids) = self.exact_domain.get(domain) {
+        if let Some(ids) = self.exact_domain.get(&domain) {
             matched_domain_ids.extend(ids);
         }
-        matched_domain_ids.extend(self.domain_trie.search(domain));
+        matched_domain_ids.extend(self.domain_trie.search(&domain));
         if let Some(matcher) = &self.keyword_matcher {
-            for mat in matcher.ac.find_iter(domain) {
+            for mat in matcher.ac.find_iter(&domain) {
                 let r_id = matcher.pattern_to_rule_id[mat.pattern().as_usize()];
                 matched_domain_ids.push(r_id);
             }
         }
         if let Some(rmatcher) = &self.regex_matcher {
-            for mat_idx in rmatcher.set.matches(domain).into_iter() {
+            for mat_idx in rmatcher.set.matches(&domain).into_iter() {
                 matched_domain_ids.push(rmatcher.pattern_to_rule_id[mat_idx]);
             }
         }
@@ -1260,5 +1268,47 @@ mod inbound_tests {
         // 解析后填入外部 IP 未命中规则 1 -> Default
         req_ip_rule.ip = Some("203.0.113.88".parse().unwrap());
         assert_eq!(e.route_decision(&req_ip_rule), RouteDecision::Default("default".to_string()));
+    }
+
+    /// 域名匹配须大小写不敏感且容忍尾点: 规则写入与查询两侧都要归一化,
+    /// 否则 `BLOCKED.EXAMPLE` / `blocked.example.` 可绕过 domain_suffix/keyword/regex。
+    #[test]
+    fn domain_matching_is_case_insensitive_and_ignores_trailing_dot() {
+        let mk = |id, outbound: &str, suffix: Vec<&str>, keyword: Vec<&str>, regex: Vec<&str>| Rule {
+            id,
+            mode: "or".to_string(),
+            outbound: outbound.to_string(),
+            domain_suffix: suffix.into_iter().map(String::from).collect(),
+            domain_keyword: keyword.into_iter().map(String::from).collect(),
+            domain_regex: regex.into_iter().map(String::from).collect(),
+            geosite: vec![],
+            ip_cidr: vec![],
+            source_ip_cidr: vec![],
+            source_mac: vec![],
+            geoip: vec![],
+            port: vec![],
+            protocol: vec![],
+            inbound: vec![],
+            process_name: vec![],
+            user: vec![],
+        };
+        let e = engine(vec![
+            // 规则侧也写大写, 验证规则构建侧归一化
+            mk(0, "block", vec!["BLOCKED.EXAMPLE"], vec![], vec![]),
+            mk(1, "keyword_out", vec![], vec!["TRACKER"], vec![]),
+            mk(2, "regex_out", vec![], vec![], vec!["-ad\\."]),
+        ]);
+
+        for q in ["blocked.example", "BLOCKED.EXAMPLE", "blocked.example.", "Sub.Blocked.Example."] {
+            assert_eq!(e.route(req(q, None)), "block", "query {q} 应命中 suffix 规则");
+        }
+        for q in ["tracker.example", "TRACKER.EXAMPLE.", "My-Tracker.Net."] {
+            assert_eq!(e.route(req(q, None)), "keyword_out", "query {q} 应命中 keyword 规则");
+        }
+        for q in ["x-ad.example", "X-AD.EXAMPLE.", "banner-Ad.Example"] {
+            assert_eq!(e.route(req(q, None)), "regex_out", "query {q} 应命中 regex 规则");
+        }
+        // 非目标域名保持不命中
+        assert_eq!(e.route(req("notblocked.example", None)), "default");
     }
 }

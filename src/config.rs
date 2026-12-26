@@ -243,7 +243,7 @@ impl std::fmt::Debug for UpstreamConfig {
 /// 那样回落 TCP —— QUIC 成功了, 只是从错误的出口成功的, 结果是解锁时灵时不灵且极难排查。
 ///
 /// 你配了中转, 意图就是流量从上游出去。**安全的失败方式是"不发", 而不是"发到别处去"。**
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UdpPolicy {
     /// 拒绝 UDP 中继 (默认)。客户端会立刻收到失败而非静默走错出口;
@@ -314,7 +314,7 @@ pub const DNS_HIJACK_INBOUND_TAG: &str = "dns-hijack";
 
 /// Mirage 隧道的底层传输。默认 `tcp` (fake-TLS-over-TCP, 主链路)。`quic` 为实验传输
 /// (实验; release 二进制已含, 自行编译需 `--features quic`; 见 docs/quic-transport-design.md)。两端须同设。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
     #[default]
@@ -594,7 +594,7 @@ impl std::fmt::Debug for InboundConfig {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutboundConfig {
     #[serde(alias = "pyreality")]
