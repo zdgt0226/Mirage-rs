@@ -77,14 +77,19 @@ fn socks5_connect(proxy: u16, target_port: u16) -> std::io::Result<TcpStream> {
     Ok(s)
 }
 
+/// 分配一个当前未被占用的本地 UDP 端口 (QUIC 服务端监听用, 避免 TCP free_ports 与已占 UDP 端口冲突)。
+fn free_udp_port() -> u16 {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP 127.0.0.1:0");
+    sock.local_addr().expect("udp local_addr").port()
+}
+
 /// 起 QUIC 传输的 server + client 一对 (守卫随返回值存活), 返回 (进程守卫, 临时目录守卫, 客户端 SOCKS 端口)。
 /// 用 echo 预热到端到端打通为止 (每 50ms 一次轮询，替代固定 sleep)。
 fn spawn_quic_pair(name: &str) -> (Vec<common::Kid>, common::TempTestDir, u16) {
     let echo = spawn_echo();
     let camo = spawn_incomplete_camouflage();
-    let ports = common::free_ports(2);
-    let sport = ports[0]; // 服务端 QUIC 监听 (UDP 用同号)
-    let cport = ports[1]; // 客户端 SOCKS 入站 (TCP)
+    let sport = free_udp_port();       // 服务端 QUIC 监听 (UDP)
+    let cport = common::free_ports(1)[0]; // 客户端 SOCKS 入站 (TCP)
 
     let tmp = common::TempTestDir::new(&format!("quic_{}", name));
     let key_path = tmp.path().join("quic_key.pem");
@@ -110,7 +115,11 @@ fn spawn_quic_pair(name: &str) -> (Vec<common::Kid>, common::TempTestDir, u16) {
         camo_host = common::TEST_CAMOUFLAGE_HOST
     ));
 
-    let kids = vec![common::spawn_mirage("server", &srv), common::spawn_mirage("client", &cli)];
+    let srv_kid = common::spawn_mirage("server", &srv);
+    // 给 QUIC 服务端留出短暂 UDP bind 窗口，避免客户端首包早于服务端监听触发长退避。
+    std::thread::sleep(Duration::from_millis(120));
+    let cli_kid = common::spawn_mirage("client", &cli);
+    let kids = vec![srv_kid, cli_kid];
     assert!(
         common::wait_tcp_ready(&format!("127.0.0.1:{}", cport), Duration::from_secs(10)),
         "客户端 SOCKS 入站未就绪"
