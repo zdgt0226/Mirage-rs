@@ -495,6 +495,23 @@ impl QuicMux {
         }
     }
 
+    /// 网络变更 (Wi-Fi ↔ 5G 等接口切换) 时重置: 关闭旧连接并清空全部缓存状态
+    /// (conn/endpoint/conn_since/last_failure/拒绝退避)。下一次 `open_stream()` 立即在
+    /// 新接口上重新拨号, 不等旧连接的闲置超时或旧的拒绝冷却。
+    pub fn reset_on_network_change(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = g.conn.take() {
+            // 显式关闭旧连接 (只 drop 句柄不保证发出 close 帧, 旧连接会在服务端占到闲置超时);
+            // 错误码 0 + reason 仅作日志辨识, 不携带业务语义。
+            conn.close(quinn::VarInt::from_u32(0), b"net_change");
+        }
+        g.endpoint = None;
+        g.conn_since = None;
+        g.last_failure = None;
+        g.reject_streak = 0;
+        g.reject_until = None;
+    }
+
     /// 连续被服务端拒绝的次数 (供测试与状态断言)。
     pub fn reject_streak(&self) -> u32 {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).reject_streak
@@ -1384,6 +1401,32 @@ mod tests {
 
         srv_handle.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_quic_mux_reset_on_network_change_clears_cached_state() {
+        let mux = QuicMux::new("127.0.0.1", 1, "localhost", false, false, None, 2, QuicCc::Stock, None);
+        // 模拟"刚被拒绝/拨号失败"的残留状态。
+        {
+            let mut g = mux.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.conn_since = Some(std::time::Instant::now());
+            g.last_failure = Some((std::time::Instant::now(), "stale dial failure".to_string()));
+            g.reject_streak = 3;
+            g.reject_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        }
+        assert_eq!(mux.reject_streak(), 3);
+        assert!(mux.is_in_rejection_cooldown());
+
+        mux.reset_on_network_change();
+
+        // 重置后: 无缓存 conn/endpoint, 无失败/退避残留 —— 下一次 open_stream 立即在新接口上拨号。
+        assert_eq!(mux.reject_streak(), 0);
+        assert!(!mux.is_in_rejection_cooldown());
+        let g = mux.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(g.conn.is_none());
+        assert!(g.endpoint.is_none());
+        assert!(g.conn_since.is_none());
+        assert!(g.last_failure.is_none());
     }
 
     #[test]

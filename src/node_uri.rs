@@ -8,12 +8,25 @@
 
 use anyhow::{anyhow, Result};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NodeUri {
     pub password: String,
     pub host: String,
     pub port: u16,
     pub sni: String,
+}
+
+/// 手动 Debug: password 一律脱敏 (与 config.rs::InboundAuth / MirageUser 同风格),
+/// 防止明文密码经 `{:?}` 泄进日志 / panic 消息。
+impl std::fmt::Debug for NodeUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeUri")
+            .field("password", &"[REDACTED]")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("sni", &self.sni)
+            .finish()
+    }
 }
 
 /// 百分号解码。`+` **不**当空格 —— 这是 URI 的 query 部分而非
@@ -174,5 +187,15 @@ mod tests {
         // 未来新增参数不应让旧解析器炸掉
         let n = NodeUri::parse("mirage://p@h:1?sni=x.com&future=1").unwrap();
         assert_eq!(n.sni, "x.com");
+    }
+
+    #[test]
+    fn debug_redacts_password() {
+        let n = NodeUri::parse("mirage://s3cr3t-pw@h.example:443?sni=www.apple.com").unwrap();
+        let dbg = format!("{:?}", n);
+        assert!(dbg.contains("[REDACTED]"), "password 应脱敏: {dbg}");
+        assert!(!dbg.contains("s3cr3t-pw"), "Debug 不得泄漏明文密码: {dbg}");
+        // 非敏感字段仍可见 (便于排障)
+        assert!(dbg.contains("h.example") && dbg.contains("443") && dbg.contains("www.apple.com"));
     }
 }

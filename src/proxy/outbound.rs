@@ -22,7 +22,9 @@ pub enum OutboundNode {
     Wireguard {
         tag: String,
         cfg: Arc<crate::proxy::wg::WgConfig>,
-        tunnel: tokio::sync::OnceCell<Arc<crate::proxy::wg::tunnel::WgTunnel>>,
+        /// 共享的隧道槽位。用 `Mutex<Option<..>>` 而非 `OnceCell`: pump 已死的隧道
+        /// (`!is_alive()`) 要能被丢弃并重建, 否则一次隧道故障就永久废掉该出站。
+        tunnel: tokio::sync::Mutex<Option<Arc<crate::proxy::wg::tunnel::WgTunnel>>>,
     },
     Direct {
         tag: String,
@@ -87,20 +89,26 @@ impl OutboundNode {
         )
     }
 
-    /// 取(或首次建立)本出站的 WireGuard 隧道。
+    /// 取(或首次建立 / 替换重建)本出站的 WireGuard 隧道。
     ///
     /// 懒初始化: 第一条路由到此出站的连接才真正建隧道。失败**不缓存** ——
     /// 网络暂时不可达时下一条连接应能重试, 而不是把一次失败钉死到进程结束。
+    /// 缓存的隧道若 pump 已死 (`!is_alive()`) 同样丢弃重建。
     pub async fn wg_tunnel(&self) -> anyhow::Result<Arc<crate::proxy::wg::tunnel::WgTunnel>> {
         let Self::Wireguard { cfg, tunnel, .. } = self else {
             anyhow::bail!("internal error: requested tunnel on non-WireGuard outbound");
         };
-        tunnel
-            .get_or_try_init(|| async {
-                crate::proxy::wg::tunnel::WgTunnel::connect(cfg).await.map(Arc::new)
-            })
-            .await
-            .cloned()
+        // 锁横跨 connect: 并发请求被串行化, 避免 N 条连接同时发现空/死隧道各建一条
+        // (同一私钥建两条会话会互踢)。
+        let mut slot = tunnel.lock().await;
+        if let Some(t) = slot.as_ref() {
+            if t.is_alive() {
+                return Ok(t.clone());
+            }
+        }
+        let t = Arc::new(crate::proxy::wg::tunnel::WgTunnel::connect(cfg).await?);
+        *slot = Some(t.clone());
+        Ok(t)
     }
 
     pub fn is_healthy(self: &Arc<Self>) -> bool {
@@ -686,7 +694,7 @@ impl OutboundManager {
                             outbounds.insert(tag.clone(), Arc::new(OutboundNode::Wireguard {
                                 tag: tag.clone(),
                                 cfg: Arc::new(wg),
-                                tunnel: tokio::sync::OnceCell::new(),
+                                tunnel: tokio::sync::Mutex::new(None),
                             }));
                         }
                         Err(e) => {

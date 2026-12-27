@@ -60,9 +60,25 @@ impl SsStream {
 
     /// 推进在途写 future 一步, 同 [`crate::proxy::mirage_stream`] 的 drive_write:
     /// write_all 后不 flush 就转去读的调用方, 只有读路径会被 poll, 由它顺带把写推下去。
+    /// 跨任务 waker 被窃防护 (DualWaker 合并) 也同 mirage_stream。
     fn drive_write(&mut self, cx: &mut Context<'_>) {
+        if !matches!(self.write, WriteState::Busy(_)) {
+            return;
+        }
+        // 跨任务 waker 被窃防护: 读方 cx 直接 poll 会把写方在 socket 上登记的 waker 顶掉,
+        // 故把两个 waker 用 DualWaker 合并后 poll, 写 future 完成时读写双方都被唤醒。
+        let combined = self.write_waker.as_ref().and_then(|ww| {
+            if ww.will_wake(cx.waker()) {
+                None
+            } else {
+                Some(std::task::Waker::from(std::sync::Arc::new(
+                    crate::proxy::mirage_stream::DualWaker(cx.waker().clone(), ww.clone()),
+                )))
+            }
+        });
+        let mut poll_cx = Context::from_waker(combined.as_ref().unwrap_or_else(|| cx.waker()));
         if let WriteState::Busy(fut) = &mut self.write {
-            if let Poll::Ready((writer, res)) = fut.as_mut().poll(cx) {
+            if let Poll::Ready((writer, res)) = fut.as_mut().poll(&mut poll_cx) {
                 self.write = WriteState::Idle(writer);
                 if let Err(e) = res {
                     self.write_err = Some(e);
@@ -237,7 +253,7 @@ impl AsyncWrite for SsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use crate::proxy::shadowsocks::{Method, client_handshake_over, server_handshake, SsConfig};
 
     #[tokio::test]
@@ -291,5 +307,82 @@ mod tests {
         // 对端读到 EOF (空 Vec)
         let eof_chunk = s_reader.read_chunk().await.unwrap();
         assert!(eof_chunk.is_empty(), "对端在 shutdown 后必须读到 EOF");
+    }
+
+    /// 回归 (审计 P2): tokio::io::split 拆到两个 task 并发读写 —— 同 mirage_stream 的
+    /// waker 被窃防护 (DualWaker); 必须在超时内完成, 不得死锁。
+    #[tokio::test]
+    async fn test_ss_stream_split_two_tasks_no_deadlock() {
+        let cfg = SsConfig {
+            server: "192.0.2.1".into(),
+            port: 8388,
+            password: "test-password-ss-split".into(),
+            method: Method::Chacha20IetfPoly1305,
+            block_udp: true,
+        };
+
+        // 32KB duplex: 写 8×8KiB 足以制造背压, 让写 future 在 Busy 态被读 task 跨任务推进。
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (sr, sw) = tokio::io::split(server_io);
+
+        let (c_reader, c_writer) = client_handshake_over(
+            Box::new(cr) as BoxRead,
+            Box::new(cw) as BoxWrite,
+            &cfg,
+            "example.com:443",
+        )
+        .await
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s_reader, mut s_writer) = server_handshake(sr, sw, cfg.method, &cfg.password)
+                .await
+                .unwrap();
+            // 首块是目标头 (握手不消费), 之后逐块读数据并回显, 直到客户端 shutdown 的 EOF;
+            // 回显完 task 退出 drop duplex 半程, 客户端读侧随之读到 EOF。
+            let first_chunk = s_reader.read_chunk().await.unwrap();
+            assert!(!first_chunk.is_empty(), "首块应包含目标头");
+            loop {
+                let chunk = s_reader.read_chunk().await.unwrap();
+                if chunk.is_empty() {
+                    break;
+                }
+                s_writer.write_all(&chunk).await.unwrap();
+            }
+        });
+
+        let stream = SsStream::new(c_reader, c_writer);
+        let (mut sr, mut sw) = tokio::io::split(stream);
+
+        let writer_task = tokio::spawn(async move {
+            let chunk = vec![0xCDu8; 8192];
+            for _ in 0..8 {
+                sw.write_all(&chunk).await.unwrap();
+            }
+            sw.shutdown().await.unwrap();
+        });
+        let reader_task = tokio::spawn(async move {
+            let mut got = Vec::new();
+            loop {
+                let mut buf = vec![0u8; 4096];
+                let n = sr.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            got
+        });
+
+        let got = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            writer_task.await.unwrap();
+            reader_task.await.unwrap()
+        })
+        .await
+        .expect("跨两个 task 的读写不得死锁");
+        assert_eq!(got.len(), 8 * 8192);
+        assert!(got.iter().all(|&b| b == 0xCD));
+        server.await.unwrap();
     }
 }

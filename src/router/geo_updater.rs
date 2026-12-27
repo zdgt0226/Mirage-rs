@@ -7,8 +7,9 @@
 //! via=proxy 会用客户端本地的 socks/mixed inbound 作 SOCKS5 代理. 找不到
 //! 可用代理时 fallback direct + WARN.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use arc_swap::ArcSwap;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -17,6 +18,11 @@ use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{GeoSource, GeoVia};
+
+/// 单个 geo 下载体的硬上限 (64 MiB)。超过即中断并拒绝落地 —— 防被篡改/异常的
+/// 上游 (或中间人) 用超大 body 把进程 OOM 掉。dlc.dat / geoip.dat 正常都在
+/// 十几 MB 量级, 64 MiB 已留足余量。
+pub const MAX_GEO_BYTES: usize = 64 * 1024 * 1024;
 
 /// Updater 的运行时状态. Clone 廉价 (Vec + String, per-reload 才拷).
 /// 由 lib.rs 冷启动 + ConfigWatcher 热更新共同维护.
@@ -264,7 +270,15 @@ async fn update_one(
         source.name, source.kind, source.via, source.url.len()
     );
 
-    let (bytes, validators) = match fetch_with_fallback(source, proxy_url, cond.as_ref()).await? {
+    let (bytes, validators) = match fetch_with_fallback(
+        source,
+        proxy_url,
+        cond.as_ref(),
+        source.allow_insecure_http,
+        MAX_GEO_BYTES,
+    )
+    .await?
+    {
         FetchOutcome::NotModified => {
             // 上游没变: 不重下, 但要把"刚校验过"记一笔, 否则每个周期都会再问一次。
             info!("GeoUpdater: {} upstream not modified (304), reusing local file", filename);
@@ -275,6 +289,38 @@ async fn update_one(
         }
         FetchOutcome::Body(b, v) => (b, v),
     };
+
+    // ── SHA-256 完整性校验: **落地/重命名前**必须过, 不匹配则保留旧文件 ──
+    //
+    // 优先级: 内联 `sha256` > `.sha256sum` 文件 (`sha256_url`)。两者都没配时跳过
+    // (向后兼容)。
+    let expected_hex: Option<String> = match (&source.sha256, &source.sha256_url) {
+        (Some(hex), _) => Some(hex.trim().to_string()),
+        (None, Some(sum_url)) => {
+            match fetch_sha256sum(
+                sum_url,
+                source.via,
+                proxy_url,
+                &source.name,
+                source.allow_insecure_http,
+            )
+            .await
+            {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    error!("GeoUpdater: {} failed to fetch sha256sum from {}: {e}", filename, sum_url);
+                    return Err(anyhow!("sha256sum fetch failed"));
+                }
+            }
+        }
+        (None, None) => None,
+    };
+    if let Some(expected) = expected_hex {
+        if let Err(e) = verify_sha256(&bytes, &expected) {
+            error!("GeoUpdater: {} SHA-256 verification failed: {e}; keeping existing file untouched", filename);
+            return Err(e);
+        }
+    }
 
     // 写到 .tmp 再原子重命名, 避免下载中途文件损坏被读
     if !Path::new(dir).exists() {
@@ -375,7 +421,15 @@ fn build_client(
         GeoVia::Direct => Ok(base.build()?),
         GeoVia::Proxy => match proxy_url {
             Some(url) => {
-                debug!("GeoUpdater: source '{}' via proxy {}", source_name, url);
+                // 脱敏 proxy URL 中的一次性认证凭据 (user:pass@), 避免落入 debug 日志。
+                let redacted = match url.find("://").and_then(|s| {
+                    let after = &url[s + 3..];
+                    after.find('@').map(|at| format!("{}://<redacted>@{}", &url[..s], &after[at + 1..]))
+                }) {
+                    Some(r) => r,
+                    None => url.to_string(),
+                };
+                debug!("GeoUpdater: source '{}' via proxy {}", source_name, redacted);
                 Ok(base.proxy(reqwest::Proxy::all(url)?).build()?)
             }
             None => {
@@ -407,12 +461,137 @@ pub(crate) struct Validators {
     pub last_modified: Option<String>,
 }
 
-/// 单次 fetch: 带条件请求头 send → 304 直接返回 → 否则 check status → read body → 校验大小。
+/// 校验下载 URL 是否允许: 始终放行 https; http 仅放行回环地址 (本地测试) 或
+/// 显式 `allow_insecure_http = true`。其余 scheme / 非回环 http 一律拒绝 ——
+/// 明文 http 下载 geo 规则等于把"规则被篡改"的口子直接敞开。
+fn validate_download_url(url: &str, allow_insecure_http: bool) -> Result<()> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") && url.len() > "https://".len() {
+        return Ok(());
+    }
+    if let Some(rest) = lower.strip_prefix("http://") {
+        // 取 authority (到第一个 / ? # 为止), 再去掉端口得到 host。
+        let authority = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let host = match authority.find(']') {
+            // IPv6: [::1] 或 [::1]:port → 取到 ']'
+            Some(idx) => &authority[..=idx],
+            None => authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority),
+        };
+        let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]";
+        if is_loopback || allow_insecure_http {
+            return Ok(());
+        }
+        bail!(
+            "insecure http:// geo URL rejected: {url} \
+             (use https://, or set allow_insecure_http=true for local/testing)"
+        );
+    }
+    bail!("unsupported geo URL scheme (only http/https allowed): {url}");
+}
+
+/// 校验字节流的 SHA-256 是否与期望的 64-hex 摘要一致。
+fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<()> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("invalid expected SHA-256 digest (want 64 hex chars): {expected_hex:?}");
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if got == expected {
+        Ok(())
+    } else {
+        bail!("SHA-256 mismatch: expected {expected}, got {got}")
+    }
+}
+
+/// 解析标准 `sha256sum` 输出 (`"<64-hex>  filename"`): 取第一个空白分隔的 token,
+/// 必须是 64 个 hex 字符。
+fn parse_sha256sum_text(text: &str) -> Result<String> {
+    let token = text
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| anyhow!("empty .sha256sum response"))?;
+    if token.len() != 64 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!(
+            "malformed .sha256sum content (first token is not a 64-hex digest): {token:?}"
+        );
+    }
+    Ok(token.to_ascii_lowercase())
+}
+
+/// `.sha256sum` 响应体的硬上限 (4 KiB 足够容纳摘要行, 防异常大响应)。
+const MAX_SUM_BYTES: usize = 4096;
+
+/// 单次拉取 `.sha256sum` 并解析出期望摘要。
+async fn fetch_sha256sum_once(
+    client: &reqwest::Client,
+    url: &str,
+    allow_insecure_http: bool,
+) -> Result<String> {
+    validate_download_url(url, allow_insecure_http)?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| anyhow!("sha256sum send: {}", e))?;
+    if !resp.status().is_success() {
+        bail!("sha256sum HTTP {}", resp.status());
+    }
+    if resp.content_length().unwrap_or(0) as usize > MAX_SUM_BYTES {
+        bail!("sha256sum response exceeds {} bytes", MAX_SUM_BYTES);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("sha256sum read body: {}", e))?
+    {
+        if buf.len() + chunk.len() > MAX_SUM_BYTES {
+            bail!("sha256sum response exceeds {} bytes", MAX_SUM_BYTES);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    parse_sha256sum_text(&text)
+}
+
+/// 拉取 `.sha256sum`: 按 source.via 先走代理, Proxy 通道失败再试直连 (与主下载同策略)。
+async fn fetch_sha256sum(
+    sum_url: &str,
+    via: GeoVia,
+    proxy_url: Option<&str>,
+    source_name: &str,
+    allow_insecure_http: bool,
+) -> Result<String> {
+    let client = build_client(via, proxy_url, source_name)?;
+    match fetch_sha256sum_once(&client, sum_url, allow_insecure_http).await {
+        Ok(h) => Ok(h),
+        Err(e) if matches!(via, GeoVia::Proxy) => {
+            let direct = build_client(GeoVia::Direct, None, source_name)?;
+            fetch_sha256sum_once(&direct, sum_url, allow_insecure_http)
+                .await
+                .map_err(|e2| anyhow!("sha256sum failed via proxy ({e}) and direct ({e2})"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// 单次 fetch: 校验 URL → 带条件请求头 send → 304 直接返回 → 否则 check status →
+/// 检查 Content-Length → 流式读 body 并强制 max_bytes 上限 (防 OOM) → 校验大小。
 async fn do_fetch(
     client: &reqwest::Client,
     url: &str,
     cond: Option<&Validators>,
+    allow_insecure_http: bool,
+    max_bytes: usize,
 ) -> Result<FetchOutcome> {
+    // URL 校验在发请求**之前**: 明文 http / 非法 scheme 根本不建连。
+    validate_download_url(url, allow_insecure_http)?;
+
     let mut req = client.get(url);
     // 条件请求: 上游没变就回 304, 省掉几 MB 的重复传输。
     if let Some(v) = cond {
@@ -423,7 +602,7 @@ async fn do_fetch(
             req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
         }
     }
-    let resp = req.send().await.map_err(|e| anyhow!("send: {}", e))?;
+    let mut resp = req.send().await.map_err(|e| anyhow!("send: {}", e))?;
 
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
         return Ok(FetchOutcome::NotModified);
@@ -440,9 +619,32 @@ async fn do_fetch(
         last_modified: hdr(reqwest::header::LAST_MODIFIED),
     };
 
-    let bytes = resp.bytes().await
-        .map(|b| b.to_vec())
-        .map_err(|e| anyhow!("read body: {}", e))?;
+    // Content-Length 先查一道: 超限直接拒, 不白收一个字节。
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > max_bytes {
+            bail!(
+                "Content-Length {} exceeds size limit {} bytes, aborting",
+                cl, max_bytes
+            );
+        }
+    }
+
+    // 流式累加: 每收一块都查上限, 超限立即中断 (防超大 body 把进程 OOM 掉)。
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("read body: {}", e))?
+    {
+        if bytes.len() + chunk.len() > max_bytes {
+            bail!(
+                "download exceeds size limit ({} bytes > {}), aborting",
+                bytes.len() + chunk.len(),
+                max_bytes
+            );
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     if bytes.len() < MIN_VALID_BYTES {
         return Err(anyhow!(
             "body too small ({} bytes < {}), refusing to overwrite existing .dat",
@@ -463,13 +665,15 @@ async fn fetch_with_fallback(
     source: &GeoSource,
     proxy_url: Option<&str>,
     cond: Option<&Validators>,
+    allow_insecure_http: bool,
+    max_bytes: usize,
 ) -> Result<FetchOutcome> {
     let total = source.url.len();
     let mut last_err = anyhow!("no url configured");
 
     for (i, url) in source.url.iter().enumerate() {
         let primary_client = build_client(source.via, proxy_url, &source.name)?;
-        match do_fetch(&primary_client, url, cond).await {
+        match do_fetch(&primary_client, url, cond, allow_insecure_http, max_bytes).await {
             Ok(out) => {
                 if total > 1 {
                     debug!("GeoUpdater: '{}' mirror {}/{} succeeded: {}", source.name, i + 1, total, url);
@@ -483,7 +687,7 @@ async fn fetch_with_fallback(
                         source.name, i + 1, total, e
                     );
                     let direct_client = build_client(GeoVia::Direct, None, &source.name)?;
-                    match do_fetch(&direct_client, url, cond).await {
+                    match do_fetch(&direct_client, url, cond, allow_insecure_http, max_bytes).await {
                         Ok(out) => {
                             info!("GeoUpdater: '{}' mirror {}/{} direct fallback succeeded", source.name, i + 1, total);
                             return Ok(out);
@@ -637,12 +841,121 @@ mod tests {
         )
         .expect("单值应能解析");
         assert_eq!(one.url, vec!["https://a/x.dat"]);
+        // 新增字段必须有 serde 默认值 (老配置不带这些键也能解析)。
+        assert_eq!(one.sha256, None);
+        assert_eq!(one.sha256_url, None);
+        assert!(!one.allow_insecure_http);
 
         let many: crate::config::GeoSource = serde_json::from_str(
             r#"{ "name": "ls", "kind": "geosite", "url": ["https://a/x.dat", "https://b/x.dat"] }"#,
         )
         .expect("数组应能解析");
         assert_eq!(many.url.len(), 2, "多镜像应全部保留");
+    }
+
+    /// 新字段可选且可显式配置 (向后兼容 + 新功能可用)。
+    #[test]
+    fn geo_source_new_fields_parse_when_present() {
+        let src: crate::config::GeoSource = serde_json::from_str(
+            r#"{ "name": "ls", "kind": "geoip", "url": "https://a/x.dat",
+                 "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                 "sha256_url": "https://a/x.dat.sha256sum",
+                 "allow_insecure_http": true }"#,
+        )
+        .expect("带新字段的配置应能解析");
+        assert_eq!(
+            src.sha256.as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        assert_eq!(src.sha256_url.as_deref(), Some("https://a/x.dat.sha256sum"));
+        assert!(src.allow_insecure_http);
+    }
+
+    /// URL scheme 校验: 明文 http 默认拒 (回环除外), https 永远放行。
+    #[test]
+    fn validate_download_url_policy() {
+        // 默认: 非回环 http 必须拒。
+        assert!(validate_download_url("http://example.com/geosite.dat", false).is_err());
+        // https 永远放行。
+        assert!(validate_download_url("https://example.com/geosite.dat", false).is_ok());
+        // 回环 http 始终放行 (本地测试)。
+        assert!(validate_download_url("http://127.0.0.1:8080/geosite.dat", false).is_ok());
+        assert!(validate_download_url("http://localhost/geosite.dat", false).is_ok());
+        assert!(validate_download_url("http://[::1]:8080/geosite.dat", false).is_ok());
+        // 显式放行后非回环 http 也可。
+        assert!(validate_download_url("http://example.com/geosite.dat", true).is_ok());
+        // 其他 scheme 一律拒。
+        assert!(validate_download_url("ftp://example.com/x.dat", false).is_err());
+        assert!(validate_download_url("file:///etc/passwd", false).is_err());
+        assert!(validate_download_url("not-a-url", false).is_err());
+    }
+
+    /// 流式大小上限: 本地 HTTP 服务器返回超过上限的 body 必须被拒 (防 OOM)。
+    #[tokio::test]
+    async fn do_fetch_enforces_size_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 本地回环 HTTP 服务器: 回 64 KiB body (超过测试用的 1 KiB 上限)。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await; // 读完请求头即可, 不解析
+            let body = vec![b'x'; 64 * 1024];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.flush().await;
+        });
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let res = do_fetch(
+            &client,
+            &format!("http://127.0.0.1:{port}/big.dat"),
+            None,
+            false, // 回环 http 默认放行
+            1024,  // 测试用 1 KiB 上限
+        )
+        .await;
+        let err = res.err().expect("超过上限的 body 必须被拒").to_string();
+        assert!(err.contains("size limit"), "应报大小超限错误, 实际: {err}");
+        srv.await.unwrap();
+    }
+
+    /// SHA-256 校验: 正确摘要放行, 错误摘要拒绝; sha256sum 文本解析同理。
+    #[test]
+    fn sha256_verify_and_parse() {
+        use sha2::{Digest, Sha256};
+        let data = b"mirage geo data".to_vec();
+        let mut h = Sha256::new();
+        h.update(&data);
+        let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+
+        // 正确摘要 (含大小写/首尾空白鲁棒性)。
+        assert!(verify_sha256(&data, &digest).is_ok());
+        assert!(verify_sha256(&data, &digest.to_uppercase()).is_ok());
+        assert!(verify_sha256(&data, &format!("  {digest}  ")).is_ok());
+        // 篡改后的字节 → 摘要不匹配。
+        assert!(verify_sha256(b"tampered geo data", &digest).is_err());
+        // 非 64-hex 的期望值 → 拒绝。
+        assert!(verify_sha256(&data, "deadbeef").is_err());
+
+        // 标准 sha256sum 输出: "<64-hex>  filename"。
+        let parsed = parse_sha256sum_text(&format!("{digest}  geoip.dat\n")).unwrap();
+        assert_eq!(parsed, digest);
+        // 二进制模式标记 (" *filename") 也能解。
+        assert!(parse_sha256sum_text(&format!("{digest} *geoip.dat")).is_ok());
+        // 垃圾输入拒绝。
+        assert!(parse_sha256sum_text("").is_err());
+        assert!(parse_sha256sum_text("not-a-hash  x.dat").is_err());
+        assert!(parse_sha256sum_text(&format!("{}  x.dat", "a".repeat(63))).is_err());
     }
 
     /// 换了源 URL 必须立刻重下, 不能被新鲜度判据挡住。
@@ -709,6 +1022,9 @@ mod tests {
                 "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat".into(),
             ],
             via: GeoVia::Direct,
+            sha256: None,
+            sha256_url: None,
+            allow_insecure_http: false,
         };
         let mut meta = MetaFile::default();
         let dat = d.join("ls-geoip.dat");

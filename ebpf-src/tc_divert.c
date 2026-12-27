@@ -163,6 +163,12 @@ int tc_divert(struct __sk_buff *skb) {
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
         return TC_ACT_OK;
+    // ⚠️ 架构限制: tc_divert 目前仅处理 IPv4 —— 非 IPv4 包一律 TC_ACT_OK 原样
+    // 放行, 不做任何分流。这与 IPv4-only 的 fake-IP (dns_xdp.c 只匹配 ETH_P_IP)
+    // 及 transparent.rs 的监听器保持一致。双栈 LAN 部署须知: IPv6 流量当前**不会**
+    // 被透明分流 (走内核正常路由/转发路径); 且 SLAAC/NDP (ICMPv6 邻居发现等)
+    // 绝不可被盲目丢弃/重定向, 否则网络瘫痪。IPv6 透明分流需另行设计 IPv6
+    // tuple 匹配 + ICMPv6 白名单, 属后续工作。
     if (eth->h_proto != bpf_htons(ETH_P_IP))
         return TC_ACT_OK;
 

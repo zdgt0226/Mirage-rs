@@ -110,7 +110,7 @@ pub(crate) struct RuntimeScan {
     pub geo_sources: Vec<crate::config::GeoSource>,
     pub geo_update_days: u32,
     pub socks_proxy_url: Option<String>,
-    pub internal_socks_listener: Option<tokio::net::TcpListener>,
+    pub internal_socks_listener: Option<crate::proxy::internal_socks::InternalSocksListener>,
 }
 
 /// 一次性扫一遍配置: 校验诊断 + 应用 tuning 全局开关 (cipher agility / tls padding / udp mux /
@@ -124,7 +124,8 @@ pub(crate) async fn scan_runtime_config(config_path: &str) -> RuntimeScan {
     let mut geo_update_days: u32 = 7;
     let mut socks_proxy_url: Option<String> = None;
     // geo via=proxy 用的内部临时 SOCKS: 先绑 (拿 URL), accept 循环等 CoreState 就绪后再起。
-    let mut internal_socks_listener: Option<tokio::net::TcpListener> = None;
+    let mut internal_socks_listener: Option<crate::proxy::internal_socks::InternalSocksListener> =
+        None;
     if let Ok(content) = std::fs::read_to_string(config_path) {
         // 配置校验: 拼错的键此前被 serde 静默忽略 (用户永远不知道自己配了个寂寞),
         // 引用不存在的 outbound 也不会有任何提示。这里一次性把问题打出来。
@@ -218,6 +219,11 @@ pub(crate) async fn scan_runtime_config(config_path: &str) -> RuntimeScan {
                 );
             }
             if let Some(tuning) = config.tuning {
+                // SSRF 硬化: 额外封禁 RFC1918 / CGNAT / IPv6 ULA 私网段 (多用户公网 VPS 建议开)。
+                crate::net_util::set_block_private_targets(tuning.block_private_targets);
+                if tuning.block_private_targets {
+                    info!("block_private_targets enabled: RFC1918 / CGNAT / IPv6 ULA egress targets rejected (SSRF hardening)");
+                }
                 // 服务端 cipher agility 开关 (设进全局, control.rs 读)。
                 crate::crypto::cipher::set_server_cipher_agility(tuning.cipher_agility);
                 // TLS record padding 开关 (设进全局, CryptoWriter::new 读)。收端恒剥零无需开关。

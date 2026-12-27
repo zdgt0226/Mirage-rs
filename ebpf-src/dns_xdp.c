@@ -40,19 +40,26 @@ struct dns_hdr {
 //      单循环 + "长度字节/字符字节"状态机。**长度字节也进哈希** (2026-07-23 修碰撞):
 //      它是点分隔符的等价物, 不算入则 foo.bar.com 与 foobar.com 哈希相同 → 缓存串扰。
 // DNS 名 wire 格式最长 255 字节, 循环上界取 256。
-static __always_inline __u64 hash_domain(void *data, void *data_end, __u32 *offset) {
+// 返回值: 1 = 合法解析出 NUL 结尾的 QNAME; 0 = 截断 / 压缩指针 (0xC0) /
+// 非法 label 长度 / 256B 内未遇根标签。返回 0 时调用方必须 XDP_PASS ——
+// 绝不能哈希半个域名: 部分哈希会与缓存中合法域名碰撞, 把流量劫持到错 IP。
+static __always_inline int hash_domain(void *data, void *data_end, __u32 *offset, __u64 *out_hash) {
     __u64 hash = 5381;
     __u32 off = *offset;
     __u32 remaining = 0; // 当前 label 还剩几个字符待读; 0 表示下一字节是长度字节
 
     #pragma unroll
     for (int i = 0; i < 256; i++) {
-        if (data + off + 1 > data_end) break;
+        if (data + off + 1 > data_end) return 0; // 截断: 无法确认 QNAME 终止
         __u8 b = *((__u8 *)(data + off));
         off += 1;
         if (remaining == 0) {
-            if (b == 0) break;      // 根标签 → 域名结束
-            if (b > 63) break;      // 非法 label 长度
+            if (b == 0) {          // 根标签 → QNAME 合法结束
+                *offset = off;
+                *out_hash = hash;
+                return 1;
+            }
+            if (b > 63) return 0;  // 压缩指针或非法 label 长度 → 中止, 绝不哈希半个名字
             remaining = b;          // 进入该 label 的字符
             // ⚠️ 长度字节**必须**进哈希 (它是"点"的等价物): 否则 foo.bar.com 与
             //    foobar.com 字符序列相同 → 哈希碰撞 → DNS 缓存串扰。与用户态
@@ -65,8 +72,7 @@ static __always_inline __u64 hash_domain(void *data, void *data_end, __u32 *offs
             remaining -= 1;
         }
     }
-    *offset = off;
-    return hash;
+    return 0; // 256B 内未遇根标签 (或 label 未读完) → 畸形 QNAME, 中止
 }
 
 /**
@@ -117,22 +123,50 @@ int mirage_xdp_dns(struct xdp_md *ctx) {
 
     __u32 offset = sizeof(*eth) + sizeof(*iph) + sizeof(*udph) + sizeof(*dns);
 
-    // Hash the QNAME
-    __u64 domain_hash = hash_domain(data, data_end, &offset);
+    // Hash the QNAME. 解析失败 (截断/压缩指针/非法 label) 直接 XDP_PASS,
+    // 绝不哈希半个名字, 避免与缓存中合法域名碰撞而劫持流量。
+    __u64 domain_hash = 0;
+    if (!hash_domain(data, data_end, &offset, &domain_hash)) return XDP_PASS;
 
     // Check QTYPE and QCLASS
     if (data + offset + 4 > data_end) return XDP_PASS;
     __u16 qtype = bpf_ntohs(*((__u16 *)(data + offset)));
-    
-    // Only intercept A records (QTYPE 1)
-    if (qtype != 1) return XDP_PASS;
+    __u16 qclass = bpf_ntohs(*((__u16 *)(data + offset + 2)));
+
+    // Only intercept A records (QTYPE 1) in the IN class (QCLASS 1)
+    if (qtype != 1 || qclass != 1) return XDP_PASS;
 
     // Lookup Fake-IP in BPF Map
     __u32 *fake_ip = bpf_map_lookup_elem(&mirage_dns_cache, &domain_hash);
     if (!fake_ip) return XDP_PASS; // Cache miss, let userspace handle it
 
     // Cache hit! Construct DNS Response
-    
+
+    // 先快照 fake IP 并算好 answer 位置: bpf_xdp_adjust_tail 一旦失败, XDP_PASS
+    // 必须把原始未改动的查询包交还内核, 所以尾部扩容成功之前不得改动任何
+    // 头部字节 (MAC/IP/UDP/DNS flags)。
+    __u32 ip_val = *fake_ip;
+    __u32 answer_offset = offset + 4; // 越过 QTYPE(2) + QCLASS(2)
+
+    // 扩容 16 字节以容纳 answer 记录; 失败则原始查询干净放行。
+    if (bpf_xdp_adjust_tail(ctx, 16)) return XDP_PASS;
+
+    // adjust_tail 可能搬动缓冲区: 重新取 data/data_end 与全部头部指针。
+    data = (void *)(long)ctx->data;
+    data_end = (void *)(long)ctx->data_end;
+    eth = data;
+    iph = (void *)(eth + 1);
+    udph = (void *)(iph + 1);
+    dns = (void *)(udph + 1);
+
+    // 动任何字节之前重新校验全部头部 + answer 区边界 —— 若某项越界, 此时
+    // 包仍未被改动, XDP_PASS 安全。
+    if ((void *)(eth + 1) > data_end) return XDP_PASS;
+    if ((void *)(iph + 1) > data_end) return XDP_PASS;
+    if ((void *)(udph + 1) > data_end) return XDP_PASS;
+    if ((void *)(dns + 1) > data_end) return XDP_PASS;
+    if (data + answer_offset + 16 > data_end) return XDP_PASS;
+
     // 1. Swap MAC addresses
     __u8 tmp_mac[ETH_ALEN];
     __builtin_memcpy(tmp_mac, eth->h_source, ETH_ALEN);
@@ -155,19 +189,6 @@ int mirage_xdp_dns(struct xdp_md *ctx) {
 
     // 5. Append Answer section
     // QNAME is already there, we append a pointer to it + Type + Class + TTL + RDLENGTH + RDATA
-    int answer_offset = offset + 4;
-    
-    // We need to grow the packet to fit the 16-byte answer
-    // BPF helper bpf_xdp_adjust_tail
-    if (bpf_xdp_adjust_tail(ctx, 16)) return XDP_PASS;
-    
-    // Re-evaluate pointers after adjust_tail
-    data_end = (void *)(long)ctx->data_end;
-    data = (void *)(long)ctx->data;
-    
-    // Safety check again
-    if (data + answer_offset + 16 > data_end) return XDP_PASS;
-    
     // Write answer (16 bytes)
     // Name pointer (0xC00C) pointing to the QNAME
     *((__u16 *)(data + answer_offset)) = bpf_htons(0xC00C);
@@ -180,14 +201,9 @@ int mirage_xdp_dns(struct xdp_md *ctx) {
     // RDLENGTH (4)
     *((__u16 *)(data + answer_offset + 10)) = bpf_htons(4);
     // RDATA (Fake IP)
-    *((__u32 *)(data + answer_offset + 12)) = *fake_ip;
+    *((__u32 *)(data + answer_offset + 12)) = ip_val;
 
-    // 6. Update lengths and checksums
-    // Re-evaluate headers
-    eth = data;
-    iph = (void *)(eth + 1);
-    udph = (void *)(iph + 1);
-    
+    // 6. Update lengths and checksums (headers 已在 adjust_tail 后重新取值并校验边界)
     __u16 new_udp_len = bpf_ntohs(udph->len) + 16;
     udph->len = bpf_htons(new_udp_len);
     iph->tot_len = bpf_htons(bpf_ntohs(iph->tot_len) + 16);
@@ -207,7 +223,7 @@ int mirage_xdp_dns(struct xdp_md *ctx) {
     __u32 csum = 0;
     __u16 *ptr = (__u16 *)iph;
     #pragma unroll
-    for (int i = 0; i < sizeof(*iph) / 2; i++) {
+    for (__u32 i = 0; i < sizeof(*iph) / 2; i++) {
         csum += *ptr++;
     }
     csum = (csum & 0xffff) + (csum >> 16);

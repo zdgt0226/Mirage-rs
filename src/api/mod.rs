@@ -29,7 +29,7 @@ use axum::{
 };
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use arc_swap::ArcSwap;
 use crate::config_watcher::CoreState;
 
@@ -258,16 +258,45 @@ async fn auth_mw(
     next.run(req).await
 }
 
+/// 请求是否经 HTTPS 到达: URI scheme 为 https, 或反向代理 (nginx 等) 终止 TLS 后透传
+/// `X-Forwarded-Proto: https` (取逗号分隔列表的**第一个** token, 去首尾空白, 大小写不敏感)。
+fn request_is_https(uri: &Uri, headers: &HeaderMap) -> bool {
+    if uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+}
+
+/// 构造 mirage_token 的 Set-Cookie 值。**仅 HTTPS 请求才追加 `Secure`** —— 纯 HTTP 的 LAN
+/// 访问 (如 http://192.0.2.10:9090) 下浏览器会直接拒收 Secure cookie, 导致永远登不上;
+/// 反之 HTTPS 下不追加则 cookie 可能经明文信道发送。
+fn build_auth_cookie(token: &str, is_https: bool) -> String {
+    let mut cookie = format!("mirage_token={token}; HttpOnly; SameSite=Strict; Path=/");
+    if is_https {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
 /// 根路由: 服务 SPA。若带合法 ?token= 则顺手种 HttpOnly cookie, 之后 SPA 的 fetch 自动带,
 /// 无需改前端。(能走到这里说明 auth_mw 已放行, 即 token 合法或未启用鉴权。)
-async fn serve_root(State(app): State<AppState>, uri: Uri) -> Response {
+async fn serve_root(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
     let html = Html(include_str!("index.html"));
     if let (Some(expected), Some(q)) = (app.gui_token.as_ref(), uri.query()) {
         for kv in q.split('&') {
             if let Some(t) = kv.strip_prefix("token=") {
                 if ct_eq(t.as_bytes(), expected.as_bytes()) {
                     // SameSite=Strict + HttpOnly: 防 CSRF 自动带 cookie 到跨站 + 防 JS 读取。
-                    let cookie = format!("mirage_token={t}; HttpOnly; SameSite=Strict; Path=/");
+                    // Secure 按请求是否 HTTPS 条件追加 (见 build_auth_cookie)。
+                    let cookie = build_auth_cookie(t, request_is_https(&uri, &headers));
                     return ([(header::SET_COOKIE, cookie)], html).into_response();
                 }
             }
@@ -311,11 +340,28 @@ async fn get_version() -> axum::Json<serde_json::Value> {
     }))
 }
 
+/// SSE `/events` 并发连接上限: 每个挂住的连接占一个 tokio task + 流, 无上限时恶意/
+/// 异常 EventSource 重连可无限堆积拖垮资源。达上限后新连接直接 429。
+const MAX_SSE_CLIENTS: usize = 32;
+static SSE_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_SSE_CLIENTS)));
+
 /// GET /api/v1/events —— SSE 推流 (契约 §08 P3): 每秒推 overview 快照, 替代前端 1s 轮询。
 /// EventSource 无法设 header, 故此端点经 `?token=` 查询鉴权 (auth_mw 对 /events 放行 query)。
 async fn get_events(State(app): State<AppState>) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
+    // 并发上限: try-acquire 一个 permit, 拿不到直接 429。permit 移入 SSE 流持有整个流
+    // 生命周期, 客户端断开/流结束即自动释放。
+    let Ok(permit) = SSE_SEMAPHORE.clone().try_acquire_owned() else {
+        return err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_sse_clients",
+            "SSE 连接数已达上限",
+            vec![],
+        );
+    };
     let stream = async_stream::stream! {
+        let _permit = permit; // 持有整个流生命周期 (客户端断开即自动释放)。
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             tick.tick().await;
@@ -607,5 +653,53 @@ mod tests {
             assert!(!rebinding_host_ok("192.0.2.10.evil.example", l));
             assert!(!rebinding_host_ok("", l));
         }
+    }
+
+    #[test]
+    fn auth_cookie_secure_only_on_https() {
+        // 纯 HTTP (无 scheme、无 X-Forwarded-Proto) → 不得带 Secure,
+        // 否则 LAN http://192.0.2.10:9090 下浏览器拒收 cookie, 登录永远失败。
+        let uri: Uri = "/?token=t".parse().unwrap();
+        let h = HeaderMap::new();
+        assert!(!request_is_https(&uri, &h));
+        let cookie = build_auth_cookie("tok", request_is_https(&uri, &h));
+        assert_eq!(cookie, "mirage_token=tok; HttpOnly; SameSite=Strict; Path=/");
+        assert!(!cookie.contains("Secure"), "HTTP 下 cookie 不得带 Secure");
+
+        // 直连 https:// scheme → Secure。
+        let uri_tls: Uri = "https://192.0.2.10:9090/?token=t".parse().unwrap();
+        assert!(request_is_https(&uri_tls, &HeaderMap::new()));
+        let cookie_tls = build_auth_cookie("tok", request_is_https(&uri_tls, &HeaderMap::new()));
+        assert!(cookie_tls.ends_with("; Secure"), "HTTPS 下 cookie 必须带 Secure");
+
+        // 反代终止 TLS: X-Forwarded-Proto: https (含大小写/空白/逗号列表变体)。
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(request_is_https(&uri, &h));
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", " HTTPS , http".parse().unwrap());
+        assert!(request_is_https(&uri, &h), "首个 token 为 https (含空白/大小写) 应识别");
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", "http, https".parse().unwrap());
+        assert!(!request_is_https(&uri, &h), "首个 token 为 http → 非 https");
+    }
+
+    #[test]
+    fn sse_permits_bound_concurrent_clients() {
+        // 与 get_events 同一资源: 持满 MAX_SSE_CLIENTS 个 permit (模拟 SSE 连接占满) 后,
+        // 新连接拿不到 permit → get_events 走 429 (too_many_sse_clients) 分支。
+        let mut permits: Vec<tokio::sync::OwnedSemaphorePermit> = Vec::new();
+        for _ in 0..MAX_SSE_CLIENTS {
+            permits.push(SSE_SEMAPHORE.clone().try_acquire_owned().expect("应能拿到 permit"));
+        }
+        assert!(
+            SSE_SEMAPHORE.clone().try_acquire_owned().is_err(),
+            "占满后 get_events 应返回 429"
+        );
+        let resp = err_resp(StatusCode::TOO_MANY_REQUESTS, "too_many_sse_clients", "SSE 连接数已达上限", vec![]);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        // 释放一个 → 恢复访问。
+        drop(permits.pop());
+        assert!(SSE_SEMAPHORE.clone().try_acquire_owned().is_ok(), "释放后应能拿到 permit");
     }
 }

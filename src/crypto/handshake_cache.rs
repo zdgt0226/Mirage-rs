@@ -1,5 +1,6 @@
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use tokio::sync::Mutex;
 use tokio::net::TcpStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8,35 +9,83 @@ use rand::RngExt;
 use ring::agreement::{self, EphemeralPrivateKey};
 use ring::rand::SystemRandom;
 
-static HANDSHAKE_CACHE: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+/// 每 camouflage_host 缓存注册表上限。多入站服务器各有一个 camouflage_host, 基数有限;
+/// 满表且新键时整体清空 (与 DNS 缓存同策略, 粗暴但有界)。
+const MAX_HOST_CACHES: usize = 64;
 /// 模板超过此时长未成功刷新就告警 (刷新周期 30min; 6h = 连续失败 12 次)。
 const STALE_WARN_SECS: u64 = 6 * 3600;
-static WARMING_UP: AtomicBool = AtomicBool::new(false);
-/// 最近一次向伪装站建连的 TCP connect 耗时 (微秒, 0=尚无)。供 auth-succ 时序对齐的 RTT 初值:
-/// 这条路径本来就在启动预热 + 30 分钟刷新时各跑一次 → 拿它播种 EWMA **零新增流量**。
-static LAST_CONNECT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 最近一次向伪装站建连的 TCP connect 耗时 (微秒, 0=尚无; **跨主机的进程级最后值**, 供旧调用方)。
+/// 供 auth-succ 时序对齐的 RTT 初值: 这条路径本来就在启动预热 + 30 分钟刷新时各跑一次 →
+/// 拿它播种 EWMA **零新增流量**。按主机隔离的值见 [`last_connect_us_for`]。
+static LAST_CONNECT_US: AtomicU64 = AtomicU64::new(0);
 
 /// 见 `LAST_CONNECT_US`。返回微秒, 0 = 尚未测到。
 pub fn last_connect_us() -> u64 {
     LAST_CONNECT_US.load(Ordering::Relaxed)
 }
 
-/// 30 分钟刷新后台任务只 spawn 一次 (主动预热或懒预热谁先谁 spawn).
-static REFRESH_SPAWNED: AtomicBool = AtomicBool::new(false);
+/// 单个 camouflage_host 的全部握手缓存状态。原为进程全局单例 —— 多入站服务器
+/// (不同 camouflage_host) 共用一份: 入站 B 会回放入站 A 的 ServerHello (auth-succ)
+/// 而 auth-fail 又转发到 B 自己的真站 →  trivial 可识别的主动探测指纹。分区后互不污染。
+struct HostCache {
+    templates: Mutex<Vec<Vec<u8>>>,
+    warming_up: AtomicBool,
+    refresh_spawned: AtomicBool,
+    /// 最近一次**成功**装上模板的 Unix 秒。用于陈旧告警 (见 `install_templates`)。
+    last_ok_secs: AtomicU64,
+    /// 最近一次向**本主机**伪装站建连的 TCP connect 耗时 (微秒, 0=尚无)。
+    last_connect_us: AtomicU64,
+}
 
-struct WarmGuard;
-impl Drop for WarmGuard {
-    fn drop(&mut self) {
-        WARMING_UP.store(false, Ordering::SeqCst);
+impl HostCache {
+    fn new() -> Self {
+        Self {
+            templates: Mutex::new(Vec::new()),
+            warming_up: AtomicBool::new(false),
+            refresh_spawned: AtomicBool::new(false),
+            last_ok_secs: AtomicU64::new(0),
+            last_connect_us: AtomicU64::new(0),
+        }
     }
 }
 
-fn cache() -> &'static Mutex<Vec<Vec<u8>>> {
-    HANDSHAKE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+/// 按 camouflage_host (规范化小写) 分区的缓存注册表。
+static HOST_CACHES: LazyLock<std::sync::Mutex<HashMap<String, Arc<HostCache>>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// 取出 (或创建) 指定 camouflage_host 的缓存。
+fn host_cache(camouflage_host: &str) -> Arc<HostCache> {
+    let key = camouflage_host.to_lowercase();
+    let mut registry = HOST_CACHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = registry.get(&key) {
+        return entry.clone();
+    }
+    // 有界: 满表且是新键 → 整体清空再插。
+    if registry.len() >= MAX_HOST_CACHES {
+        registry.clear();
+    }
+    let entry = Arc::new(HostCache::new());
+    registry.insert(key, entry.clone());
+    entry
 }
 
-/// 最近一次**成功**装上模板的 Unix 秒。用于陈旧告警 (见 `install_templates`)。
-static LAST_OK_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 同 [`last_connect_us`], 但返回**指定 camouflage_host** 的值 (0 = 尚未测到)。
+pub fn last_connect_us_for(camouflage_host: &str) -> u64 {
+    host_cache(camouflage_host).last_connect_us.load(Ordering::Relaxed)
+}
+
+/// 预热守卫: Drop 时只清**本主机**的 warming_up (全局版会误清别的主机的懒预热)。
+struct WarmGuard {
+    cache: Arc<HostCache>,
+}
+impl Drop for WarmGuard {
+    fn drop(&mut self) {
+        self.cache.warming_up.store(false, Ordering::SeqCst);
+    }
+}
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -61,7 +110,7 @@ pub(crate) fn merge_templates(old: Vec<Vec<u8>>, mut new: Vec<Vec<u8>>) -> Vec<V
     }
 }
 
-/// 装上一批新模板。
+/// 装上一批新模板 (写入**本主机**的缓存)。
 ///
 /// 两个不变量 (都关系到反指纹):
 /// 1. **不漏多样性**: 部分成功 (如 5 个并发 fetch 只回了 1 个) 不应把旧模板集整体替换成 1 条 ——
@@ -69,9 +118,9 @@ pub(crate) fn merge_templates(old: Vec<Vec<u8>>, mut new: Vec<Vec<u8>>) -> Vec<V
 /// 2. **陈旧可观测**: 刷新失败时旧模板会一直被回放。若伪装站已轮换证书/密钥, 回放的
 ///    ServerHello 会与真站当前状态不一致（可区分）。无法自动判定轮换, 故一旦超过
 ///    `STALE_WARN_SECS` 就周期性告警, 由运维介入。
-async fn install_templates(new: Vec<Vec<u8>>) {
+async fn install_templates(entry: &HostCache, new: Vec<Vec<u8>>) {
     if new.is_empty() {
-        let last = LAST_OK_SECS.load(Ordering::Relaxed);
+        let last = entry.last_ok_secs.load(Ordering::Relaxed);
         if last != 0 {
             let age = now_secs().saturating_sub(last);
             if age > STALE_WARN_SECS {
@@ -83,13 +132,13 @@ async fn install_templates(new: Vec<Vec<u8>>) {
         }
         return;
     }
-    let mut guard = cache().lock().await;
+    let mut guard = entry.templates.lock().await;
     let kept_old = new.len() < BATCH;
     let old = std::mem::take(&mut *guard);
     *guard = merge_templates(old, new);
     let n = guard.len();
     drop(guard);
-    LAST_OK_SECS.store(now_secs(), Ordering::Relaxed);
+    entry.last_ok_secs.store(now_secs(), Ordering::Relaxed);
     if kept_old {
         warn!("template refresh only retrieved partial set, merged with old set (now {n} entries) - preventing replay diversity collapse");
     }
@@ -142,9 +191,10 @@ async fn fetch_batch(host: &str) -> Vec<Vec<u8>> {
     out
 }
 
-/// 启动一次性的 30 分钟刷新后台任务 (幂等, 全局只一个).
+/// 启动一次性的 30 分钟刷新后台任务 (幂等, **每主机**一个; 主动预热或懒预热谁先谁 spawn).
 fn spawn_refresh_task(camouflage_host: &str) {
-    if REFRESH_SPAWNED.swap(true, Ordering::SeqCst) {
+    let entry = host_cache(camouflage_host);
+    if entry.refresh_spawned.swap(true, Ordering::SeqCst) {
         return;
     }
     let host = camouflage_host.to_string();
@@ -152,7 +202,7 @@ fn spawn_refresh_task(camouflage_host: &str) {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1800)).await;
             let templates = fetch_batch(&host).await;
-            install_templates(templates).await;
+            install_templates(&entry, templates).await;
         }
     });
 }
@@ -164,20 +214,21 @@ fn spawn_refresh_task(camouflage_host: &str) {
 /// camouflage 不可达时最多阻塞 ~5s (fetch 内建超时) 后返回, cache 留空由懒路径
 /// 在首连接时重试 (降级但不阻塞启动过久).
 pub async fn prewarm(camouflage_host: &str) {
-    if !cache().lock().await.is_empty() {
+    let entry = host_cache(camouflage_host);
+    if !entry.templates.lock().await.is_empty() {
         return; // 已有模板
     }
-    if WARMING_UP.swap(true, Ordering::SeqCst) {
+    if entry.warming_up.swap(true, Ordering::SeqCst) {
         return; // 已在预热 (启动阶段理论上不会撞)
     }
-    let _guard = WarmGuard;
+    let _guard = WarmGuard { cache: entry.clone() };
     info!("Prewarming HandshakeCache from {} at startup", camouflage_host);
     let templates = fetch_batch(camouflage_host).await;
     if !templates.is_empty() {
-        let mut guard = cache().lock().await;
+        let mut guard = entry.templates.lock().await;
         guard.extend(templates);
         info!("HandshakeCache prewarmed with {} real templates", guard.len());
-        LAST_OK_SECS.store(now_secs(), Ordering::Relaxed);
+        entry.last_ok_secs.store(now_secs(), Ordering::Relaxed);
     } else {
         warn!(
             "HandshakeCache prewarm got no templates from {} - will retry lazily on first connection",
@@ -201,22 +252,23 @@ pub async fn get_server_hello_pfs(
     server_random_override: Option<&[u8; 32]>,
 ) -> (Vec<u8>, [u8; 32]) {
     let client_session_id = get_session_id(client_hello).unwrap_or(&[]);
+    let entry = host_cache(camouflage_host);
 
     // 末尾统一覆写 ServerHello.random 并返回 (flight, server_random)。
     let apply = |flight: Vec<u8>| -> (Vec<u8>, [u8; 32]) {
         apply_server_random(flight, server_random_override)
     };
 
-    if cache().lock().await.is_empty() {
+    if entry.templates.lock().await.is_empty() {
         // 主动预热正常应已填充; 走到这说明预热失败或未运行 —— 懒预热兜底.
-        if !WARMING_UP.swap(true, Ordering::SeqCst) {
-            let _guard = WarmGuard;
+        if !entry.warming_up.swap(true, Ordering::SeqCst) {
+            let _guard = WarmGuard { cache: entry.clone() };
             info!("HandshakeCache empty, lazy-warming from {}", camouflage_host);
             let templates = fetch_batch(camouflage_host).await;
-            let mut guard = cache().lock().await;
+            let mut guard = entry.templates.lock().await;
             if !templates.is_empty() {
                 guard.extend(templates);
-                LAST_OK_SECS.store(now_secs(), Ordering::Relaxed);
+                entry.last_ok_secs.store(now_secs(), Ordering::Relaxed);
             } else {
                 // WARN 而非 ERROR: 这是**优雅降级**, 非故障 —— 拉不到真模板 (无外网/camouflage
                 // 不可达的 VPS/容器很常见) 就用恒完整的合成 fallback, 握手照常。降级为 WARN 免得
@@ -229,18 +281,18 @@ pub async fn get_server_hello_pfs(
         } else {
             // 别人正在预热, 等它完成
             let mut attempts = 0;
-            while WARMING_UP.load(Ordering::SeqCst) && attempts < 50 {
+            while entry.warming_up.load(Ordering::SeqCst) && attempts < 50 {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 attempts += 1;
             }
-            if cache().lock().await.is_empty() {
+            if entry.templates.lock().await.is_empty() {
                 let fb = fallback_server_hello(client_hello, client_session_id);
                 return apply(patch_server_hello(&fb, client_session_id));
             }
         }
     }
 
-    let guard = cache().lock().await;
+    let guard = entry.templates.lock().await;
     let template_idx = rand::rng().random_range(0..guard.len());
     let response = guard[template_idx].clone();
     drop(guard);
@@ -251,8 +303,9 @@ pub async fn get_server_hello_pfs(
 async fn fetch_real_server_hello(host: &str) -> anyhow::Result<Vec<u8>> {
     // 解析与连接: 走 resolver 缓存 (尊重 `tuning.dns_tcp_resolver`) 后连 IP。
     // 旧实现直接 `TcpStream::connect(host:443)` 每次走 getaddrinfo —— 出向 UDP 被封的 VPS 上
-    // 根本取不到真模板 (只能回落合成模板)。这里顺带把 **connect 耗时**记进全局, 作为 auth-succ
-    // 时序对齐的 RTT 初值 (解析排在计时之外 → 样本只含 TCP connect)。
+    // 根本取不到真模板 (只能回落合成模板)。这里顺带把 **connect 耗时**记进本主机的缓存
+    // (并同步旧版全局值, 供 RTT 播种旧调用方), 作为 auth-succ 时序对齐的 RTT 初值
+    // (解析排在计时之外 → 样本只含 TCP connect)。
     let hostname = crate::net_util::extract_hostname(host);
     let (h, port) = crate::proxy::resolver::split_host_port(host).unwrap_or((hostname, 443));
     let ip = match h.parse::<std::net::IpAddr>() {
@@ -268,7 +321,9 @@ async fn fetch_real_server_hello(host: &str) -> anyhow::Result<Vec<u8>> {
         TcpStream::connect(std::net::SocketAddr::new(ip, port)),
     )
     .await??;
-    LAST_CONNECT_US.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let connect_us = t0.elapsed().as_micros() as u64;
+    host_cache(host).last_connect_us.store(connect_us, Ordering::Relaxed);
+    LAST_CONNECT_US.store(connect_us, Ordering::Relaxed);
 
     let mut session_id = [0u8; 32];
     rand::fill(&mut session_id);
@@ -776,7 +831,7 @@ mod tests {
         assert_eq!(j + 5 + flight_len, sh.len(), "总长度自洽");
     }
 
-    use super::{fetch_real_server_hello, template_is_complete};
+    use super::{fetch_real_server_hello, last_connect_us_for, template_is_complete};
     #[allow(unused_imports)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -872,6 +927,11 @@ mod tests {
         });
         let res = fetch_real_server_hello(&addr.to_string()).await;
         assert!(res.is_err(), "只回 ServerHello 的不完整模板必须被拒, 得到: {:?}", res.map(|b| b.len()));
+        // connect 已成功 (耗时已记录), 只是模板不完整被拒 → 每主机 connect 耗时必须已写入。
+        assert!(
+            last_connect_us_for(&addr.to_string()) > 0,
+            "fetch 成功后必须记录本主机的 connect 耗时"
+        );
     }
 
     fn extract_key_share(flight: &[u8]) -> Option<(u16, Vec<u8>)> {
@@ -1161,5 +1221,43 @@ mod tests {
         pool = merge_templates(pool, full.clone());
         assert_eq!(pool.len(), BATCH, "整批成功后池收缩回整批大小");
         assert_eq!(pool, full);
+    }
+}
+
+#[cfg(test)]
+mod host_isolation_tests {
+    use super::*;
+
+    /// 两个不同 camouflage_host 的模板缓存与 last_connect_us 必须完全隔离
+    /// (多入站服务器各有 camouflage_host; 共用全局 = 入站 B 回放入站 A 的
+    /// ServerHello → 主动探测可识别指纹)。
+    #[tokio::test]
+    async fn two_hosts_isolated_templates_and_connect_us() {
+        let a = host_cache("a.example.com");
+        let b = host_cache("b.example.com");
+
+        // 同主机 (含大小写规范化) → 同一个 Arc。
+        assert!(Arc::ptr_eq(&a, &host_cache("a.example.com")));
+        assert!(Arc::ptr_eq(&a, &host_cache("A.EXAMPLE.COM")));
+        assert!(!Arc::ptr_eq(&a, &b), "不同主机必须是不同分区");
+
+        a.templates.lock().await.push(vec![0xAA; 16]);
+        a.last_connect_us.store(1234, Ordering::Relaxed);
+        a.last_ok_secs.store(9999, Ordering::Relaxed);
+
+        assert_eq!(
+            b.templates.lock().await.len(),
+            0,
+            "b 的模板缓存必须与 a 隔离"
+        );
+        assert_eq!(
+            b.last_connect_us.load(Ordering::Relaxed),
+            0,
+            "b 的 connect 耗时必须与 a 隔离"
+        );
+        assert_eq!(b.last_ok_secs.load(Ordering::Relaxed), 0);
+
+        assert_eq!(last_connect_us_for("a.example.com"), 1234);
+        assert_eq!(last_connect_us_for("b.example.com"), 0);
     }
 }

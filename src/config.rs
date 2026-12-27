@@ -441,6 +441,9 @@ pub enum InboundConfig {
         /// 是否允许服务端直连回环与链路本地目标 (默认 false, 拒绝 SSRF)。
         /// 为 true 时放开回环 (127.0.0.0/8, ::1)、链路本地 (169.254.0.0/16, fe80::/10) 及云元数据地址。
         /// ⚠️ 安全风险警告: 开启后认证客户端可直连本机管理 API (如 :9090) 或偷取云元数据凭据。
+        /// 注意: RFC1918 (10/8, 172.16/12, 192.168/16)、IPv6 ULA (fc00::/7)、CGNAT (100.64.0.0/10)
+        /// 等私网段不受本开关影响, 默认仍放行; 如需额外封禁 (防内网跳板), 设
+        /// `tuning.block_private_targets = true` (该开关仅在本开关为 false 时生效)。
         #[serde(default)]
         allow_local_targets: bool,
     },
@@ -1542,6 +1545,13 @@ pub struct TuningConfig {
     /// 是 slowloris 总兜底。不设 = `2×RTT` (clamp 100~500ms) / 1000ms / 5000ms。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_hello_guard: Option<ClientHelloGuardConfig>,
+    /// **服务端** SSRF 硬化开关 (默认 false)。开启后出站除默认拒绝回环/链路本地/组播/
+    /// 本机地址外, 额外封禁私网段: RFC1918 (10/8, 172.16/12, 192.168/16)、CGNAT
+    /// (100.64.0.0/10) 与 IPv6 ULA (fc00::/7)。**多用户公网 VPS 服务端应设为 true** ——
+    /// 防认证客户端借机跳向内网 (LAN 设备 / 云内网 / k8s 控制面)。默认 false 保留局域网
+    /// 访问 (向后兼容)。入站 allow_local_targets=true 时不生效 (回环等已放开)。
+    #[serde(default)]
+    pub block_private_targets: bool,
     /// selector 手动选择持久化文件路径。
     /// 未配时默认: 若配了 gui.stats_persist_path (如 stats_client.json) 则为其同目录下按同名区分的
     /// selector_state_client.json (同机服务端 / 客户端不共用一个文件);
@@ -1690,6 +1700,18 @@ pub struct GeoSource {
     /// 国内服务器拉 GitHub 可设 proxy, 客户端通常 direct 即可 (除非 GitHub 被屏).
     #[serde(default)]
     pub via: GeoVia,
+    /// 期望的 .dat 文件 SHA-256 摘要 (64 个 hex 字符)。配置后**落地前强制校验**,
+    /// 不匹配则保留旧文件, 防止被篡改/投毒的规则覆盖生效。
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// 可选的 `.sha256sum` 文件 URL (标准 `sha256sum` 输出, 取第一个 64-hex token
+    /// 作为期望摘要)。与 `sha256` 同时存在时以 `sha256` 为准。
+    #[serde(default)]
+    pub sha256_url: Option<String>,
+    /// 允许 `http://` 下载源 (默认 false: 仅 https; 回环地址 127.0.0.1/[::1]/localhost
+    /// 始终放行, 便于本地测试)。
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]

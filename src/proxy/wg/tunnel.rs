@@ -57,6 +57,9 @@ pub struct WgTunnel {
     next_port: std::sync::atomic::AtomicU32,
     /// 隧道内 DNS 解析器 (配了 `dns` 才有)。每条隧道一份缓存。
     pub(crate) dns: Option<super::dns::TunnelDns>,
+    /// pump 是否还活着。pump 退出 (致命错误 / panic / abort) 时经 RAII guard 置 `false`,
+    /// 调用方据此发现死隧道并重建。
+    alive: Arc<std::sync::atomic::AtomicBool>,
     pump: tokio::task::JoinHandle<()>,
 }
 
@@ -83,6 +86,37 @@ fn smol_now(start: std::time::Instant) -> SmolInstant {
     SmolInstant::from_millis(start.elapsed().as_millis() as i64)
 }
 
+/// 按 peer 地址族选本地绑定地址: v6 peer 绑 `[::]:0`, v4 peer 绑 `0.0.0.0:0`。
+/// 绑错地址族的话 `connect` 会直接报 "address family not supported" /
+/// "cannot assign requested address"。
+pub(crate) fn bind_addr_for(peer: std::net::SocketAddr) -> &'static str {
+    match peer {
+        std::net::SocketAddr::V6(_) => "[::]:0",
+        std::net::SocketAddr::V4(_) => "0.0.0.0:0",
+    }
+}
+
+/// 把 peer endpoint 解析成单个具体 `SocketAddr`。
+///
+/// 已是字面量地址 (`192.0.2.1:51820` / `[2001:db8::1]:51820`) 时直接用, 不打 DNS;
+/// 否则走 `lookup_host` (支持域名)。v4/v6 都解析出来时优先 IPv4; 只有 v6 可用
+/// (endpoint 是 `[v6]:port` 或域名只有 v6 记录) 时用 v6。
+async fn resolve_peer_endpoint(endpoint: &str) -> Result<std::net::SocketAddr> {
+    if let Ok(addr) = endpoint.parse::<std::net::SocketAddr>() {
+        return Ok(addr);
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(endpoint)
+        .await
+        .with_context(|| format!("WireGuard: failed to resolve endpoint {endpoint}"))?
+        .collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .with_context(|| format!("WireGuard: endpoint {endpoint} resolved to no address"))
+}
+
 impl WgTunnel {
     /// 建立隧道: 绑本地 UDP、connect 到 peer endpoint、装配 smoltcp 接口, 并起 pump 任务。
     ///
@@ -97,11 +131,13 @@ impl WgTunnel {
                 MAX_MTU
             );
         }
-        // 本地绑 0.0.0.0:0; connect 后 send/recv 只与该 peer 通信。
-        let udp = UdpSocket::bind("0.0.0.0:0")
+        // 先解析 peer, 再按 peer 地址族绑本地 socket (v6 peer 必须绑 [::]:0);
+        // connect 后 send/recv 只与该 peer 通信。
+        let peer_addr = resolve_peer_endpoint(&cfg.endpoint).await?;
+        let udp = UdpSocket::bind(bind_addr_for(peer_addr))
             .await
             .context("WireGuard: failed to bind local UDP socket")?;
-        udp.connect(&cfg.endpoint)
+        udp.connect(peer_addr)
             .await
             .with_context(|| format!("WireGuard: failed to connect to peer endpoint {}", cfg.endpoint))?;
         let udp = Arc::new(udp);
@@ -129,7 +165,8 @@ impl WgTunnel {
         }));
 
         let wake = Arc::new(Notify::new());
-        let pump = tokio::spawn(pump(inner.clone(), udp, start, wake.clone()));
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let pump = tokio::spawn(pump(inner.clone(), udp, start, wake.clone(), alive.clone()));
 
         Ok(Self {
             inner,
@@ -139,8 +176,14 @@ impl WgTunnel {
             // 起点随机: 不同隧道/不同进程不要都从 1024 开始复用同一批端口。
             next_port: std::sync::atomic::AtomicU32::new(fastrand::u32(..)),
             dns: cfg.dns.map(super::dns::TunnelDns::new),
+            alive,
             pump,
         })
+    }
+
+    /// pump 任务是否还活着。`false` 表示隧道已死 (pump 已退出), 调用方应重建。
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 分配一个隧道内本端端口。
@@ -201,17 +244,62 @@ fn drain_queued(g: &mut TunnelInner, out: &mut Vec<Vec<u8>>) {
     }
 }
 
-/// pump 主循环。任一步失败只记日志继续 —— 隧道是尽力而为, 单个包出错不该拆掉整条隧道。
+/// RAII 守卫: pump 无论怎么退出 (正常返回 / panic / 任务被 abort) 都把隧道标记为已死,
+/// 调用方靠 `is_alive()` 发现并重建。
+struct AliveDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for AliveDrop {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// UDP recv 的错误是否"暂时性" (peer 重启、瞬时 ICMP 不可达等) —— 这类错误不该拆隧道,
+/// 重试即可。
+///
+/// Linux 上已 connect 的 UDP socket 收到 ICMP Port Unreachable (如对端进程重启、旧
+/// 五元组失效) 时 recv 返回 ECONNREFUSED; peer 主机/网络瞬时不可达则报
+/// EHOSTUNREACH/ENETUNREACH 等。这些都自行恢复 —— WG 的重传/keepalive 会重建会话。
+fn is_transient_udp_recv_err(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        e.kind(),
+        ErrorKind::ConnectionRefused | ErrorKind::Interrupted | ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = e.raw_os_error() {
+        return matches!(
+            code,
+            libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::ECONNRESET
+                | libc::EHOSTDOWN
+                | libc::ENETDOWN
+                | libc::EMSGSIZE
+        );
+    }
+    false
+}
+
+/// pump 主循环。任一步失败只记日志继续 —— 隧道是尽力而为, 单个包出错不该拆掉整条隧道;
+/// 只有 recv 遇到非暂时性致命错误才退出 (并经 `AliveDrop` 把 `alive` 置 false)。
 async fn pump(
     inner: Arc<Mutex<TunnelInner>>,
     udp: Arc<UdpSocket>,
     start: std::time::Instant,
     wake: Arc<Notify>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let _alive_guard = AliveDrop(alive);
+
     let mut net_buf = vec![0u8; MAX_DATAGRAM];
     let mut dec_buf = vec![0u8; MAX_DATAGRAM];
     let mut tick = tokio::time::interval(TIMER_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // 暂时性 recv 错误的日志限速用: 至多 10s 一条, 免得对端持续不可达时刷屏。
+    let mut last_transient_err_log: Option<std::time::Instant> = None;
 
     loop {
         // 每轮产出一批待发数据报, 统一在锁外发送。
@@ -221,7 +309,20 @@ async fn pump(
                 let n = match r {
                     Ok(n) => n,
                     Err(e) => {
-                        tracing::debug!("[WG] UDP recv failed, tunnel exiting: {e}");
+                        if is_transient_udp_recv_err(&e) {
+                            // 暂时性错误 (peer 重启 / 瞬时 ICMP 不可达): 不拆隧道, 稍候重试。
+                            // sleep 防对端持续不可达时紧循环烧 CPU; 日志限速防刷屏。
+                            let now = std::time::Instant::now();
+                            if last_transient_err_log
+                                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10))
+                            {
+                                tracing::debug!("[WG] transient UDP recv error, will retry: {e}");
+                                last_transient_err_log = Some(now);
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                        tracing::warn!("[WG] UDP recv failed (fatal), tunnel exiting: {e}");
                         return;
                     }
                 };
@@ -427,5 +528,55 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(count, 1, "隧道 drop 后 pump 仍持有 inner —— 任务泄漏了");
+    }
+
+    /// 双栈绑定地址选择: v6 peer 绑 `[::]:0`, v4 peer 绑 `0.0.0.0:0`。
+    #[test]
+    fn bind_addr_for_matches_peer_family() {
+        assert_eq!(bind_addr_for("192.0.2.1:51820".parse().unwrap()), "0.0.0.0:0");
+        assert_eq!(bind_addr_for("0.0.0.0:0".parse().unwrap()), "0.0.0.0:0");
+        assert_eq!(bind_addr_for("[2001:db8::1]:51820".parse().unwrap()), "[::]:0");
+        assert_eq!(bind_addr_for("[::]:0".parse().unwrap()), "[::]:0");
+    }
+
+    /// 暂时性 recv 错误 (peer 重启的 ICMP 不可达等) 不得拆隧道; 真正致命的 (EBADF 等) 必须。
+    #[test]
+    fn transient_recv_err_classification() {
+        use std::io::Error;
+        assert!(is_transient_udp_recv_err(&Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "icmp port unreachable",
+        )));
+        assert!(is_transient_udp_recv_err(&Error::new(std::io::ErrorKind::Interrupted, "e")));
+        assert!(is_transient_udp_recv_err(&Error::new(std::io::ErrorKind::WouldBlock, "e")));
+        #[cfg(unix)]
+        {
+            assert!(is_transient_udp_recv_err(&Error::from_raw_os_error(libc::EHOSTUNREACH)));
+            assert!(is_transient_udp_recv_err(&Error::from_raw_os_error(libc::ENETUNREACH)));
+            assert!(!is_transient_udp_recv_err(&Error::from_raw_os_error(libc::EBADF)));
+        }
+        assert!(!is_transient_udp_recv_err(&Error::new(std::io::ErrorKind::BrokenPipe, "e")));
+    }
+
+    /// 双栈: endpoint 为 IPv6 字面量 (`[::1]:port`) 时也能建隧道 —— 绑 `[::]:0` 并
+    /// connect 成功。主机没有 IPv6 loopback 时优雅跳过 (不算失败)。
+    #[tokio::test]
+    async fn connect_supports_ipv6_loopback_endpoint() {
+        let probe = match UdpSocket::bind("[::1]:0").await {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("IPv6 loopback unavailable on this host, skipping");
+                return;
+            }
+        };
+        let peer_addr = probe.local_addr().unwrap();
+        let t = tokio::time::timeout(
+            Duration::from_secs(3),
+            WgTunnel::connect(&cfg_to(peer_addr.to_string(), 1420)),
+        )
+        .await
+        .expect("connect 不该阻塞等握手")
+        .expect("对 IPv6 loopback endpoint 应能建隧道");
+        assert!(t.is_alive());
     }
 }

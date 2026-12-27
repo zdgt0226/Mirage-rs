@@ -102,13 +102,23 @@ pub(super) async fn handle_tcp_relay(
             ip: client_ip.and_then(crate::proxy::rate_limit::server_buckets_for),
             auth: session_auth.clone(),
         };
-        match &*outlet {
-            crate::proxy::upstream::UpstreamOutlet::Shadowsocks(ss) => {
-                relay_via_shadowsocks(target, initial_payload, reader, writer, ss, limits).await;
+        let mut cancel_rx = _conn.cancel_rx();
+        let conn_id = _conn.id();
+        tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|&v| v) => {
+                debug!("Mirage Server: conn #{} cancelled via monitor", conn_id);
             }
-            crate::proxy::upstream::UpstreamOutlet::Wireguard(wg) => {
-                relay_via_wireguard(target, initial_payload, reader, writer, wg, limits).await;
-            }
+            _ = async {
+                match &*outlet {
+                    crate::proxy::upstream::UpstreamOutlet::Shadowsocks(ss) => {
+                        relay_via_shadowsocks(target, initial_payload, reader, writer, ss, limits, _conn.counter()).await;
+                    }
+                    crate::proxy::upstream::UpstreamOutlet::Wireguard(wg) => {
+                        relay_via_wireguard(target, initial_payload, reader, writer, wg, limits, _conn.counter()).await;
+                    }
+                }
+            } => {}
         }
         return;
     }
@@ -346,7 +356,17 @@ pub(super) async fn handle_tcp_relay(
         dn_done_dn.set();
     };
 
-    tokio::join!(upload, download);
+    let mut cancel_rx = _conn.cancel_rx();
+    tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|&v| v) => {
+            abort_upstream(stop_fd);
+            debug!("Mirage Server: conn #{} cancelled via monitor", _conn.id());
+        }
+        _ = async {
+            tokio::join!(upload, download);
+        } => {}
+    }
 }
 
 /// 经 Shadowsocks 上游中转的 TCP 转发。
@@ -382,6 +402,7 @@ async fn relay_via_shadowsocks(
     mut writer: crate::crypto::aead::CryptoWriter<crate::proxy::tunnel::TunnelWrite>,
     ss: &crate::proxy::shadowsocks::SsConfig,
     limits: UpstreamLimits,
+    counter: crate::monitor::ConnCounter,
 ) {
     debug!("Mirage Server: via SS upstream {} forwarding to {}", ss.addr(), target);
     let (mut up_read, mut up_write, up_fd) =
@@ -403,6 +424,7 @@ async fn relay_via_shadowsocks(
                 reject_with_signal(&mut reader, &mut writer, crate::crypto::aead::TARGET_UNREACHABLE_CONNECT_FAILED).await;
                 return;
             }
+            counter.up(payload.len() as u64);
         }
     }
 
@@ -435,6 +457,8 @@ async fn relay_via_shadowsocks(
     let (target_up, target_dn) = (target.clone(), target);
 
     let up_lim = limits.clone();
+    let up_conn = counter.clone();
+    let dn_conn = counter;
     let upload = async move {
         let mut clean_end = false;
         let mut write_failed = false;
@@ -453,6 +477,7 @@ async fn relay_via_shadowsocks(
                         break;
                     }
                     up_clock.touch();
+                    up_conn.up(data.len() as u64);
                 }
                 Ok(Err(e)) => {
                     clean_end = crate::crypto::aead::is_close_notify(&e);
@@ -500,6 +525,7 @@ async fn relay_via_shadowsocks(
                         break;
                     }
                     dn_clock.touch();
+                    dn_conn.down(chunk.len() as u64);
                 }
                 Ok(Err(_)) => break,
                 Err(_) => {
@@ -545,6 +571,7 @@ async fn relay_via_wireguard(
     mut writer: crate::crypto::aead::CryptoWriter<crate::proxy::tunnel::TunnelWrite>,
     wg: &crate::proxy::upstream::WgUpstream,
     limits: UpstreamLimits,
+    counter: crate::monitor::ConnCounter,
 ) {
     debug!("Mirage Server: via WireGuard upstream {} forwarding to {}", wg.cfg.endpoint, target);
 
@@ -601,6 +628,7 @@ async fn relay_via_wireguard(
                 reject_with_signal(&mut reader, &mut writer, crate::crypto::aead::TARGET_UNREACHABLE_CONNECT_FAILED).await;
                 return;
             }
+            counter.up(payload.len() as u64);
         }
     }
 
@@ -617,6 +645,8 @@ async fn relay_via_wireguard(
     let (target_up, target_dn) = (target.clone(), target);
 
     let up_lim = limits.clone();
+    let up_conn = counter.clone();
+    let dn_conn = counter;
     let upload = async move {
         loop {
             if up_lim.exhausted() {
@@ -632,6 +662,7 @@ async fn relay_via_wireguard(
                         break;
                     }
                     up_clock.touch();
+                    up_conn.up(data.len() as u64);
                 }
                 Ok(Err(_)) => break,
                 Err(_) => {
@@ -680,6 +711,7 @@ async fn relay_via_wireguard(
                         break;
                     }
                     dn_clock.touch();
+                    dn_conn.down(n as u64);
                 }
                 Ok(Err(_)) => break,
                 Err(_) => {

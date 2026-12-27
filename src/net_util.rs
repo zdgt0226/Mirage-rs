@@ -163,7 +163,21 @@ pub fn clear_injected_local_ips_for_test() {
     refresh_local_ips();
 }
 
-/// 服务端出站目标 IP 白名单校验 (防 SSRF)。
+/// SSRF 硬化全局开关: 是否额外封禁 RFC1918 / CGNAT / IPv6 ULA 等私网段。
+/// 由 `startup.rs` 按 `tuning.block_private_targets` 设置 (默认 false = 不封, 保留局域网访问)。
+static BLOCK_PRIVATE_TARGETS: AtomicBool = AtomicBool::new(false);
+
+/// 设置 SSRF 私网段封禁开关 (启动时按 tuning 配置调用)。
+pub fn set_block_private_targets(block: bool) {
+    BLOCK_PRIVATE_TARGETS.store(block, Ordering::Relaxed);
+}
+
+/// 读取 SSRF 私网段封禁开关 (`egress_allowed` 每次调用读取)。
+pub fn block_private_targets() -> bool {
+    BLOCK_PRIVATE_TARGETS.load(Ordering::Relaxed)
+}
+
+/// 服务端出站目标 IP 白名单校验 (防 SSRF), 显式选项版。
 ///
 /// 默认 (allow_local = false) 拒绝:
 /// - 回环: 127.0.0.0/8, ::1 (防访问本机管理 API 等内部服务)
@@ -173,16 +187,32 @@ pub fn clear_injected_local_ips_for_test() {
 /// - 云元数据特殊地址: fd00:ec2::254 (AWS IPv6 元数据, 属 ULA), 100.100.100.200 (阿里云元数据, 属 CGNAT), 168.63.129.16 (Azure WireServer, 属公网段)
 /// - 本机自身网卡地址 (含公网 IP、docker 网桥等由 getifaddrs 枚举得到的所有接口 IP)
 ///
+/// - 整个 0.0.0.0/8 (不只 0.0.0.0): RFC 1122 下 Linux 中 0.0.0.1..=0.255.255.255 同样可达本机。
+///
+/// `block_private = true` 时额外拒绝:
+/// - RFC1918 私网: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+/// - CGNAT: 100.64.0.0/10 (RFC 6598)
+/// - IPv6 ULA: fc00::/7 (RFC 4193)
+///
+/// 面向多用户公网 VPS 服务端, 防认证客户端借机跳向内网 (LAN 设备 / 云内网 / k8s 控制面)。
+///
 /// 放行原则:
-/// - 先把 IPv4 映射的 IPv6 (::ffff:a.b.c.d) 还原成 IPv4 再判断, 防 `::ffff:127.0.0.1` 绕过。
-/// - RFC1918 (10/8, 172.16/12, 192.168/16)、其余 ULA (fc00::/7)、其余 CGNAT (100.64.0.0/10) 默认放行 (支持访问局域网)。
+/// - 先把 IPv4 映射的 IPv6 (::ffff:a.b.c.d) 还原成 IPv4 再判断, 防 `::ffff:127.0.0.1` 绕过;
+///   再解 NAT64 Well-Known Prefix `64:ff9b::/96` (RFC 6052 §2) —— 低 32 位携带内嵌 IPv4 地址,
+///   解开后按 IPv4 判断, 防 `64:ff9b::127.0.0.1` 之类绕过 SSRF 规则。
+/// - `block_private = false` 时 RFC1918 (10/8, 172.16/12, 192.168/16)、其余 ULA (fc00::/7)、其余 CGNAT (100.64.0.0/10) 默认放行 (支持访问局域网)。
 /// - allow_local = true 时放开回环、链路本地 (含云元数据) 与本机自身网卡地址, 但组播/广播始终拒绝。
-pub fn egress_allowed(ip: std::net::IpAddr, allow_local: bool) -> bool {
-    // 1. 先把 IPv4-mapped IPv6 (::ffff:a.b.c.d) 还原为 IPv4
+pub fn egress_allowed_with_options(ip: std::net::IpAddr, allow_local: bool, block_private: bool) -> bool {
+    // 1. 先把 IPv4-mapped IPv6 (::ffff:a.b.c.d) 还原为 IPv4;
+    //    再解 NAT64 Well-Known Prefix 64:ff9b::/96 (RFC 6052 §2)。
     let ip = match ip {
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 std::net::IpAddr::V4(v4)
+            } else if v6.segments()[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                // 低 32 位 (octets 12..16) 即内嵌 IPv4 地址, 解开后按 IPv4 判断。
+                let o = v6.octets();
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]))
             } else {
                 std::net::IpAddr::V6(v6)
             }
@@ -214,6 +244,11 @@ pub fn egress_allowed(ip: std::net::IpAddr, allow_local: bool) -> bool {
             if v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() {
                 return false;
             }
+            // 整个 0.0.0.0/8 拒绝 (不只 0.0.0.0): RFC 1122 下 Linux 中 0.0.0.1..=0.255.255.255
+            // 同样可达本机。
+            if v4.octets()[0] == 0 {
+                return false;
+            }
             // 阿里云元数据地址 100.100.100.200 (属于 CGNAT 100.64.0.0/10)
             if v4 == std::net::Ipv4Addr::new(100, 100, 100, 200) {
                 return false;
@@ -221,6 +256,16 @@ pub fn egress_allowed(ip: std::net::IpAddr, allow_local: bool) -> bool {
             // Azure WireServer 168.63.129.16 (属于公网段)
             if v4 == std::net::Ipv4Addr::new(168, 63, 129, 16) {
                 return false;
+            }
+            if block_private {
+                // RFC1918 私网 (10/8, 172.16/12, 192.168/16)
+                if v4.is_private() {
+                    return false;
+                }
+                // CGNAT 100.64.0.0/10 (RFC 6598)
+                if v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 0x40 {
+                    return false;
+                }
             }
         }
         std::net::IpAddr::V6(v6) => {
@@ -236,6 +281,12 @@ pub fn egress_allowed(ip: std::net::IpAddr, allow_local: bool) -> bool {
             if v6 == std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x0254) {
                 return false;
             }
+            if block_private {
+                // IPv6 ULA fc00::/7 (RFC 4193)
+                if (seg0 & 0xfe00) == 0xfc00 {
+                    return false;
+                }
+            }
         }
     }
 
@@ -247,9 +298,15 @@ pub fn egress_allowed(ip: std::net::IpAddr, allow_local: bool) -> bool {
     true
 }
 
+/// 见 `egress_allowed_with_options`。`block_private` 读 `tuning.block_private_targets` 设置的
+/// 全局开关 (默认 false = 不封 RFC1918 / ULA / CGNAT, 保留局域网访问)。
+pub fn egress_allowed(ip: std::net::IpAddr, allow_local: bool) -> bool {
+    egress_allowed_with_options(ip, allow_local, block_private_targets())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{egress_allowed, join_host_port};
+    use super::{egress_allowed, egress_allowed_with_options, join_host_port};
 
     /// 默认策略下应放行 —— 除非该地址恰好是跑测试这台机器的网卡地址 (本机地址恒拒)。
     /// 避免在网关 / 内网机器上因本机就是 192.168.1.1 之类而误挂。
@@ -346,6 +403,39 @@ mod tests {
         assert!(egress_allowed("168.63.129.16".parse().unwrap(), true), "Azure WireServer allow_local 应放行");
         assert!(!egress_allowed("::ffff:168.63.129.16".parse().unwrap(), false), "Azure WireServer 映射版默认应拒绝");
         assert!(egress_allowed("::ffff:168.63.129.16".parse().unwrap(), true), "Azure WireServer 映射版 allow_local 应放行");
+    }
+
+    #[test]
+    fn test_zero_point_eight_range_blocked_by_default() {
+        // 整个 0.0.0.0/8 拒绝 (不只 0.0.0.0): RFC 1122 下 Linux 中 0.0.0.1..=0.255.255.255 同样可达本机。
+        assert!(!egress_allowed("0.0.0.1".parse().unwrap(), false));
+        assert!(!egress_allowed("0.255.255.255".parse().unwrap(), false));
+    }
+
+    #[test]
+    fn test_nat64_wkp_unwrapped() {
+        // NAT64 Well-Known Prefix 64:ff9b::/96 (RFC 6052 §2): 低 32 位是内嵌 IPv4 地址, 必须解开后判断。
+        assert!(!egress_allowed("64:ff9b::127.0.0.1".parse().unwrap(), false), "NAT64 回环必须拒绝");
+        assert!(!egress_allowed("64:ff9b::169.254.169.254".parse().unwrap(), false), "NAT64 链路本地必须拒绝");
+        assert!(!egress_allowed("64:ff9b::0.0.0.1".parse().unwrap(), false), "NAT64 0.0.0.0/8 必须拒绝");
+        assert!(allowed_unless_local("64:ff9b::198.51.100.1"), "NAT64 公网地址应放行");
+    }
+
+    #[test]
+    fn test_block_private_targets_option() {
+        // block_private = true: 额外拒绝 RFC1918 / CGNAT / IPv6 ULA。
+        for s in ["10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "fc00::1", "fd12::1"] {
+            let ip: std::net::IpAddr = s.parse().unwrap();
+            assert!(!egress_allowed_with_options(ip, false, true), "{s} 在 block_private=true 时应拒绝");
+        }
+        // block_private = false: 保持旧行为 (局域网放行; 除非恰好是本机地址)。
+        for s in ["10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "fc00::1", "fd12::1"] {
+            let ip: std::net::IpAddr = s.parse().unwrap();
+            assert!(
+                egress_allowed_with_options(ip, false, false) || super::is_local_ip(&ip),
+                "{s} 在 block_private=false 时应放行 (除非本机地址)"
+            );
+        }
     }
 
     #[test]

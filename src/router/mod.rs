@@ -240,6 +240,30 @@ pub mod geo_updater;
 use crate::router::geo::{DomainType, load_geosite_dat, load_geoip_dat, load_singbox_json};
 use std::path::Path;
 
+/// 安全拼接 geodata 文件路径: `name` 只允许指向 `geodata_dir` 内部 —— 拒绝绝对路径与
+/// 任何 `..` / 根目录 / Windows 盘符前缀组件, 防止恶意配置的 geosite/geoip 字段让
+/// 引擎读取系统任意文件 (路径穿越)。
+pub(crate) fn safe_geodata_path(geodata_dir: &str, name: &str) -> Result<std::path::PathBuf, &'static str> {
+    if name.is_empty() {
+        return Err("geodata name is empty");
+    }
+    let p = Path::new(name);
+    if p.is_absolute() {
+        return Err("geodata name must be a relative path");
+    }
+    for comp in p.components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return Err("geodata name must not escape geodata_dir");
+        }
+    }
+    Ok(Path::new(geodata_dir).join(name))
+}
+
 struct KeywordMatcher {
     ac: AhoCorasick,
     pattern_to_rule_id: Vec<RuleId>,
@@ -368,7 +392,16 @@ impl RouterEngine {
                 let actual_site = geo_alias.get(site).unwrap_or(site);
                 
                 if actual_site.ends_with(".json") {
-                    let path = Path::new(geodata_dir).join(actual_site);
+                    let path = match safe_geodata_path(geodata_dir, actual_site) {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            tracing::error!(
+                                "Router: geosite '{}' path rejected ({}): must stay inside geodata_dir. Rules referencing this file will match nothing.",
+                                actual_site, reason
+                            );
+                            continue;
+                        }
+                    };
                     match load_singbox_json(&path) {
                         Ok((domains, cidrs)) => {
                             for net in cidrs {
@@ -404,7 +437,16 @@ impl RouterEngine {
                 } else if actual_site.contains(':') {
                     // filename.dat:tag
                     let parts: Vec<&str> = actual_site.splitn(2, ':').collect();
-                    let path = Path::new(geodata_dir).join(parts[0]);
+                    let path = match safe_geodata_path(geodata_dir, parts[0]) {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            tracing::error!(
+                                "Router: geosite '{}' path rejected ({}): must stay inside geodata_dir. Rules referencing this tag will match nothing.",
+                                actual_site, reason
+                            );
+                            continue;
+                        }
+                    };
                     match load_geosite_dat(&path, parts[1]) {
                         Ok(domains) => {
                             for d in domains {
@@ -433,7 +475,16 @@ impl RouterEngine {
                     }
                 } else {
                     // Standard v2ray geosite.dat
-                    let path = Path::new(geodata_dir).join("geosite.dat");
+                    let path = match safe_geodata_path(geodata_dir, "geosite.dat") {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            tracing::error!(
+                                "Router: geosite '{}' path rejected ({}): must stay inside geodata_dir. Rules referencing this tag will match nothing.",
+                                actual_site, reason
+                            );
+                            continue;
+                        }
+                    };
                     match load_geosite_dat(&path, actual_site) {
                         Ok(domains) => {
                             for d in domains {
@@ -468,7 +519,16 @@ impl RouterEngine {
                 let actual_ip_list = geo_alias.get(ip_list).unwrap_or(ip_list);
                 
                 if actual_ip_list.ends_with(".json") {
-                    let path = Path::new(geodata_dir).join(actual_ip_list);
+                    let path = match safe_geodata_path(geodata_dir, actual_ip_list) {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            tracing::error!(
+                                "Router: geoip '{}' path rejected ({}): must stay inside geodata_dir. Rules referencing this list will match nothing.",
+                                actual_ip_list, reason
+                            );
+                            continue;
+                        }
+                    };
                     match load_singbox_json(&path) {
                         Ok((_, cidrs)) => {
                             for net in cidrs {
@@ -486,7 +546,16 @@ impl RouterEngine {
                 } else if actual_ip_list.contains(':') {
                     // filename.dat:tag
                     let parts: Vec<&str> = actual_ip_list.splitn(2, ':').collect();
-                    let path = Path::new(geodata_dir).join(parts[0]);
+                    let path = match safe_geodata_path(geodata_dir, parts[0]) {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            tracing::error!(
+                                "Router: geoip '{}' path rejected ({}): must stay inside geodata_dir. Rules referencing this tag will match nothing.",
+                                actual_ip_list, reason
+                            );
+                            continue;
+                        }
+                    };
                     match load_geoip_dat(&path, parts[1]) {
                         Ok(cidrs) => {
                             for net in cidrs {
@@ -502,7 +571,16 @@ impl RouterEngine {
                         ),
                     }
                 } else {
-                    let path = Path::new(geodata_dir).join("geoip.dat");
+                    let path = match safe_geodata_path(geodata_dir, "geoip.dat") {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            tracing::error!(
+                                "Router: geoip '{}' path rejected ({}): must stay inside geodata_dir. Rules referencing this tag will match nothing.",
+                                actual_ip_list, reason
+                            );
+                            continue;
+                        }
+                    };
                     match load_geoip_dat(&path, actual_ip_list) {
                         Ok(cidrs) => {
                             for net in cidrs {
@@ -682,15 +760,23 @@ impl RouterEngine {
 
     /// 命中即 default 的包装: route_matched 无命中时回落 default_outbound。
     pub fn route(&self, req: RoutingRequest) -> OutboundTag {
-        self.route_matched(&req).unwrap_or_else(|| {
-            tracing::debug!(
-                "[ROUTE] {} :{}/{} -> [{}] (default outbound, no rule matched)",
-                req.domain.map(|d| d.to_string()).or_else(|| req.ip.map(|i| i.to_string())).unwrap_or_else(|| "?".into()),
-                req.port, req.protocol, self.default_outbound
-            );
-            self.default_hits.fetch_add(1, Ordering::Relaxed);
-            self.default_outbound.clone()
-        })
+        self.route_with_rule(req).0
+    }
+
+    /// 返回 `(outbound_tag, matched_rule_id)`：`None` 表示无显式规则命中，走默认出站。
+    pub fn route_with_rule(&self, req: RoutingRequest) -> (OutboundTag, Option<RuleId>) {
+        match self.route_matched_with_id(&req) {
+            Some((id, tag)) => (tag, Some(id)),
+            None => {
+                tracing::debug!(
+                    "[ROUTE] {} :{}/{} -> [{}] (default outbound, no rule matched)",
+                    req.domain.map(|d| d.to_string()).or_else(|| req.ip.map(|i| i.to_string())).unwrap_or_else(|| "?".into()),
+                    req.port, req.protocol, self.default_outbound
+                );
+                self.default_hits.fetch_add(1, Ordering::Relaxed);
+                (self.default_outbound.clone(), None)
+            }
+        }
     }
 
     /// 只读的默认出站 tag (供 DNS auto_classify 判定"未命中规则")。
@@ -701,6 +787,11 @@ impl RouterEngine {
     /// 返回命中的显式规则出站; **无任何规则命中 → None** (由调用方决定回落 default_outbound
     /// 还是走 auto_classify)。语义/顺序与 route() 完全一致, 只是不替调用方兜 default。
     pub fn route_matched(&self, req: &RoutingRequest) -> Option<OutboundTag> {
+        self.route_matched_with_id(req).map(|(_, tag)| tag)
+    }
+
+    /// 返回命中的 `(rule_id, outbound_tag)`；无规则命中返回 `None`。
+    pub fn route_matched_with_id(&self, req: &RoutingRequest) -> Option<(RuleId, OutboundTag)> {
         let mut candidate_counts: std::collections::HashMap<RuleId, usize> = std::collections::HashMap::new();
 
         if let Some(domain) = req.domain {
@@ -756,7 +847,7 @@ impl RouterEngine {
                     id
                 );
                 self.hit_counts[id].fetch_add(1, Ordering::Relaxed);
-                return Some(rule.outbound.clone());
+                return Some((id, rule.outbound.clone()));
             }
         }
         None
@@ -767,6 +858,24 @@ impl RouterEngine {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn safe_geodata_path_confines_to_dir() {
+        // 合法: 普通文件名与子路径 (仍落在 geodata_dir 内)
+        assert_eq!(
+            safe_geodata_path("/etc/mirage/geo", "geosite.dat").unwrap(),
+            std::path::Path::new("/etc/mirage/geo/geosite.dat")
+        );
+        assert_eq!(
+            safe_geodata_path("/etc/mirage/geo", "sub/custom.json").unwrap(),
+            std::path::Path::new("/etc/mirage/geo/sub/custom.json")
+        );
+        // 非法: `..` 穿越 / 绝对路径 / 空名 —— 绝不允许读到 geodata_dir 之外
+        assert!(safe_geodata_path("/etc/mirage/geo", "../secret.json").is_err());
+        assert!(safe_geodata_path("/etc/mirage/geo", "sub/../../secret.json").is_err());
+        assert!(safe_geodata_path("/etc/mirage/geo", "/etc/passwd").is_err());
+        assert!(safe_geodata_path("/etc/mirage/geo", "").is_err());
+    }
 
     #[test]
     fn test_router_engine() {

@@ -41,12 +41,38 @@ async fn verify_userpass(
     }
 }
 
+/// SOCKS5 握手超时: 防慢速/静默客户端占住连接资源 (连上不发数据即拒)。
+pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 执行 SOCKS5 握手 (带 [`HANDSHAKE_TIMEOUT`] 超时, 见 [`handshake_with_timeout`])。
+pub async fn handshake(
+    stream: &mut TcpStream,
+    auth: Option<&crate::config::InboundAuth>,
+) -> Result<SocksCommand> {
+    handshake_with_timeout(stream, auth, HANDSHAKE_TIMEOUT).await
+}
+
+/// 把握手包进 `timeout`; 时长由参数传入, 便于单测注入短超时, 生产路径用 [`HANDSHAKE_TIMEOUT`]。
+pub(crate) async fn handshake_with_timeout(
+    stream: &mut TcpStream,
+    auth: Option<&crate::config::InboundAuth>,
+    timeout: std::time::Duration,
+) -> Result<SocksCommand> {
+    match tokio::time::timeout(timeout, handshake_inner(stream, auth)).await {
+        Ok(r) => r,
+        Err(_) => Err(anyhow!(
+            "socks5 handshake timed out after {}s",
+            timeout.as_secs()
+        )),
+    }
+}
+
 /// 执行 SOCKS5 握手，解析并返回目标地址及命令类型。
 ///
 /// `auth` 为 `Some` 时**强制** RFC 1929 用户名/密码认证 (方法 0x02); 为 `None` 时沿用
 /// 无认证 (方法 0x00)。注意: 配了 auth 就不再接受 0x00 —— 否则客户端只要声明"我不想认证"
 /// 就能绕过, 等于没鉴权。
-pub async fn handshake(
+async fn handshake_inner(
     stream: &mut TcpStream,
     auth: Option<&crate::config::InboundAuth>,
 ) -> Result<SocksCommand> {
@@ -140,7 +166,7 @@ pub async fn handshake(
 
 #[cfg(test)]
 mod auth_tests {
-    use super::{handshake, SocksCommand};
+    use super::{handshake, handshake_with_timeout, SocksCommand};
     use crate::config::InboundAuth;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -227,5 +253,16 @@ mod auth_tests {
 
         cli.write_all(CONNECT_REQ).await.unwrap();
         assert!(h.await.unwrap().is_ok());
+    }
+
+    /// 静默客户端 (连上什么都不发、也不断开): 必须超时返回错误而不是永远挂住。
+    #[tokio::test]
+    async fn handshake_with_timeout_fires_on_silent_peer() {
+        // _cli 必须保活: 静默 ≠ 断开 (客户端一断就是 EOF 错误而非超时)。
+        let (mut srv, _cli) = pair().await;
+        let res =
+            handshake_with_timeout(&mut srv, None, std::time::Duration::from_millis(80)).await;
+        let e = res.expect_err("静默对端应触发握手超时");
+        assert!(e.to_string().contains("timed out"), "错误应指明超时: {e}");
     }
 }

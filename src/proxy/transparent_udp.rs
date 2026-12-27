@@ -266,33 +266,43 @@ fn acquire_reply(replies: &Replies, orig_dst: SocketAddrV4) -> Option<Arc<UdpSoc
 }
 
 /// 封 Mirage UDP 隧道帧: [2B bodyLen][ATYP=3][1B dlen][domain][2B port][payload]。
-/// 与服务端 mirage_server::udp_relay 的解码格式一致。调用方须保证 domain≤255、
-/// 4+dlen+payload ≤ u16::MAX。
-fn frame_udp_domain(domain: &str, port: u16, payload: &[u8]) -> Vec<u8> {
-    let dlen = domain.len().min(255);
+/// 与服务端 mirage_server::udp_relay 的解码格式一致。domain > 255 (dlen u8 放不下,
+/// 静默截断会发往错误主机) 或 body 长度 > u16::MAX 时返回 None —— 调用方必须丢弃
+/// 该数据报, 不可静默截断 corrupt 隧道流。
+fn frame_udp_domain(domain: &str, port: u16, payload: &[u8]) -> Option<Vec<u8>> {
+    if domain.len() > 255 {
+        return None;
+    }
+    let dlen = domain.len();
     let body_len = 1 + 1 + dlen + 2 + payload.len();
+    if body_len > u16::MAX as usize {
+        return None;
+    }
     let mut f = Vec::with_capacity(2 + body_len);
     f.extend_from_slice(&(body_len as u16).to_be_bytes());
     f.push(0x03);
     f.push(dlen as u8);
-    f.extend_from_slice(&domain.as_bytes()[..dlen]);
+    f.extend_from_slice(domain.as_bytes());
     f.extend_from_slice(&port.to_be_bytes());
     f.extend_from_slice(payload);
-    f
+    Some(f)
 }
 
 /// 封 Mirage UDP 隧道帧 (裸 IPv4 目的): [2B bodyLen][ATYP=1][4B IP][2B port][payload]。
 /// tc_divert 抓来的无 DNS 裸公网 IP UDP (QUIC/网游) 走这条, 服务端 udp_relay 按
-/// ATYP=1 直接构造地址不解析。调用方须保证 7+payload ≤ u16::MAX。
-fn frame_udp_ipv4(ip: &Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
+/// ATYP=1 直接构造地址不解析。body 长度 > u16::MAX 时返回 None, 调用方丢弃该数据报。
+fn frame_udp_ipv4(ip: &Ipv4Addr, port: u16, payload: &[u8]) -> Option<Vec<u8>> {
     let body_len = 1 + 4 + 2 + payload.len();
+    if body_len > u16::MAX as usize {
+        return None;
+    }
     let mut f = Vec::with_capacity(2 + body_len);
     f.extend_from_slice(&(body_len as u16).to_be_bytes());
     f.push(0x01);
     f.extend_from_slice(&ip.octets());
     f.extend_from_slice(&port.to_be_bytes());
     f.extend_from_slice(payload);
-    f
+    Some(f)
 }
 
 /// 从累积 buffer 解一帧回程 [2B len][ATYP][ADDR][2B port][payload], 返回
@@ -572,6 +582,8 @@ async fn setup_flow(
     let _conn = crate::monitor::register(target_str, inbound_tag.to_string(), tag.clone(), "udp", None, Some(client.ip().to_string()), None);
     _conn.counter().up(first_payload.len() as u64);
     let conn_ctr = _conn.counter();
+    let mut cancel_rx = _conn.cancel_rx();
+    let conn_id = _conn.id();
 
     // 下行限速 (device_profiles rate_limit_kbps): 按 LAN 设备源 IP 取桶, policing (令牌不足丢包)。
     // 每流解析一次 (跨该 IP 全部流共享同一桶)。上行在主循环逐包 policing (见 start_transparent_udp)。
@@ -580,6 +592,7 @@ async fn setup_flow(
         .rate_limiter
         .buckets_for(std::net::IpAddr::V4(*client.ip()));
 
+    let flow_fut = async {
     match route {
         // ── Direct 腿: 本地解析 + 直发 UDP socket ──
         Route::Direct => {
@@ -861,18 +874,17 @@ async fn setup_flow(
             // 机会式合帧: 每次 send_data 前用 try_recv 把此刻已排队的数据报一并打包成一条
             // TLS 记录 (见 UPLINK_COALESCE_CAP), 拉大/打散记录尺寸抗长度指纹, 不等新包故近零延迟。
             let uplink = async move {
-                // 单个数据报封帧: 超大 (u16 帧长放不下, 真实 UDP 极少 >60KB) 则丢, 返回 None。
+                // 单个数据报封帧: 超大 (u16 帧长放不下, 真实 UDP 极少 >60KB) 或域名过长
+                // (>255) → frame_* 返回 None → 丢弃该包 (好过静默截断 corrupt 隧道流)。
                 let mk_frame = |pkt: &[u8]| -> Option<Vec<u8>> {
-                    match &target {
-                        UdpTarget::Domain(d) => {
-                            (1 + 1 + d.len() + 2 + pkt.len() <= u16::MAX as usize)
-                                .then(|| frame_udp_domain(d, port, pkt))
-                        }
-                        UdpTarget::Ip(ip) => {
-                            (1 + 4 + 2 + pkt.len() <= u16::MAX as usize)
-                                .then(|| frame_udp_ipv4(ip, port, pkt))
-                        }
+                    let f = match &target {
+                        UdpTarget::Domain(d) => frame_udp_domain(d, port, pkt),
+                        UdpTarget::Ip(ip) => frame_udp_ipv4(ip, port, pkt),
+                    };
+                    if f.is_none() {
+                        debug!("[TPROXY-UDP] datagram ({}B) unframeable (oversized/long domain), dropping", pkt.len());
                     }
+                    f
                 };
                 loop {
                     let pkt = match tokio::time::timeout(IDLE_TIMEOUT, rx.recv()).await {
@@ -952,6 +964,14 @@ async fn setup_flow(
             }
         }
     }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|&v| v) => {
+            debug!("[TPROXY-UDP] conn #{} ({:?}) cancelled via monitor", conn_id, key);
+        }
+        _ = flow_fut => {}
+    }
 
     // teardown (session 移除 + reply refs--) 由 FlowGuard::drop 保证执行。
     debug!(
@@ -989,7 +1009,7 @@ mod tests {
     #[test]
     fn frame_ipv4_bytes_and_roundtrip() {
         // ATYP=1 8.8.8.8:53 payload "dns"; body=1+4+2+3=10
-        let f = frame_udp_ipv4(&"8.8.8.8".parse().unwrap(), 53, b"dns");
+        let f = frame_udp_ipv4(&"8.8.8.8".parse().unwrap(), 53, b"dns").unwrap();
         assert_eq!(&f[0..2], &[0x00, 0x0A]); // bodyLen=10
         assert_eq!(f[2], 0x01); // ATYP IPv4
         assert_eq!(&f[3..7], &[8, 8, 8, 8]);
@@ -1004,7 +1024,7 @@ mod tests {
     #[test]
     fn frame_domain_bytes() {
         // ATYP=3 "ab.com":443 payload "hi"; body=1+1+6+2+2=12
-        let f = frame_udp_domain("ab.com", 443, b"hi");
+        let f = frame_udp_domain("ab.com", 443, b"hi").unwrap();
         assert_eq!(&f[0..2], &[0x00, 0x0C]); // bodyLen=12
         assert_eq!(f[2], 0x03); // ATYP domain
         assert_eq!(f[3], 6); // dlen
@@ -1026,7 +1046,7 @@ mod tests {
     #[test]
     fn parse_domain_frame_roundtrip() {
         // frame_udp_domain 产出的帧, parse 应能取回 payload (ATYP=3 也解析)
-        let f = frame_udp_domain("x.io", 8080, b"PING");
+        let f = frame_udp_domain("x.io", 8080, b"PING").unwrap();
         let (payload, consumed) = parse_udp_frame_payload(&f).unwrap();
         assert_eq!(payload, b"PING");
         assert_eq!(consumed, f.len());
@@ -1048,10 +1068,34 @@ mod tests {
     }
 
     #[test]
+    fn frame_udp_domain_rejects_oversized() {
+        // domain=256 字节: dlen u8 放不下 → None (不静默截断成错误主机)
+        let d = "a".repeat(256);
+        assert!(frame_udp_domain(&d, 53, b"").is_none());
+        // domain=255 字节: 合法边界
+        let d = "a".repeat(255);
+        assert!(frame_udp_domain(&d, 53, b"").is_some());
+        // body > u16::MAX → None
+        let big = vec![0u8; u16::MAX as usize];
+        assert!(frame_udp_domain("a.b", 53, &big).is_none(), "超大 payload 应返回 None");
+    }
+
+    #[test]
+    fn frame_udp_ipv4_rejects_oversized_payload() {
+        let ip: std::net::Ipv4Addr = "192.0.2.1".parse().unwrap();
+        // payload.len() > u16::MAX - 7 → body 超 u16 → None
+        let big = vec![0u8; u16::MAX as usize - 7 + 1];
+        assert!(frame_udp_ipv4(&ip, 53, &big).is_none(), "超大 payload 应返回 None");
+        // body 恰好 u16::MAX: 合法边界
+        let ok = vec![0u8; u16::MAX as usize - 7];
+        assert!(frame_udp_ipv4(&ip, 53, &ok).is_some());
+    }
+
+    #[test]
     fn parse_two_frames_in_buffer() {
         // 一次 recv 收到两帧, 逐帧解析
-        let mut buf = frame_udp_domain("a.b", 1, b"one");
-        buf.extend(frame_udp_domain("c.d", 2, b"two"));
+        let mut buf = frame_udp_domain("a.b", 1, b"one").unwrap();
+        buf.extend(frame_udp_domain("c.d", 2, b"two").unwrap());
         let (p1, c1) = parse_udp_frame_payload(&buf).unwrap();
         assert_eq!(p1, b"one");
         let (p2, _) = parse_udp_frame_payload(&buf[c1..]).unwrap();

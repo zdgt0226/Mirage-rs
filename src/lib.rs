@@ -33,7 +33,9 @@ pub mod api;
 mod startup;
 
 use anyhow::Result;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
 use tracing::{info, warn, error};
 
 /// 监听非回环地址却没配 auth = **开放代理**: 任何能连到该端口的人都能白嫖隧道,
@@ -53,6 +55,94 @@ fn warn_if_open_proxy(kind: &str, listen: &str, port: u16, has_auth: bool) {
          Please add \"auth\": {{\"username\": \"...\", \"password\": \"...\"}} to this inbound, \
          or change listen back to 127.0.0.1 for local-only use."
     );
+}
+
+/// 入站连接计数默认上限: 全局 4096、单 IP 512。
+const INBOUND_MAX_GLOBAL: usize = 4096;
+const INBOUND_MAX_PER_IP: usize = 512;
+
+/// 单 IP 计数键: 先把 v4-mapped v6 归一成 v4 (复用 [`normalize_peer_ip`](crate::proxy::handler::normalize_peer_ip)),
+/// 再把纯 v6 的低 64 位抹 0 (按 /64 前缀分组) —— 否则单一 /64 就能用海量地址绕过单 IP 上限。
+fn inbound_conn_key(ip: IpAddr) -> IpAddr {
+    match crate::proxy::handler::normalize_peer_ip(ip) {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !0xffff_ffff_ffff_ffff)),
+        v4 => v4,
+    }
+}
+
+/// 入站连接计数器状态 (全局 + 按 IP 计数)。
+struct InboundConnInner {
+    global: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+/// 入站连接计数: 全局 + 单 IP 双重上限, RAII 守卫 drop 时归还名额。
+///
+/// 防单一来源用海量连接占满入站名额 (slowloris / 连接洪水): 达上限即关新连接而非排队。
+/// 锁用普通 std Mutex —— 计数操作只有几次哈希表操作、从不 await, 无需异步锁; 容忍中毒。
+pub(crate) struct InboundConnLimiter {
+    inner: Arc<Mutex<InboundConnInner>>,
+    max_global: usize,
+    max_per_ip: usize,
+}
+
+/// 连接名额守卫: drop 时归还 (全局计数 -1; 该 IP 计数 -1, 归零时移除 map 条目)。
+pub(crate) struct InboundConnGuard {
+    inner: Arc<Mutex<InboundConnInner>>,
+    key: IpAddr,
+}
+
+impl Drop for InboundConnGuard {
+    fn drop(&mut self) {
+        // Drop 里不 unwrap 锁, 容忍中毒 (与 mirage_server 的 ConnIpGuard 同理)。
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.global = inner.global.saturating_sub(1);
+        if let Some(c) = inner.per_ip.get_mut(&self.key) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                inner.per_ip.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Default for InboundConnLimiter {
+    fn default() -> Self {
+        Self::with_limits(INBOUND_MAX_GLOBAL, INBOUND_MAX_PER_IP)
+    }
+}
+
+impl InboundConnLimiter {
+    /// 自定义上限 (供单测注入小上限; 生产用 [`Default::default`])。
+    pub(crate) fn with_limits(max_global: usize, max_per_ip: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(InboundConnInner {
+                global: 0,
+                per_ip: HashMap::new(),
+            })),
+            max_global,
+            max_per_ip,
+        }
+    }
+
+    /// 取一个连接名额; 全局或单 IP 任一达上限返回 None (调用方直接关闭连接)。
+    pub(crate) fn try_acquire(&self, peer: IpAddr) -> Option<InboundConnGuard> {
+        let key = inbound_conn_key(peer);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.global >= self.max_global {
+            return None;
+        }
+        let cur = inner.per_ip.get(&key).copied().unwrap_or(0);
+        if cur >= self.max_per_ip {
+            return None;
+        }
+        inner.global += 1;
+        inner.per_ip.insert(key, cur + 1);
+        Some(InboundConnGuard {
+            inner: self.inner.clone(),
+            key,
+        })
+    }
 }
 
 /// 把配置里的上游出口翻译成运行期的 [`UpstreamOutlet`]。配了就说明本服务端当**中转站**。
@@ -404,7 +494,7 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
         }
         #[cfg(not(feature = "gui"))]
         {
-            let _ = (&gui_listen, &gui_token); // 抑制未用告警 (headless 构建)
+            let _ = (&gui_listen, &gui_token, &gui_cors_origins); // 抑制未用告警 (headless 构建)
             warn!(
                 "config has gui.enabled but this binary was built without WebUI (feature `gui` not enabled) - console unavailable. \
                  For console, please use default build (with gui)."
@@ -433,15 +523,42 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
                 tokio::spawn(async move {
                     if let Ok(listener) = tokio::net::TcpListener::bind(&listen_addr).await {
                         info!("SOCKS5 listening on {}", listen_addr);
-                        while let Ok((stream, _)) = listener.accept().await {
-                            let st = state_clone.clone();
-                            let ebp = ebpf_clone.clone();
-                            let fm = fake_mapper_clone.clone();
-                            let au = auth.clone();
-                            let tg = inbound_tag.clone();
-                            tokio::spawn(async move {
-                                crate::proxy::handler::handle_client(stream, st, ebp, fm, au, Some(tg)).await;
-                            });
+                        // 连接双重上限守卫: 达上限即关不排队 (防 slowloris / 连接洪水占满名额)。
+                        let limiter = Arc::new(InboundConnLimiter::default());
+                        loop {
+                            match listener.accept().await {
+                                Ok((stream, peer)) => {
+                                    let Some(guard) = limiter.try_acquire(peer.ip()) else {
+                                        warn!(
+                                            "SOCKS5 inbound connection limit reached, closing {}",
+                                            peer.ip()
+                                        );
+                                        drop(stream);
+                                        continue;
+                                    };
+                                    let st = state_clone.clone();
+                                    let ebp = ebpf_clone.clone();
+                                    let fm = fake_mapper_clone.clone();
+                                    let au = auth.clone();
+                                    let tg = inbound_tag.clone();
+                                    tokio::spawn(async move {
+                                        let _guard = guard;
+                                        crate::proxy::handler::handle_client(
+                                            stream,
+                                            st,
+                                            ebp,
+                                            fm,
+                                            au,
+                                            Some(tg),
+                                        )
+                                        .await;
+                                    });
+                                }
+                                Err(e) => {
+                                    error!("SOCKS5 accept error: {}", e);
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                }
+                            }
                         }
                     } else {
                         error!("Failed to bind SOCKS5 on {}", listen_addr);
@@ -466,13 +583,32 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
                 tokio::spawn(async move {
                     if let Ok(listener) = tokio::net::TcpListener::bind(&listen_addr).await {
                         info!("Shadowsocks inbound listening on {} (SIP004 {:?})", listen_addr, m);
-                        while let Ok((stream, _)) = listener.accept().await {
-                            let st = state_clone.clone();
-                            let pwc = pw.clone();
-                            let tg = inbound_tag.clone();
-                            tokio::spawn(async move {
-                                crate::proxy::ss_inbound::handle_ss_client(stream, st, m, pwc, tg).await;
-                            });
+                        // 连接双重上限守卫: 达上限即关不排队 (防 slowloris / 连接洪水占满名额)。
+                        let limiter = Arc::new(InboundConnLimiter::default());
+                        loop {
+                            match listener.accept().await {
+                                Ok((stream, peer)) => {
+                                    let Some(guard) = limiter.try_acquire(peer.ip()) else {
+                                        warn!("Shadowsocks inbound connection limit reached, closing {}", peer.ip());
+                                        drop(stream);
+                                        continue;
+                                    };
+                                    let st = state_clone.clone();
+                                    let pwc = pw.clone();
+                                    let tg = inbound_tag.clone();
+                                    tokio::spawn(async move {
+                                        let _guard = guard;
+                                        crate::proxy::ss_inbound::handle_ss_client(
+                                            stream, st, m, pwc, tg,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                Err(e) => {
+                                    error!("Shadowsocks accept error: {}", e);
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                }
+                            }
                         }
                     } else {
                         error!("Failed to bind Shadowsocks inbound on {}", listen_addr);
@@ -568,15 +704,42 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
                 tokio::spawn(async move {
                     if let Ok(listener) = tokio::net::TcpListener::bind(&listen_addr).await {
                         tracing::info!("Mixed inbound listening on {}", listen_addr);
-                        while let Ok((stream, _)) = listener.accept().await {
-                            let st = state_clone.clone();
-                            let ebp = ebpf_clone.clone();
-                            let fm = fake_mapper_clone.clone();
-                            let au = auth.clone();
-                            let tg = inbound_tag.clone();
-                            tokio::spawn(async move {
-                                crate::proxy::mixed::handle_client(stream, st, ebp, fm, au, Some(tg)).await;
-                            });
+                        // 连接双重上限守卫: 达上限即关不排队 (防 slowloris / 连接洪水占满名额)。
+                        let limiter = Arc::new(InboundConnLimiter::default());
+                        loop {
+                            match listener.accept().await {
+                                Ok((stream, peer)) => {
+                                    let Some(guard) = limiter.try_acquire(peer.ip()) else {
+                                        warn!(
+                                            "Mixed inbound connection limit reached, closing {}",
+                                            peer.ip()
+                                        );
+                                        drop(stream);
+                                        continue;
+                                    };
+                                    let st = state_clone.clone();
+                                    let ebp = ebpf_clone.clone();
+                                    let fm = fake_mapper_clone.clone();
+                                    let au = auth.clone();
+                                    let tg = inbound_tag.clone();
+                                    tokio::spawn(async move {
+                                        let _guard = guard;
+                                        crate::proxy::mixed::handle_client(
+                                            stream,
+                                            st,
+                                            ebp,
+                                            fm,
+                                            au,
+                                            Some(tg),
+                                        )
+                                        .await;
+                                    });
+                                }
+                                Err(e) => {
+                                    error!("Mixed accept error: {}", e);
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                }
+                            }
                         }
                     } else {
                         tracing::error!("Failed to bind Mixed inbound on {}", listen_addr);
@@ -727,3 +890,86 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
     std::process::exit(0);
 }
 
+#[cfg(test)]
+mod inbound_conn_limiter_tests {
+    use super::{inbound_conn_key, InboundConnLimiter};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn v4(o1: u8, o2: u8, o3: u8, o4: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(o1, o2, o3, o4))
+    }
+
+    #[test]
+    fn default_limits_are_4096_and_512() {
+        let l = InboundConnLimiter::default();
+        assert_eq!(l.max_global, 4096);
+        assert_eq!(l.max_per_ip, 512);
+    }
+
+    #[test]
+    fn per_ip_cap_enforced_and_released_on_drop() {
+        let l = InboundConnLimiter::with_limits(100, 2);
+        let a = v4(10, 0, 0, 1);
+        let g1 = l.try_acquire(a).unwrap();
+        let g2 = l.try_acquire(a).unwrap();
+        assert!(l.try_acquire(a).is_none(), "单 IP 达上限应拒");
+
+        // IPv6 /64 分组: 同一 /64 的两个地址共享单 IP 上限。
+        let v6a = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1));
+        let v6b = IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0xdb8, 0, 1, 0xffff, 0xffff, 0xffff, 0xffff,
+        ));
+        assert_eq!(
+            inbound_conn_key(v6a),
+            inbound_conn_key(v6b),
+            "同一 /64 应归入同一计数键"
+        );
+        let h1 = l.try_acquire(v6a).unwrap();
+        let h2 = l.try_acquire(v6b).unwrap();
+        assert!(
+            l.try_acquire(v6a).is_none(),
+            "同 /64 的两个地址应共享单 IP 上限"
+        );
+
+        // Drop 归还: 全部名额归还后, map 应清理为空。
+        drop(g1);
+        drop(g2);
+        drop(h1);
+        drop(h2);
+        let inner = l.inner.lock().unwrap();
+        assert!(inner.per_ip.is_empty(), "全部归还后 per_ip map 应清理为空");
+        assert_eq!(inner.global, 0);
+    }
+
+    #[test]
+    fn global_cap_across_distinct_ips_and_released_on_drop() {
+        let l = InboundConnLimiter::with_limits(3, 100);
+        let ga = l.try_acquire(v4(1, 1, 1, 1)).unwrap();
+        let gb = l.try_acquire(v4(2, 2, 2, 2)).unwrap();
+        let gc = l.try_acquire(v4(3, 3, 3, 3)).unwrap();
+        assert!(
+            l.try_acquire(v4(4, 4, 4, 4)).is_none(),
+            "全局达上限应拒 (即使是新 IP)"
+        );
+
+        drop(gb);
+        let gd = l.try_acquire(v4(5, 5, 5, 5)).unwrap();
+        drop(ga);
+        drop(gc);
+        drop(gd);
+        let inner = l.inner.lock().unwrap();
+        assert_eq!(inner.global, 0);
+        assert!(inner.per_ip.is_empty());
+    }
+
+    #[test]
+    fn v4_mapped_v6_normalizes_to_v4() {
+        assert_eq!(
+            inbound_conn_key(IpAddr::V6(Ipv6Addr::new(
+                0, 0, 0, 0, 0, 0xffff, 0x0102, 0x0304
+            ))),
+            v4(1, 2, 3, 4),
+            "v4-mapped v6 应归一成 v4"
+        );
+    }
+}

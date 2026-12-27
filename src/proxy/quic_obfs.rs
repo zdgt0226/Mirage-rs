@@ -23,6 +23,20 @@ const SALT_LEN: usize = 8;
 /// 混淆开时 QUIC 包最大值 —— 留 SALT_LEN 头余量, 保证 obfs 包 (+8B) 仍 ≤ 常见 1500 MTU 不分片。
 pub const OBFS_MAX_UDP_PAYLOAD: u16 = 1444;
 
+/// 按 inner socket 的 `max_receive_segments()` 计算 obfs 层应请求的收包段数。
+///
+/// 线上 obfs 包 = QUIC (≤ `OBFS_MAX_UDP_PAYLOAD`) + `SALT_LEN` 头, 故 inner 合并 n 段时 buffer 还须
+/// 预留 `n * SALT_LEN` 字节的头部空间: 请求 `n + ceil(n * SALT_LEN / OBFS_MAX_UDP_PAYLOAD)` 段, 保证
+/// `段数 * OBFS_MAX_UDP_PAYLOAD >= n * (OBFS_MAX_UDP_PAYLOAD + SALT_LEN)`, 任何一段都不会被截断
+/// (截断会经 MSG_TRUNC 毁掉段尾 16B QUIC AEAD tag → 解出腐化包被丢, 大面积丢包)。inner 的 GRO 上限
+/// 为 64 (Linux `UDP_GRO_CNT_MAX`); 公式对更大的 n 同样成立 (见单测)。
+pub(crate) fn obfs_receive_segments(inner_segments: usize) -> usize {
+    let n = inner_segments.max(1);
+    let extra_bytes = n.saturating_mul(SALT_LEN);
+    let extra_segs = extra_bytes.div_ceil(OBFS_MAX_UDP_PAYLOAD as usize);
+    n.saturating_add(extra_segs)
+}
+
 /// 混淆 socket: 包一层真 socket, 出向 salt+XOR、入向去混淆。
 pub struct ObfsSocket {
     inner: Arc<dyn AsyncUdpSocket>,
@@ -149,11 +163,12 @@ impl AsyncUdpSocket for ObfsSocket {
         1 // 关 GSO: 每报文单独混淆
     }
     fn max_receive_segments(&self) -> usize {
-        // ⚠️ 必须 ≥2: quinn 按 max_udp_payload_size(1444) × 本值 定 recv buffer 尺寸。obfs 线上包 =
-        // QUIC(≤1444) + salt(8) = 最多 1452 > 1444 → 若 buffer=1444 会**截断尾 8B**, 解出腐化 QUIC 包被
-        // 丢 → bulk 下载大面积丢包 (真机实测吞吐 ~7x 崩)。返 2 → buffer 2888 容得下 1452。GRO 合并由
-        // poll_recv 逐段解处理。
-        2
+        // ⚠️ 必须同时覆盖 salt 头余量与 inner 的 GRO 合并: quinn 按 max_udp_payload_size(1444) × 本值
+        // 定 recv buffer 尺寸。obfs 线上包 = QUIC(≤1444) + salt(8) = 最多 1452 > 1444 → buffer 不足会
+        // **截断尾 8B**, 解出腐化 QUIC 包被丢 → bulk 下载大面积丢包 (真机实测吞吐 ~7x 崩); inner 开
+        // UDP_GRO (最多合并 64 段) 时还须为 n*8B 的 salt 头预留空间, 否则第 2 段起即被 MSG_TRUNC 截断。
+        // 精确公式与界证明见 obfs_receive_segments; GRO 合并本身由 poll_recv 逐段解处理。
+        obfs_receive_segments(self.inner.max_receive_segments())
     }
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
@@ -254,6 +269,21 @@ mod tests {
         let mut buf = seg.clone();
         let n = deobfs_datagram(&key("wrong-pw"), &mut buf, seg.len(), seg.len());
         assert_ne!(&buf[..n], payload, "错 key 解出必为腐化数据 (QUIC 层随后丢弃)");
+    }
+
+    #[test]
+    fn obfs_receive_segments_buffer_never_truncates() {
+        // buffer 尺寸必须 ≥ n 段 inner 合并的线上总长 (每段 = QUIC 1444 + salt 8 = 1452),
+        // 否则段尾 AEAD tag 被 MSG_TRUNC 截断 → 解出腐化包被丢。n=0 按 1 段兜底。
+        for &n in &[0usize, 1, 2, 16, 64, 181, 256] {
+            let segs = obfs_receive_segments(n);
+            let buffer = segs * (OBFS_MAX_UDP_PAYLOAD as usize);
+            let need = n.max(1) * (OBFS_MAX_UDP_PAYLOAD as usize + SALT_LEN);
+            assert!(
+                buffer >= need,
+                "n={n}: buffer {buffer} 必须 ≥ 需要的 {need} (segs={segs})"
+            );
+        }
     }
 
     #[test]

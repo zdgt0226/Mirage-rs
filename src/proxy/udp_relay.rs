@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::{debug, error, info, warn};
 
 // ── Direct 出口 UDP 转发 (SOCKS5 UDP ASSOCIATE, 不走隧道) ──
 // 复用 handle_udp_associate 的 SOCKS5-UDP 封装语义, 但把"隧道收发"换成
-// 直发 socket 收发. v1: outbound 绑 v4, IPv6 目标显式告警丢弃 (非静默).
+// 直发 socket 收发. 双栈: 每个 Direct sink 尽力 bind v4/v6 各一个 socket,
+// IPv6 目标不再丢弃.
 
 /// SOCKS5 UDP ASSOCIATE 的**逐数据报路由**转发。
 ///
@@ -18,7 +20,7 @@ use tracing::{debug, error, info, warn};
 ///
 /// 会话按**出站 tag** 建, 不按目标建 —— 这是本实现比 transparent_udp 简单的原因:
 /// - Mirage 隧道本身就多路复用目标 (每帧自带地址, 服务端逐帧解析), 一条隧道够用;
-/// - 直连 socket 可以 `send_to` 任意目标, 一个 socket 够用。
+/// - 直连 socket 可以 `send_to` 同族任意目标, 每族一个 socket (v4/v6, 尽力 bind) 够用。
 ///
 /// 同一个关联里不同数据报**可以走不同出站** —— 这正是修复的意义所在。
 pub async fn handle_udp_associate_routed(
@@ -49,7 +51,7 @@ pub async fn handle_udp_associate_routed(
     let mut sinks: HashMap<String, Sink> = HashMap::new();
     // 各 sink 的下行任务, 关联结束时统一 abort (drop JoinHandle 不会 abort)。
     let mut downlinks: Vec<tokio::task::AbortHandle> = Vec::new();
-    let mut dns_cache: HashMap<(String, u16), SocketAddr> = HashMap::new();
+    let mut dns_cache = DnsTtlCache::new(DNS_CACHE_TTL);
 
     let uplink_sock = client_socket.clone();
     let relay = async {
@@ -119,14 +121,12 @@ pub async fn handle_udp_associate_routed(
                 };
                 drop(snap);
                 match build_sink(&node, client_socket.clone(), client, dev_buckets.clone()).await {
-                    Some((sink, ah)) => {
-                        if let Some(ah) = ah {
-                            // 弱网下同一关联可反复重建 sink → 旧下行任务已退出但 AbortHandle 仍
-                            // 挂在列表里累积。push 前先剔除已完成的, 防长寿命 UDP 关联 (语音/游戏)
-                            // 句柄泄漏。
-                            downlinks.retain(|h| !h.is_finished());
-                            downlinks.push(ah);
-                        }
+                    Some((sink, mut new_ahs)) => {
+                        // 弱网下同一关联可反复重建 sink → 旧下行任务已退出但 AbortHandle 仍
+                        // 挂在列表里累积。追加前先剔除已完成的, 防长寿命 UDP 关联 (语音/游戏)
+                        // 句柄泄漏。
+                        downlinks.retain(|h| !h.is_finished());
+                        downlinks.append(&mut new_ahs);
                         debug!("[SOCKS-UDP] building sink for outbound [{}]", tag);
                         sinks.insert(tag.clone(), sink);
                     }
@@ -154,12 +154,12 @@ pub async fn handle_udp_associate_routed(
                 Some(Sink::Block) => {
                     debug!("[SOCKS-UDP] {} matched block rule, dropping", host_for_log);
                 }
-                Some(Sink::Direct { out }) => {
+                Some(Sink::Direct { out_v4, out_v6 }) => {
                     let dst = match &target {
                         UdpTarget::Ip(sa) => *sa,
                         UdpTarget::Domain(d, p) => {
                             match dns_cache.get(&(d.clone(), *p)) {
-                                Some(sa) => *sa,
+                                Some(sa) => sa,
                                 None => match crate::proxy::resolver::resolve_first(d, *p).await {
                                     Ok(sa) => {
                                         dns_cache.insert((d.clone(), *p), sa);
@@ -170,19 +170,30 @@ pub async fn handle_udp_associate_routed(
                             }
                         }
                     };
-                    if dst.is_ipv6() {
-                        warn!("[SOCKS-UDP] IPv6 target {} is not supported yet, dropping", dst);
-                        continue;
+                    // 双栈直连: v4 目标走 v4 socket, v6 目标走 v6 socket; 该族建 sink 时
+                    // 没 bind 上则丢本报文。
+                    let out = if dst.is_ipv6() { out_v6.as_ref() } else { out_v4.as_ref() };
+                    match out {
+                        Some(s) => {
+                            let _ = s.send_to(payload, dst).await;
+                        }
+                        None => debug!(
+                            "[SOCKS-UDP] no {} socket bound, dropping target {}",
+                            if dst.is_ipv6() { "IPv6" } else { "IPv4" },
+                            dst
+                        ),
                     }
-                    let _ = out.send_to(payload, dst).await;
                 }
                 Some(Sink::Mirage { writer }) => {
                     // 隧道帧: [2B len][ATYP..][PORT][PAYLOAD] —— 地址原样透传,
                     // 由服务端逐帧解析目标, 所以一条隧道能服务所有目标。
                     let body = &rest[..off + payload.len()];
-                    let mut frame = Vec::with_capacity(2 + body.len());
-                    frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
-                    frame.extend_from_slice(body);
+                    let Some(frame) = frame_mirage_udp(body) else {
+                        // 超大数据报: u16 长度前缀放不下。丢弃好过静默截断长度前缀、
+                        // 让服务端解出错位帧 corrupt 整条隧道流。
+                        debug!("[SOCKS-UDP] oversized datagram ({}B) exceeds u16 frame limit, dropping", body.len());
+                        continue;
+                    };
                     if writer.lock().await.send_data(&frame).await.is_err() {
                         // 隧道断了: 摘掉这个 sink, 下个包会重建
                         sinks.remove(&tag);
@@ -214,8 +225,11 @@ pub async fn handle_udp_associate_routed(
 
 /// 一个出站对应的 UDP 出口。
 enum Sink {
-    /// 直连: 一个出向 socket, `send_to` 任意目标。
-    Direct { out: Arc<UdpSocket> },
+    /// 直连: 每族一个出向 socket (v4/v6, 建 sink 时尽力 bind), `send_to` 对应族的任意目标。
+    Direct {
+        out_v4: Option<Arc<UdpSocket>>,
+        out_v6: Option<Arc<UdpSocket>>,
+    },
     /// 经 Mirage 隧道: 一条隧道多路复用所有目标。
     Mirage {
         writer: Arc<tokio::sync::Mutex<crate::crypto::aead::CryptoWriter<crate::proxy::tunnel::TunnelWrite>>>,
@@ -231,34 +245,47 @@ async fn build_sink(
     client: SocketAddr,
     // 下行限速桶 (policing); None = 该源 IP 不限速。
     dev_buckets: Option<Arc<crate::proxy::rate_limit::DeviceBuckets>>,
-) -> Option<(Sink, Option<tokio::task::AbortHandle>)> {
+) -> Option<(Sink, Vec<tokio::task::AbortHandle>)> {
     use crate::proxy::outbound::OutboundNode;
     match &**node {
-        OutboundNode::Block { .. } => Some((Sink::Block, None)),
+        OutboundNode::Block { .. } => Some((Sink::Block, Vec::new())),
         OutboundNode::Direct { .. } => {
-            let out = Arc::new(UdpSocket::bind("0.0.0.0:0").await.ok()?);
-            let dn_out = out.clone();
-            let dn_buckets = dev_buckets.clone();
-            let h = tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                loop {
-                    let (n, src) = match dn_out.recv_from(&mut buf).await {
-                        Ok(v) => v,
-                        Err(_) => break,
-                    };
-                    // 下行限速 (policing): 令牌不足丢本报文。按 payload 字节计。
-                    if let Some(b) = &dn_buckets {
-                        if !b.down.try_consume(n) {
-                            continue;
+            // 双栈: 每族尽力 bind 一个出向 socket; 两族都 bind 不上才放弃本 sink
+            // (v4-only/v6-only 容器里单族 bind 失败是常态)。
+            let out_v4 = UdpSocket::bind("0.0.0.0:0").await.ok().map(Arc::new);
+            let out_v6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
+            if out_v4.is_none() && out_v6.is_none() {
+                return None;
+            }
+            // 每个 bind 成功的 socket 起一个下行 reader 任务; 全部 handle 交调用方在
+            // 关联结束时统一 abort。
+            let mut handles = Vec::new();
+            for out in out_v4.iter().chain(out_v6.iter()) {
+                let dn_out = out.clone();
+                let dn_buckets = dev_buckets.clone();
+                let dn_client_socket = client_socket.clone();
+                let h = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    loop {
+                        let (n, src) = match dn_out.recv_from(&mut buf).await {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        };
+                        // 下行限速 (policing): 令牌不足丢本报文。按 payload 字节计。
+                        if let Some(b) = &dn_buckets {
+                            if !b.down.try_consume(n) {
+                                continue;
+                            }
                         }
+                        let mut resp = vec![0u8, 0, 0]; // RSV + FRAG
+                        resp.extend_from_slice(&encode_socks_udp_addr(src));
+                        resp.extend_from_slice(&buf[..n]);
+                        let _ = dn_client_socket.send_to(&resp, client).await;
                     }
-                    let mut resp = vec![0u8, 0, 0]; // RSV + FRAG
-                    resp.extend_from_slice(&encode_socks_udp_addr(src));
-                    resp.extend_from_slice(&buf[..n]);
-                    let _ = client_socket.send_to(&resp, client).await;
-                }
-            });
-            Some((Sink::Direct { out }, Some(h.abort_handle())))
+                });
+                handles.push(h.abort_handle());
+            }
+            Some((Sink::Direct { out_v4, out_v6 }, handles))
         }
         OutboundNode::Mirage { pool, .. } => {
             if pool.udp_unsupported() {
@@ -301,7 +328,7 @@ async fn build_sink(
                     }
                 }
             });
-            Some((Sink::Mirage { writer }, Some(h.abort_handle())))
+            Some((Sink::Mirage { writer }, vec![h.abort_handle()]))
         }
         other => {
             if other.is_group() {
@@ -311,6 +338,57 @@ async fn build_sink(
             }
             None
         }
+    }
+}
+
+/// 封 Mirage UDP 隧道帧体: [2B 大端 len][body]。body 超过 u16::MAX 时长度前缀会
+/// 静默截断、服务端解出错位帧 corrupt 整条隧道流 —— 此时返回 None, 调用方丢弃该
+/// 数据报。
+fn frame_mirage_udp(body: &[u8]) -> Option<Vec<u8>> {
+    if body.len() > u16::MAX as usize {
+        return None;
+    }
+    let mut f = Vec::with_capacity(2 + body.len());
+    f.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    f.extend_from_slice(body);
+    Some(f)
+}
+
+/// DNS 缓存 TTL / 容量: TTL 防陈旧答案长期生效 (DNS 答案会变), CAP 防域名爆炸
+/// 无界增长。
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_CAP: usize = 1024;
+
+/// 有界 TTL DNS 缓存: `(域名, 端口) → SocketAddr`。
+/// - 查找忽略过期条目 (并顺手移除);
+/// - 插入时已满先清过期条目, 仍满则整体清空 —— 宁可重解析, 不可无界增长。
+struct DnsTtlCache {
+    map: HashMap<(String, u16), (SocketAddr, Instant)>,
+    ttl: Duration,
+}
+
+impl DnsTtlCache {
+    fn new(ttl: Duration) -> Self {
+        Self { map: HashMap::new(), ttl }
+    }
+
+    fn get(&mut self, key: &(String, u16)) -> Option<SocketAddr> {
+        let (sa, at) = *self.map.get(key)?;
+        if at.elapsed() >= self.ttl {
+            self.map.remove(key);
+            return None;
+        }
+        Some(sa)
+    }
+
+    fn insert(&mut self, key: (String, u16), sa: SocketAddr) {
+        if self.map.len() >= DNS_CACHE_CAP {
+            self.map.retain(|_, (_, at)| at.elapsed() < self.ttl);
+            if self.map.len() >= DNS_CACHE_CAP {
+                self.map.clear();
+            }
+        }
+        self.map.insert(key, (sa, Instant::now()));
     }
 }
 
@@ -416,6 +494,38 @@ mod tests {
         let sa: SocketAddr = "9.8.7.6:1234".parse().unwrap();
         let enc = encode_socks_udp_addr(sa);
         assert_eq!(enc, vec![0x01, 9, 8, 7, 6, 0x04, 0xD2]);
+    }
+
+    #[test]
+    fn frame_mirage_udp_u16_boundary() {
+        // 恰好 u16::MAX: 合法边界
+        let body = vec![0xAB; u16::MAX as usize];
+        let f = frame_mirage_udp(&body).expect("u16::MAX 字节应可封帧");
+        assert_eq!(&f[..2], &[0xFF, 0xFF], "长度前缀 = 0xFFFF");
+        assert_eq!(f.len(), 2 + u16::MAX as usize);
+        // u16::MAX + 1: 长度前缀放不下 → None (调用方丢弃, 不静默截断)
+        let body = vec![0u8; u16::MAX as usize + 1];
+        assert!(frame_mirage_udp(&body).is_none(), "超大数据报应返回 None");
+    }
+
+    #[test]
+    fn dns_ttl_cache_evicts_expired() {
+        let mut c = DnsTtlCache::new(Duration::from_millis(20));
+        let key = ("example.com".to_string(), 53);
+        c.insert(key.clone(), "192.0.2.53:53".parse().unwrap());
+        assert!(c.get(&key).is_some(), "未过期待遇命中");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(c.get(&key).is_none(), "过期条目不应再返回");
+    }
+
+    #[test]
+    fn dns_ttl_cache_stays_bounded() {
+        // 长 TTL (测试期内无过期) + 超容量插入: prune-then-clear 兜底, 容量恒 ≤ DNS_CACHE_CAP。
+        let mut c = DnsTtlCache::new(Duration::from_secs(60));
+        for i in 0..(DNS_CACHE_CAP + 512) {
+            c.insert((format!("host{i}.example"), 443), "192.0.2.1:443".parse().unwrap());
+            assert!(c.map.len() <= DNS_CACHE_CAP, "缓存不得超容量上限");
+        }
     }
 
     /// 造一个只有 direct/block 出站的最小 CoreState。
