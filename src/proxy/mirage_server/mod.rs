@@ -2069,7 +2069,6 @@ mod quic_gate_tests {
     /// 裸 return 会 drop SendStream, quinn 随之发 FIN, 客户端会把拒绝误判为"正常空响应"。
     #[tokio::test]
     async fn connect_failure_resets_stream_with_target_unreachable() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let g = start_gate("correct-password", false).await;
         let mux = mux_for(&g);
 
