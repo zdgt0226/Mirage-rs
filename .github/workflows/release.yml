@@ -286,9 +286,24 @@ jobs:
       contents: write   # 创建 Release
       id-token: write   # cosign keyless (Sigstore OIDC), 无需任何密钥 secret
     steps:
-      - uses: actions/download-artifact@v4
+      # 显式按名/前缀下载发版产物, 避免拉取 container job 中 docker/build-push-action 自动上传的 *.dockerbuild 临时产物导致下载失败。
+      - name: Download Linux binary artifacts
+        uses: actions/download-artifact@v4
         with:
+          pattern: mirage-rs-*
           path: artifacts
+
+      - name: Download Android core .so artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-core-so
+          path: artifacts/android-core-so
+
+      - name: Download macOS client .dmg artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-client-dmg
+          path: artifacts/macos-client-dmg
 
       - name: Display structure of downloaded files
         run: ls -R artifacts

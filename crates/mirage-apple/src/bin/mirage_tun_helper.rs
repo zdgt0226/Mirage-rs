@@ -245,9 +245,7 @@ fn read_bounded_line<R: Read>(reader: R, max_bytes: u64) -> Result<String, &'sta
         .map_err(|_| "failed to read request line")?;
     // Oversized: either we read the full max_bytes+1 window, or we hit the cap
     // exactly without a newline (still not at end-of-line).
-    if line.len() as u64 > max_bytes
-        || (!line.ends_with('\n') && line.len() as u64 >= max_bytes)
-    {
+    if line.len() as u64 > max_bytes || (!line.ends_with('\n') && line.len() as u64 >= max_bytes) {
         return Err("request line exceeds maximum size");
     }
     if line.trim().is_empty() {
@@ -355,9 +353,7 @@ fn main() {
     let token = match generate_session_token() {
         Ok(t) => t,
         Err(e) => {
-            eprintln!(
-                "[mirage-tun-helper] failed to read /dev/urandom for session token: {e}"
-            );
+            eprintln!("[mirage-tun-helper] failed to read /dev/urandom for session token: {e}");
             std::process::exit(1);
         }
     };
@@ -470,7 +466,8 @@ mod tests {
         );
         assert!(read_bounded_line("".as_bytes(), MAX_IPC_LINE_BYTES).is_err());
 
-        let ok = read_bounded_line("{\"cmd\":\"status\"}\n".as_bytes(), MAX_IPC_LINE_BYTES).unwrap();
+        let ok =
+            read_bounded_line("{\"cmd\":\"status\"}\n".as_bytes(), MAX_IPC_LINE_BYTES).unwrap();
         assert_eq!(ok.trim(), "{\"cmd\":\"status\"}");
     }
 

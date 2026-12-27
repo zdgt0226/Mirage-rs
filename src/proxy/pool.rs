@@ -2477,6 +2477,7 @@ mod backoff_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 串行化共享 process-global EPOCH_TX 的测试, 同 net_monitor::tests
     async fn test_network_change_triggers_probe_notify() {
         let _g = crate::net_monitor::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let pool = WarmPool::new_with_connect_fn(
