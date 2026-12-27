@@ -21,8 +21,9 @@ pub enum UpstreamOutlet {
 pub struct WgUpstream {
     pub cfg: Arc<crate::proxy::wg::WgConfig>,
     /// 共享的懒建隧道: 同一份隧道参数只配了不同 `udp` 策略的出口共用它 (见 [`Self::with_udp`]) ——
-    /// 同一私钥两个会话会互踢。
-    tunnel: Arc<tokio::sync::OnceCell<Arc<crate::proxy::wg::tunnel::WgTunnel>>>,
+    /// 同一私钥两个会话会互踢。用 `Mutex<Option<..>>` 而非 `OnceCell`: pump 已死的隧道
+    /// (`!is_alive()`) 要能被丢弃并重建。
+    tunnel: Arc<tokio::sync::Mutex<Option<Arc<crate::proxy::wg::tunnel::WgTunnel>>>>,
     /// UDP 策略。见 [`crate::config::UdpPolicy`]。
     pub udp: crate::config::UdpPolicy,
 }
@@ -31,7 +32,7 @@ impl WgUpstream {
     pub fn new(cfg: crate::proxy::wg::WgConfig, udp: crate::config::UdpPolicy) -> Self {
         Self {
             cfg: Arc::new(cfg),
-            tunnel: Arc::new(tokio::sync::OnceCell::new()),
+            tunnel: Arc::new(tokio::sync::Mutex::new(None)),
             udp,
         }
     }
@@ -41,16 +42,19 @@ impl WgUpstream {
         Self { cfg: self.cfg.clone(), tunnel: self.tunnel.clone(), udp }
     }
 
-    /// 取(或首次建立)隧道。失败不缓存, 下条连接可重试。
+    /// 取(或首次建立 / 替换重建)隧道。失败不缓存, 下条连接可重试;
+    /// 缓存的隧道若 pump 已死 (`!is_alive()`) 同样丢弃重建。
     pub async fn tunnel(&self) -> anyhow::Result<Arc<crate::proxy::wg::tunnel::WgTunnel>> {
-        self.tunnel
-            .get_or_try_init(|| async {
-                crate::proxy::wg::tunnel::WgTunnel::connect(&self.cfg)
-                    .await
-                    .map(Arc::new)
-            })
-            .await
-            .cloned()
+        // 锁横跨 connect: 并发请求被串行化, 避免同时各建一条 (同一私钥会互踢)。
+        let mut slot = self.tunnel.lock().await;
+        if let Some(t) = slot.as_ref() {
+            if t.is_alive() {
+                return Ok(t.clone());
+            }
+        }
+        let t = Arc::new(crate::proxy::wg::tunnel::WgTunnel::connect(&self.cfg).await?);
+        *slot = Some(t.clone());
+        Ok(t)
     }
 }
 

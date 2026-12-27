@@ -5,6 +5,7 @@
 //! 通过后进入这里. 不再退回 handshake — 这之后所有流量都是加密的.
 
 use tracing::debug;
+use tokio::io::AsyncReadExt;
 
 use super::tcp_relay;
 use super::udp_relay;
@@ -28,6 +29,63 @@ pub(crate) fn parse_tcp_target(first_chunk: &[u8]) -> Result<(String, Option<Vec
         None
     };
     Ok((target, payload))
+}
+
+/// 控制帧接收错误: 区分超时与 reader 错误 (close_notify / 解密失败等), 让调用方按语义处置
+/// (优雅关闭 / 密钥失配提示 / 预热回收), 而非一锅烩。
+#[derive(Debug)]
+enum RecvControlErr {
+    /// 共享 deadline 到期。
+    Timeout,
+    /// `recv_data` 报错 (对端 close_notify、解密失败、协议违反等)。
+    Reader(anyhow::Error),
+}
+
+/// 在共享 deadline 内接收首条**非空**记录: `tls_padding` 开启时发端可能发出 target=1 整形的
+/// 空内容记录 (`recv_data` 返回 `Ok(空)` 不是 EOF), 须跳过继续收, 直到出现有内容的记录。
+/// 超时与 reader 错误分开返回, 由调用方保留各自的诊断/处置语义。
+async fn recv_non_empty_until<R: AsyncReadExt + Unpin>(
+    reader: &mut crate::crypto::aead::CryptoReader<R>,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, RecvControlErr> {
+    loop {
+        match tokio::time::timeout_at(deadline, reader.recv_data()).await {
+            Ok(Ok(v)) if v.is_empty() => continue, // 空内容记录 (padding 整形), 跳过
+            Ok(Ok(v)) => return Ok(v),
+            Ok(Err(e)) => return Err(RecvControlErr::Reader(e)),
+            Err(_) => return Err(RecvControlErr::Timeout),
+        }
+    }
+}
+
+/// 流式累积 TCP 目标头 `[2B len][host:port][可选 piggyback payload]` 后解析。
+/// `tls_padding` 开启时头部会被拆进多条 TLS 记录 (默认方案首条 target=64 即会拆任何
+/// ≥62 字节的头), 须逐记录累积到完整头部再解析。target_len 校验 (1..=512) 在读完长度
+/// 前缀后立即做, 恶意客户端无法用超大长度迫使服务端读大量数据。
+pub(crate) async fn read_tcp_target_streaming<R: AsyncReadExt + Unpin>(
+    reader: &mut crate::crypto::aead::CryptoReader<R>,
+    mut buf: Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> Result<(String, Option<Vec<u8>>), anyhow::Error> {
+    while buf.len() < 2 {
+        match recv_non_empty_until(reader, deadline).await {
+            Ok(v) => buf.extend_from_slice(&v),
+            Err(RecvControlErr::Timeout) => return Err(anyhow::anyhow!("TCP target header read timeout")),
+            Err(RecvControlErr::Reader(e)) => return Err(e),
+        }
+    }
+    let target_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    if target_len == 0 || target_len > 512 {
+        return Err(anyhow::anyhow!("invalid TCP target_len: {target_len}"));
+    }
+    while buf.len() < 2 + target_len {
+        match recv_non_empty_until(reader, deadline).await {
+            Ok(v) => buf.extend_from_slice(&v),
+            Err(RecvControlErr::Timeout) => return Err(anyhow::anyhow!("TCP target header read timeout")),
+            Err(RecvControlErr::Reader(e)) => return Err(e),
+        }
+    }
+    parse_tcp_target(&buf).map_err(|e| anyhow::anyhow!(e))
 }
 
 /// 判断错误链中是否存在指示对端断开/超时的 I/O 错误 (如 UnexpectedEof, ConnectionReset 等)。
@@ -114,9 +172,12 @@ pub(super) async fn dispatch_authenticated(
     //
     // DOS 防御: 这条 path 只在握手 (token 验证 + Poly1305 tag) 通过后才进
     // 入, 攻击者拿不到 password 就过不了, 不构成 unauth 资源放大.
-    let first_chunk = match tokio::time::timeout(std::time::Duration::from_secs(60), reader.recv_data()).await {
-        Ok(Ok(data)) => data,
-        Ok(Err(e)) => {
+    // 控制帧共享 deadline: 首帧、CIPHER_NEGO 累积、CLIENT_INFO 累积、TCP 目标头流式累积
+    // 全部共用这一份 60s 预算 (tls_padding 下一帧可能拆成多条记录, 逐帧各给 60s 会放大等待)。
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let first_chunk = match recv_non_empty_until(&mut reader, deadline).await {
+        Ok(data) => data,
+        Err(RecvControlErr::Reader(e)) => {
             // close_notify 是客户端主动优雅关闭 (warmup expire 时 pool sweeper 触发),
             // 不算错误. 对端提前断开 (UnexpectedEof/ConnectionReset 等) 亦作为常规关闭处理.
             // 只有其余错误 (crypto 解密失败 / 协议违反) 才视为会话密钥失配等真错误.
@@ -140,7 +201,7 @@ pub(super) async fn dispatch_authenticated(
             }
             return;
         }
-        Err(_) => {
+        Err(RecvControlErr::Timeout) => {
             // 60s idle 后客户端仍没发数据 → 预期清理路径 (理论上不会触发, 因为
             // 客户端 sweeper 30-50s 内就会主动 close. 若真触发说明客户端 sweeper
             // 没跑或者大幅延迟, DEBUG 即可, 别刷 ERROR).
@@ -151,26 +212,48 @@ pub(super) async fn dispatch_authenticated(
 
     // cipher agility: 开关开 + 客户端首帧是 CIPHER_NEGO → 协商 AEAD, 回 CIPHER_ACK, 两端 rekey,
     // 再读**真**首帧 (target)。非 NEGO (老客户端发的真 target) → 原样, 维持 ChaCha20。
+    // tls_padding 下 3 字节 NEGO 帧可能拆进多条记录: 以 0xFF 哨兵打头时先累积满 3 字节再解析。
     let first_chunk = if crate::crypto::cipher::server_cipher_agility() {
-        if let Some(client_aes) = crate::crypto::cipher::parse_cipher_nego(&first_chunk) {
-            let final_cipher = crate::crypto::cipher::negotiate(
-                client_aes,
-                crate::crypto::cipher::local_supports_aes(),
-            );
-            let ack = crate::crypto::cipher::build_cipher_ack(final_cipher);
-            if let Err(e) = writer.send_data(&ack).await {
-                tracing::error!("Mirage Server: send CIPHER_ACK failed: {:?}", e);
-                return;
+        if first_chunk.first() == Some(&0xFF) {
+            let mut nego = first_chunk;
+            while nego.len() < 3 {
+                match recv_non_empty_until(&mut reader, deadline).await {
+                    Ok(v) => nego.extend_from_slice(&v),
+                    Err(e) => {
+                        tracing::debug!("Mirage Server: recv CIPHER_NEGO failed: {:?}", e);
+                        return;
+                    }
+                }
             }
-            if final_cipher != writer.cipher() {
-                writer.rekey(final_cipher);
-                reader.rekey(final_cipher);
-            }
-            tracing::debug!("Mirage Server: cipher agility negotiated as {:?}", final_cipher);
-            // 读 rekey 后的真首帧
-            match tokio::time::timeout(std::time::Duration::from_secs(60), reader.recv_data()).await {
-                Ok(Ok(d)) => d,
-                _ => return,
+            if let Some(client_aes) = crate::crypto::cipher::parse_cipher_nego(&nego[..3]) {
+                let final_cipher = crate::crypto::cipher::negotiate(
+                    client_aes,
+                    crate::crypto::cipher::local_supports_aes(),
+                );
+                let ack = crate::crypto::cipher::build_cipher_ack(final_cipher);
+                if let Err(e) = writer.send_data(&ack).await {
+                    tracing::error!("Mirage Server: send CIPHER_ACK failed: {:?}", e);
+                    return;
+                }
+                if final_cipher != writer.cipher() {
+                    writer.rekey(final_cipher);
+                    reader.rekey(final_cipher);
+                }
+                tracing::debug!("Mirage Server: cipher agility negotiated as {:?}", final_cipher);
+                // 读 rekey 后的真首帧; 3 字节之外的残余 (守规矩客户端不会有) 视作下一帧开头。
+                if nego.len() > 3 {
+                    nego[3..].to_vec()
+                } else {
+                    match recv_non_empty_until(&mut reader, deadline).await {
+                        Ok(d) => d,
+                        Err(e) => {
+                            tracing::debug!("Mirage Server: recv frame after cipher agility failed: {:?}", e);
+                            return;
+                        }
+                    }
+                }
+            } else {
+                nego
             }
         } else {
             first_chunk
@@ -181,17 +264,31 @@ pub(super) async fn dispatch_authenticated(
 
     // 客户端版本识别 (两端 client_info 同开时): agility 之后这一帧可能是 CLIENT_INFO。读到即记
     // 客户端 IP → 版本, 再读**真**首帧 (target)。默认关 → 不读, 老客户端不发, 零兼容影响。
+    // tls_padding 下 sentinel 可能单独成一条记录, 此时再累积一帧后解析。
     let first_chunk = if crate::client_info::enabled() {
-        if let Some(ver) = crate::client_info::parse_frame(&first_chunk) {
+        let mut client_info = first_chunk;
+        if client_info == [crate::client_info::CLIENT_INFO_SENTINEL] {
+            match recv_non_empty_until(&mut reader, deadline).await {
+                Ok(v) => client_info.extend_from_slice(&v),
+                Err(e) => {
+                    tracing::debug!("Mirage Server: recv CLIENT_INFO failed: {:?}", e);
+                    return;
+                }
+            }
+        }
+        if let Some(ver) = crate::client_info::parse_frame(&client_info) {
             if let Some(ip) = client_ip {
                 crate::client_info::record_version(ip.to_string(), ver);
             }
-            match tokio::time::timeout(std::time::Duration::from_secs(60), reader.recv_data()).await {
-                Ok(Ok(d)) => d,
-                _ => return,
+            match recv_non_empty_until(&mut reader, deadline).await {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::debug!("Mirage Server: recv frame after client_info failed: {:?}", e);
+                    return;
+                }
             }
         } else {
-            first_chunk
+            client_info
         }
     } else {
         first_chunk
@@ -252,8 +349,8 @@ pub(super) async fn dispatch_authenticated(
         }
         udp_relay::handle_udp_mux_relay(reader, writer, upstream, client_ip, user, session_auth, allow_local_targets, inbound_tag).await;
     } else if first_chunk.len() >= 2 {
-        // TCP Mode
-        match parse_tcp_target(&first_chunk) {
+        // TCP Mode: 头部可能跨多条 TLS 记录 (tls_padding), 流式累积后再解析。
+        match read_tcp_target_streaming(&mut reader, first_chunk, deadline).await {
             Ok((target, payload)) => {
                 debug!("Mirage Server: Target resolved to {}", target);
                 tcp_relay::handle_tcp_relay(target, payload, reader, writer, upstream, client_ip, user, session_auth, allow_local_targets, inbound_tag).await;
@@ -270,6 +367,24 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
     use std::io::{Error, ErrorKind};
+    use tokio::io::duplex;
+
+    use crate::crypto::aead::{CryptoReader, CryptoWriter};
+
+    /// 构造开了 padding + 指定整形方案的 CryptoWriter。
+    /// PAD_TEST_LOCK 护住全局 scheme 改动 (CryptoWriter::new 快照方案, 故只在构造期持锁)。
+    fn padded_writer<W: tokio::io::AsyncWrite + Unpin>(
+        w: W,
+        master: &[u8; 32],
+        scheme: Vec<(usize, usize)>,
+    ) -> CryptoWriter<W> {
+        let _g = crate::crypto::cipher::PAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::crypto::cipher::set_padding_scheme(scheme);
+        let mut writer = CryptoWriter::new(w, master, true);
+        crate::crypto::cipher::set_padding_scheme(vec![]); // 复位默认方案, 不污染并行测试
+        writer.set_padding(true);
+        writer
+    }
 
     #[test]
     fn test_is_peer_disconnect() {
@@ -291,5 +406,82 @@ mod tests {
 
         let decrypt_err = anyhow!("decryption failed");
         assert!(!is_peer_disconnect(&decrypt_err));
+    }
+
+    /// tls_padding 把 120B 目标头 + piggyback payload 拆进多条 TLS 记录
+    /// (方案 (64,64): 每条记录只带 63B 内容, 头部横跨两条),
+    /// read_tcp_target_streaming 须跨记录重组出完整 (target, payload)。
+    #[tokio::test]
+    async fn read_tcp_target_streaming_reassembles_split_records() {
+        let master = [21u8; 32];
+        let (a, b) = duplex(64 * 1024);
+        let mut writer = padded_writer(a, &master, vec![(64, 64)]);
+        let mut reader = CryptoReader::new(b, &master, false);
+
+        // 118B host:port (RFC 5737 保留地址 + example 子域填充) → 目标头共 2+118=120B;
+        // 帧 = 120B 头 + 6B payload = 126B, 恰为两条 (64,64) 记录 (63+63):
+        // 头部被拆进两条记录, payload 落在第二条尾部, 累积窗口内完整可重建。
+        let target = format!("203.0.113.10{}:443", ".aa".repeat(34));
+        assert_eq!(target.len(), 118);
+        let payload = b"piGgy!"; // 6B: 头部累积到第 2 条记录边界 (126B) 后的剩余窗口
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(target.len() as u16).to_be_bytes());
+        frame.extend_from_slice(target.as_bytes());
+        frame.extend_from_slice(payload);
+        assert_eq!(frame.len(), 126);
+        writer.send_data(&frame).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (got_target, got_payload) =
+            read_tcp_target_streaming(&mut reader, Vec::new(), deadline).await.unwrap();
+        assert_eq!(got_target, target);
+        assert_eq!(got_payload.as_deref(), Some(payload.as_slice()));
+    }
+
+    /// 前导空记录 (方案 (1,1) 两条 → 内容为空的 padding 记录) 后接目标头:
+    /// read_tcp_target_streaming 须跳过空记录并干净解析。
+    #[tokio::test]
+    async fn read_tcp_target_streaming_skips_empty_records() {
+        let master = [22u8; 32];
+        let (a, b) = duplex(64 * 1024);
+        let mut writer = padded_writer(a, &master, vec![(1, 1), (1, 1), (32, 32)]);
+        let mut reader = CryptoReader::new(b, &master, false);
+
+        // 目标头 18B + 5B payload = 23B 帧: 前两条记录内容为空 (被跳过),
+        // 第三条 (target=32) 带全部 23B。
+        let target = "203.0.113.10:443";
+        let payload = b"tail!";
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(target.len() as u16).to_be_bytes());
+        frame.extend_from_slice(target.as_bytes());
+        frame.extend_from_slice(payload);
+        writer.send_data(&frame).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (got_target, got_payload) =
+            read_tcp_target_streaming(&mut reader, Vec::new(), deadline).await.unwrap();
+        assert_eq!(got_target, target);
+        assert_eq!(got_payload.as_deref(), Some(payload.as_slice()));
+    }
+
+    /// target_len == 0 或 > 512 必须立即拒绝 (防恶意客户端用超大长度迫使服务端大量读)。
+    #[tokio::test]
+    async fn read_tcp_target_streaming_rejects_bad_target_len() {
+        let master = [23u8; 32];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        // target_len = 0
+        let (a, b) = duplex(4096);
+        let mut writer = CryptoWriter::new(a, &master, true);
+        let mut reader = CryptoReader::new(b, &master, false);
+        writer.send_data(&[0x00, 0x00]).await.unwrap();
+        assert!(read_tcp_target_streaming(&mut reader, Vec::new(), deadline).await.is_err());
+
+        // target_len = 513 (0x0201)
+        let (a, b) = duplex(4096);
+        let mut writer = CryptoWriter::new(a, &master, true);
+        let mut reader = CryptoReader::new(b, &master, false);
+        writer.send_data(&[0x02, 0x01]).await.unwrap();
+        assert!(read_tcp_target_streaming(&mut reader, Vec::new(), deadline).await.is_err());
     }
 }

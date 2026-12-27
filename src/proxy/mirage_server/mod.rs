@@ -694,8 +694,8 @@ impl Drop for QuicStreamGuard {
 
 /// 把 `HandshakeCache` 最近一次向伪装站建连的耗时喂给 RTT 估计。
 /// **零新增流量**: 预热 (启动) 与模板刷新 (每 30 分钟) 本来就会连一次伪装站。
-fn seed_rtt_from_cache(cam_rtt: &Arc<CamouflageRtt>) {
-    let us = crate::crypto::handshake_cache::last_connect_us();
+fn seed_rtt_from_cache(cam_rtt: &Arc<CamouflageRtt>, camouflage_host: &str) {
+    let us = crate::crypto::handshake_cache::last_connect_us_for(camouflage_host);
     if us > 0 {
         cam_rtt.observe_connect(std::time::Duration::from_micros(us));
         debug!("camouflage RTT seeded/refreshed: {}us (from HandshakeCache connect)", us);
@@ -752,13 +752,14 @@ pub async fn start_server(
     // ① 冷启动播种: prewarm 刚刚已经连过伪装站 (零新增流量), 拿它的 connect 耗时当 EWMA 初值 ——
     //    否则 "刚重启后合法用户秒回、最早几次探测却慢 2×RTT" 本身就是 T5 侧信道。
     // ② 过时防护: 同一个值在模板刷新 (30 分钟) 后重播一次, 避免少见探测的机器上初值长期不动。
-    seed_rtt_from_cache(&cam_rtt);
+    seed_rtt_from_cache(&cam_rtt, camouflage_host);
     {
         let rtt = cam_rtt.clone();
+        let cam = camouflage_host.to_string();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1800)).await;
-                seed_rtt_from_cache(&rtt);
+                seed_rtt_from_cache(&rtt, &cam);
             }
         });
     }
@@ -833,6 +834,9 @@ pub async fn start_server(
             }
             Err(e) => {
                 error!("Mirage Server accept error: {}", e);
+                // EMFILE 等持续性错误下 accept 会立即返回 Err, 不睡会形成 100% CPU 空转 + 日志风暴:
+                // 退避 100ms 再重试 accept。
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
     }
@@ -1200,7 +1204,7 @@ async fn handle_quic_stream_lean(
 #[cfg(feature = "quic")]
 #[allow(clippy::too_many_arguments)]
 async fn relay_authenticated_quic_stream(
-    send: quinn::SendStream,
+    mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     peer_ip: IpAddr,
     user: String,
@@ -1211,19 +1215,33 @@ async fn relay_authenticated_quic_stream(
     inbound_tag: Option<Arc<str>>,
 ) {
     // 2. target: [2B len][host:port]
+    // ⚠️ 任何失败都必须显式 reset(0x18) 后返回: 裸 `return` 会 drop SendStream, quinn 随之发
+    // 干净的 QUIC FIN, 客户端会把拒绝误判为"正常结束的空响应" (无法与真目标正常关连区分)。
     let mut lenb = [0u8; 2];
     if tokio::time::timeout(std::time::Duration::from_secs(10), recv.read_exact(&mut lenb)).await.map(|r| r.is_err()).unwrap_or(true) {
+        let _ = send.reset(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
+        let _ = recv.stop(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
         return;
     }
     let n = u16::from_be_bytes(lenb) as usize;
-    if n == 0 || n > 512 { return; }
+    if n == 0 || n > 512 {
+        let _ = send.reset(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
+        let _ = recv.stop(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
+        return;
+    }
     let mut tb = vec![0u8; n];
     if tokio::time::timeout(std::time::Duration::from_secs(10), recv.read_exact(&mut tb)).await.map(|r| r.is_err()).unwrap_or(true) {
+        let _ = send.reset(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
+        let _ = recv.stop(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
         return;
     }
     let target = match String::from_utf8(tb) {
         Ok(t) => t,
-        Err(_) => return,
+        Err(_) => {
+            let _ = send.reset(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
+            let _ = recv.stop(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
+            return;
+        }
     };
 
     // 选路判定: QUIC lean 路径直连照常, 命中非 direct 出站时拒绝并限频告警
@@ -1242,13 +1260,11 @@ async fn relay_authenticated_quic_stream(
         ServerOutboundTarget::Direct => {}
         ServerOutboundTarget::Upstream(_) => {
             warn_quic_upstream_unsupported(&decision.tag, &target);
-            let mut send = send;
             let _ = send.reset(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
             let _ = recv.stop(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
             return;
         }
         ServerOutboundTarget::Reject => {
-            let mut send = send;
             let _ = send.reset(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
             let _ = recv.stop(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
             return;
@@ -1266,12 +1282,17 @@ async fn relay_authenticated_quic_stream(
             } else {
                 tracing::warn!("Mirage QUIC(lean): connect to {} failed: {}", target, e);
             }
+            // 显式 reset(0x18) 而非裸 return (见上方 target 头解析处的说明)。
+            let _ = send.reset(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
+            let _ = recv.stop(quinn::VarInt::from_u32(crate::proxy::quic::QUIC_RESET_TARGET_UNREACHABLE));
             return;
         }
     };
     let _conn = crate::monitor::register(
         target.clone(), peer_ip.to_string(), decision.tag, "quic", None, Some(peer_ip.to_string()), Some(user.clone()),
     );
+    // QUIC 流量记账: 交给泵逐块累加 up/down (否则 WebUI/monitor 统计恒为 0 B)。
+    let counter = _conn.counter();
     // 4. 转发 (限速 + 配额计数)
     let (q_read, q_write) = tokio::io::split(crate::proxy::quic::QuicBiStream::new(send, recv));
     let (up_read, up_write) = up.into_split();
@@ -1294,8 +1315,8 @@ async fn relay_authenticated_quic_stream(
         }
     });
     let ((q_read, up_write, up_eof), (up_read, q_write, down_eof)) = tokio::join!(
-        quic_pump(q_read, up_write, dev_buckets.clone(), session_auth.clone(), true, stop_tx.clone(), stop_rx.clone(), t0, last_active.clone(), any_eof.clone()),
-        quic_pump(up_read, q_write, dev_buckets, session_auth, false, stop_tx, stop_rx, t0, last_active, any_eof),
+        quic_pump(q_read, up_write, dev_buckets.clone(), session_auth.clone(), true, stop_tx.clone(), stop_rx.clone(), t0, last_active.clone(), any_eof.clone(), counter.clone()),
+        quic_pump(up_read, q_write, dev_buckets, session_auth, false, stop_tx, stop_rx, t0, last_active, any_eof, counter),
     );
     cancel_task.abort();
     // 异常结束 (流 RESET / 目标 RST / 超额 / 吊销 / 空闲): 未正常结束的方向以 RST 收尾, 别让 drop
@@ -1316,7 +1337,8 @@ async fn relay_authenticated_quic_stream(
 
 pub(crate) const REVOKE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// QUIC lean 单向泵: 带客户端 IP 桶 + 用户桶限速与配额计数 (`up` = 客户端→目标)。
+/// QUIC lean 单向泵: 带客户端 IP 桶 + 用户桶限速与配额计数 (`up` = 客户端→目标),
+/// 并把每块成功转发的字节按方向记入连接流量 `counter` (up/down)。
 /// - EOF: `shutdown` 对端写方向后返回, **不打断另一方向** (半关闭, 否则客户端先关写时目标的响应会被丢)。
 /// - 读写出错 / 用户超额 / 凭据吊销 / 双向总空闲达 `relay_idle`: 发 stop, 另一方向随之退出。
 /// - 交还读写半程与"是否经 EOF 正常结束", 由调用方按是否异常 (stop) 决定以 RST 收尾。
@@ -1333,6 +1355,7 @@ async fn quic_pump<R, W>(
     t0: tokio::time::Instant,
     last_active: std::sync::Arc<std::sync::atomic::AtomicU64>,
     any_eof: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    counter: crate::monitor::ConnCounter,
 ) -> (R, W, bool)
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -1390,6 +1413,11 @@ where
         {
             let _ = stop_tx.send(true); // 超额、凭据吊销或写失败 → 两个方向都断
             return (r, w, false);
+        }
+        if up {
+            counter.up(n as u64);
+        } else {
+            counter.down(n as u64);
         }
         last_active.store(t0.elapsed().as_millis() as u64, Ordering::Release);
     }
@@ -1903,7 +1931,7 @@ mod quic_gate_tests {
     }
 
     /// 起一个 QUIC 服务端 (回环、随机 UDP 端口、`default` 用户口令 = `password`)。
-    async fn start_gate(password: &str) -> Gate {
+    async fn start_gate(password: &str, allow_local_targets: bool) -> Gate {
         let dir = std::env::temp_dir().join(format!("mirage_gate_{}", fastrand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
         let key_path = dir.join("quic_key.pem");
@@ -1925,7 +1953,7 @@ mod quic_gate_tests {
                 QuicCc::Stock,
                 None,
                 Some(&key_str),
-                true, // 允许回环目标: relay 测试的 echo 在 127.0.0.1
+                allow_local_targets,
                 None,
             )
             .await;
@@ -1957,7 +1985,7 @@ mod quic_gate_tests {
     /// 首流 token 错误: 服务端立即关整条连接 (不是只结束这一条流), 客户端随后进入拒绝冷却。
     #[tokio::test]
     async fn wrong_token_on_first_stream_closes_connection_and_client_backs_off() {
-        let g = start_gate("correct-password").await;
+        let g = start_gate("correct-password", true).await;
         let mux = mux_for(&g);
 
         let (mut send, mut recv) = mux.open_stream().await.expect("QUIC 握手本身应成功");
@@ -1980,7 +2008,7 @@ mod quic_gate_tests {
     /// 握手后一直不发首流: 5s 后服务端回收整条连接 (防占位型慢速攻击)。
     #[tokio::test]
     async fn no_first_stream_within_5s_closes_connection() {
-        let g = start_gate("correct-password").await;
+        let g = start_gate("correct-password", true).await;
         let mux = mux_for(&g);
 
         // 开流但什么都不写: QUIC 里流在首个 STREAM 帧到达前对服务端不可见 ⇒ accept_bi 不会返回。
@@ -1998,7 +2026,7 @@ mod quic_gate_tests {
     #[tokio::test]
     async fn valid_token_passes_gate_and_relays_first_and_later_streams() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let g = start_gate("correct-password").await;
+        let g = start_gate("correct-password", true).await;
 
         let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_port = echo.local_addr().unwrap().port();
@@ -2035,6 +2063,37 @@ mod quic_gate_tests {
         echo_task.abort();
     }
 
+    /// QUIC 流目标连接失败 (此处 allow_local_targets=false → 127.0.0.1 被 egress_allowed 拦截,
+    /// connect_smart_filtered 返回 PermissionDenied): 客户端 RecvStream 必须观察到
+    /// QUIC_RESET_TARGET_UNREACHABLE (0x18) 流重置, 而不是干净 FIN (Ok(None)) ——
+    /// 裸 return 会 drop SendStream, quinn 随之发 FIN, 客户端会把拒绝误判为"正常空响应"。
+    #[tokio::test]
+    async fn connect_failure_resets_stream_with_target_unreachable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let g = start_gate("correct-password", false).await;
+        let mux = mux_for(&g);
+
+        let (mut send, mut recv) = mux.open_stream().await.expect("QUIC 握手本身应成功");
+        let target = "127.0.0.1:1"; // allow_local_targets=false → 必被 SSRF 过滤拒绝
+        let mut hdr = token("correct-password").to_vec();
+        hdr.extend_from_slice(&(target.len() as u16).to_be_bytes());
+        hdr.extend_from_slice(target.as_bytes());
+        send.write_all(&hdr).await.unwrap();
+
+        let mut b = [0u8; 16];
+        let res = tokio::time::timeout(std::time::Duration::from_secs(3), recv.read(&mut b))
+            .await
+            .expect("服务端应在 3s 内回应");
+        match res {
+            Ok(Some(_)) => panic!("不应收到正常数据"),
+            Ok(None) => panic!("不得收到干净 FIN (Ok(None)): 裸 return 会让 quinn 在 drop 时发 FIN"),
+            Err(re) => assert!(
+                crate::proxy::quic::is_quic_target_unreachable_read_error(&re),
+                "连接失败必须以 0x18 (target unreachable) 重置, 实得: {re:?}"
+            ),
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_quic_pump_half_close_drain() {
         let (client_r, _client_w) = tokio::io::duplex(1024);
@@ -2046,6 +2105,16 @@ mod quic_gate_tests {
         let any_eof = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let auth = SessionAuth::unlimited();
+        let counter = crate::monitor::register(
+            "quic-pump-test".to_string(),
+            "test".to_string(),
+            "test".to_string(),
+            "quic",
+            None,
+            None,
+            None,
+        )
+        .counter();
 
         // 启动 pump: client_r -> target_w
         let pump_task = tokio::spawn(quic_pump(
@@ -2059,6 +2128,7 @@ mod quic_gate_tests {
             t0,
             last_active.clone(),
             any_eof.clone(),
+            counter,
         ));
 
         // 对侧未 EOF 时，推进 15s，pump 也不应因为 DRAIN_IDLE 退出 (仅比对 relay_idle)

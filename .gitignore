@@ -1,4 +1,5 @@
 /target
+/crates/mirage-apple/target
 transparent_config.json
 sandbox_config.json
 output.log

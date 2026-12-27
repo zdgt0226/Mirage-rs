@@ -8,7 +8,7 @@ use mirage_rs::proxy::probe::{probe_mirage, ProbeOutcome};
 use serde::Serialize;
 
 /// Upstream Mirage-rs protocol baseline version (single source of truth).
-pub const UPSTREAM_PROTOCOL_VERSION: &str = "0.17.12";
+pub const UPSTREAM_PROTOCOL_VERSION: &str = "0.17.13";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeTestResult {

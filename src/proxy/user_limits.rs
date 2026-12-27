@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 
@@ -148,15 +148,17 @@ impl UserLimitHandle {
         self.exhausted.store(exh, Ordering::SeqCst);
     }
 
-    /// 实时累加用量; 若越过配额或已被撤销则置 exhausted=true 并返回 true (表示超额需中断连接)
+    /// 实时累加用量; 若越过配额或已被撤销则置 exhausted=true 并返回 true (表示超额需中断连接)。
+    /// 无论是否设配额都必须累加用量: 否则"无配额"用户热重载改为"有配额"后, 已消耗流量
+    /// 不可见 (旧实现无配额时直接返回不累加)。
     pub fn record_bytes(&self, n: usize) -> bool {
         if self.is_exhausted() {
             return true;
         }
+        // 恒原子累加 (即使无配额也计), 保证统计与热重载后配额判定基于真实用量。
+        let prev = self.period_used.fetch_add(n as u64, Ordering::Relaxed);
         if let Some(quota) = self.quota_bytes() {
-            let prev = self.period_used.fetch_add(n as u64, Ordering::Relaxed);
-            let current = prev.saturating_add(n as u64);
-            if current >= quota {
+            if prev.saturating_add(n as u64) >= quota {
                 self.exhausted.store(true, Ordering::SeqCst);
                 return true;
             }
@@ -255,6 +257,10 @@ fn registry_slot() -> &'static arc_swap::ArcSwap<UserLimitsRegistry> {
 fn restored_slot() -> &'static Mutex<HashMap<String, UserQuotaPersist>> {
     RESTORED_QUOTAS.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+/// init/reload 注册表替换的串行锁: 防两次并发 reload 读到同一张旧表后互相覆盖
+/// (后写者会把先写者的 revoked 标记与用量快照等盖掉)。
+static RELOAD_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// 根据配置和可选旧状态构建 UserLimitsRegistry。
 ///
@@ -355,6 +361,7 @@ pub fn collect_users(inbounds: &[crate::config::InboundConfig]) -> Vec<crate::co
 pub(crate) static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn init_user_limits(users: &[crate::config::MirageUser]) {
+    let _guard = RELOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now = current_unix_time();
     let reg = build_registry(users, None, now);
     registry_slot().store(Arc::new(reg));
@@ -362,6 +369,7 @@ pub fn init_user_limits(users: &[crate::config::MirageUser]) {
 
 /// 配置热重载时更新用户限制 (保留已用流量)
 pub fn reload_user_limits(users: &[crate::config::MirageUser]) {
+    let _guard = RELOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now = current_unix_time();
     let old = registry_slot().load();
     let reg = build_registry(users, Some(&old), now);
@@ -608,6 +616,20 @@ mod tests {
 
         // 之后继续记录依然返回 true
         assert!(handle.record_bytes(50));
+    }
+
+    #[test]
+    fn test_unlimited_user_accumulates_usage_without_exhaustion() {
+        let handle = UserLimitHandle::new("nolimit", None, None, 1, 100, 0);
+        assert!(handle.quota_bytes().is_none(), "quota=None 应无配额");
+        assert!(!handle.record_bytes(4096));
+        assert!(!handle.record_bytes(1 << 20));
+        assert!(!handle.is_exhausted(), "无配额用户不应被判超额");
+        assert_eq!(
+            handle.period_used.load(Ordering::Relaxed),
+            4096 + (1 << 20),
+            "无配额时 record_bytes 也必须累加 period_used (否则热重载改配额后无依据)"
+        );
     }
 
     #[test]

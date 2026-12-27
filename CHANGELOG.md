@@ -1,6 +1,25 @@
 # Changelog - Mirage-rs
 
-## [Unreleased]
+## [v0.17.13] - 全局深度审计安全/协议/双栈/eBPF 加固 (2026-12-27)
+
+- **无协议断代**, 与 v0.17.x 及更早版本两端互通。
+
+### security,fix: 全局审计 P0–P3 批量加固 (2026-12-27)
+
+- **安全与鉴权边界 (P0/P1)**:
+  - `mirage_tun_helper`: 消除固定明文 session token 与环境变量密码传递风险, 改为 `/dev/urandom` 生成 64 位随机十六进制会话令牌 (fail-closed) 与受限长度行读取; `start_tun` 在完整数据面就绪前保持 fail-closed。
+  - WebUI API: 修复非回环监听 CORS 通配符风险 (`cors_origins` 显式校验)、SSE/WS 连接数上限与 `x-forwarded-for` 信任边界、按 IP 限流防爆破。
+  - `mirage_server`: 客户端 `server_random` / token 校验与重放防护加固; 握手模板抓取消除未校验重定向/SSRF 风险; `NodeUri` / `Config` 密码字段 `Debug` 脱敏。
+  - `aead` / `pfs`: 敏感密钥派生缓冲区与 `CryptoWriter` / `CryptoReader` 落盘/析构前 `write_volatile` + `SeqCst` 内存清零。
+- **协议与传输正确性 (P1/P2)**:
+  - 每服务器 `time_sync` 时钟偏移隔离 (上限 512 节点), 多节点切换/探测不再互相污染时钟偏移。
+  - `TIME_SYNC` (10B) 与 `CIPHER_ACK` (2B) 控制帧改用 `recv_exact_control_frame` 跨记录流式重组, 兼容 `tls_padding` 拆包与前导空记录。
+  - `MirageStream` / `SsStream`: 零 `unsafe` `DualWaker` 修复跨任务 `tokio::io::split` 写方 waker 被窃死锁; `poll_shutdown` 真正发送幂等 TLS `close_notify`。
+  - 双栈与入站/出站加固: `socks5` / `mixed` / `ss_inbound` / `udp_relay` / `internal_socks` / `resolver` / `quic` / `wg` / `shadowsocks` 地址族匹配、IPv6 端口拼接与并发连接上限。
+- **eBPF 与路由/热重载 (P1/P2)**:
+  - `ebpf-src/{dns_xdp,sockmap,tc_divert}.c`: 指针边界校验与解析健壮性加固。
+  - **域名规则大小写与尾点绕过**: 域名规则 (`domain_suffix` / `domain_keyword` / `domain_regex` 及 geosite 规则) 统一归一化 (转小写、去 FQDN 尾点), 正则编译加 `(?i:)`。
+  - **urltest / fallback / load_balance**: urltest 全死回退首个成员, fallback / load_balance 优先跳过被罚分成员; 网络变更立即唤醒探测; 热重载检测出站配置变更并告警。
 
 ## [v0.17.12] - 配置诊断提示在日志中改为英文 (2026-11-09)
 

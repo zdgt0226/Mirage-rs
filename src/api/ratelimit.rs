@@ -3,6 +3,8 @@
 //! 按**客户端 IP** 计失败次数: 窗口内失败超阈 → 锁定该 IP 一段冷却期 (期间一律 429),
 //! 成功认证清零。IP 来自 TCP 连接 (ConnectInfo), 不可伪造, 故 per-IP 无"伪造源把合法用户
 //! 锁死"的 DoS 隐患。map 有容量上限, 满时清理过期条目防无界增长。
+//! IPv6 按 `/64` 聚合计数 (地址低 64 位清零, 见 `rate_limit_key`): 同一 /64 内通常分配给
+//! 同一用户, 防攻击者轮换主机地址绕过 MAX_FAILURES 锁定。
 //!
 //! token 本身已是常量时间比较 (见 `ct_eq`), 挡住时序侧信道; 本限流补上"字典/暴力面"。
 
@@ -21,6 +23,22 @@ pub const MAP_CAP: usize = 10_000;
 /// 定期全表清扫间隔: is_locked (每请求必调) 驱动的摊还式清理, 距上次清扫超此时长就清一次。
 /// 让已冷却的条目在常态下 (map 未满) 也能被及时回收, 而非一直留到 MAP_CAP 才清。
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// 限流计数键: 先把 IPv4-mapped IPv6 (`::ffff:a.b.c.d`) 收敛为 IPv4; 纯 IPv6 则把低 64 位
+/// 清零 (按 `/64` 聚合)。攻击者在同一 /64 内轮换主机地址无法绕过 MAX_FAILURES 锁定 ——
+/// 一个 /64 内的所有地址通常分配给同一用户。
+fn rate_limit_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !0xffff_ffff_ffff_ffff))
+            }
+        }
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
 
 #[derive(Clone)]
 struct FailRecord {
@@ -55,7 +73,7 @@ impl RateLimiter {
             self.sweep_expired(now);
             self.last_sweep = now;
         }
-        match self.map.get(&ip) {
+        match self.map.get(&rate_limit_key(ip)) {
             Some(r) => r.locked_until.is_some_and(|until| now < until),
             None => false,
         }
@@ -63,11 +81,12 @@ impl RateLimiter {
 
     /// 认证**失败**后调用: 记一次失败; 窗口内累计超阈则设置锁定。
     pub fn note_failure(&mut self, ip: IpAddr, now: Instant) {
-        // 插入新 IP 前若已到上限, 硬封顶: 先清过期, 仍满则淘汰窗口最旧的一条。
-        if !self.map.contains_key(&ip) && self.map.len() >= MAP_CAP {
+        let key = rate_limit_key(ip);
+        // 插入新键前若已到上限, 硬封顶: 先清过期, 仍满则淘汰窗口最旧的一条。
+        if !self.map.contains_key(&key) && self.map.len() >= MAP_CAP {
             self.evict(now);
         }
-        let rec = self.map.entry(ip).or_insert(FailRecord {
+        let rec = self.map.entry(key).or_insert(FailRecord {
             fails: 0,
             window_start: now,
             locked_until: None,
@@ -86,7 +105,7 @@ impl RateLimiter {
 
     /// 认证**成功**后调用: 清除该 IP 的失败记录。
     pub fn note_success(&mut self, ip: IpAddr) {
-        self.map.remove(&ip);
+        self.map.remove(&rate_limit_key(ip));
     }
 
     /// 删所有已完全过期的条目: 锁定期已过 **且** 计数窗口已过 (二者都不活跃)。
@@ -204,6 +223,38 @@ mod tests {
         }
         assert!(rl.is_locked(ip(1), t));
         assert!(!rl.is_locked(ip(2), t), "另一个 IP 不受牵连");
+    }
+
+    #[test]
+    fn ipv6_same_over_64_rotation_locks_out() {
+        let mut rl = RateLimiter::new();
+        let t = Instant::now();
+        // 失败分散在 2001:db8:1:2::1..=::10 (同一 /64 内的不同主机地址)。
+        for i in 1..=MAX_FAILURES as u16 {
+            rl.note_failure(format!("2001:db8:1:2::{}", i).parse().unwrap(), t);
+        }
+        // /64 聚合后共享同一计数 → 该段内任意地址都被锁定。
+        assert!(
+            rl.is_locked("2001:db8:1:2::ffff".parse().unwrap(), t),
+            "同一 /64 内轮换主机地址不应绕过锁定"
+        );
+        // 不同 /64 不受牵连。
+        assert!(!rl.is_locked("2001:db8:1:3::1".parse().unwrap(), t));
+        assert!(!rl.is_locked("2001:db8:1:3::ffff".parse().unwrap(), t));
+    }
+
+    #[test]
+    fn ipv4_mapped_v6_collapses_to_v4() {
+        let mut rl = RateLimiter::new();
+        let t = Instant::now();
+        // 同一目标的映射形式 (::ffff:192.0.2.7) 反复失败。
+        for _ in 0..MAX_FAILURES {
+            rl.note_failure("::ffff:192.0.2.7".parse().unwrap(), t);
+        }
+        // 收敛为原生 IPv4 192.0.2.7 后应命中同一计数。
+        assert!(rl.is_locked(IpAddr::from([192, 0, 2, 7]), t), "映射地址应与原生 IPv4 聚合");
+        assert!(rl.is_locked("::ffff:192.0.2.7".parse().unwrap(), t));
+        assert!(!rl.is_locked(IpAddr::from([192, 0, 2, 8]), t), "不同 IPv4 地址不受牵连");
     }
 
     #[test]

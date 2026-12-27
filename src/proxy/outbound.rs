@@ -22,7 +22,9 @@ pub enum OutboundNode {
     Wireguard {
         tag: String,
         cfg: Arc<crate::proxy::wg::WgConfig>,
-        tunnel: tokio::sync::OnceCell<Arc<crate::proxy::wg::tunnel::WgTunnel>>,
+        /// 共享的隧道槽位。用 `Mutex<Option<..>>` 而非 `OnceCell`: pump 已死的隧道
+        /// (`!is_alive()`) 要能被丢弃并重建, 否则一次隧道故障就永久废掉该出站。
+        tunnel: tokio::sync::Mutex<Option<Arc<crate::proxy::wg::tunnel::WgTunnel>>>,
     },
     Direct {
         tag: String,
@@ -43,6 +45,7 @@ pub enum OutboundNode {
         tolerance_ms: u64,
         test_type: String,
         current: Arc<RwLock<Option<Arc<OutboundNode>>>>,
+        all_dead: std::sync::atomic::AtomicBool,
     },
     Fallback {
         tag: String,
@@ -86,20 +89,26 @@ impl OutboundNode {
         )
     }
 
-    /// 取(或首次建立)本出站的 WireGuard 隧道。
+    /// 取(或首次建立 / 替换重建)本出站的 WireGuard 隧道。
     ///
     /// 懒初始化: 第一条路由到此出站的连接才真正建隧道。失败**不缓存** ——
     /// 网络暂时不可达时下一条连接应能重试, 而不是把一次失败钉死到进程结束。
+    /// 缓存的隧道若 pump 已死 (`!is_alive()`) 同样丢弃重建。
     pub async fn wg_tunnel(&self) -> anyhow::Result<Arc<crate::proxy::wg::tunnel::WgTunnel>> {
         let Self::Wireguard { cfg, tunnel, .. } = self else {
             anyhow::bail!("internal error: requested tunnel on non-WireGuard outbound");
         };
-        tunnel
-            .get_or_try_init(|| async {
-                crate::proxy::wg::tunnel::WgTunnel::connect(cfg).await.map(Arc::new)
-            })
-            .await
-            .cloned()
+        // 锁横跨 connect: 并发请求被串行化, 避免 N 条连接同时发现空/死隧道各建一条
+        // (同一私钥建两条会话会互踢)。
+        let mut slot = tunnel.lock().await;
+        if let Some(t) = slot.as_ref() {
+            if t.is_alive() {
+                return Ok(t.clone());
+            }
+        }
+        let t = Arc::new(crate::proxy::wg::tunnel::WgTunnel::connect(cfg).await?);
+        *slot = Some(t.clone());
+        Ok(t)
     }
 
     pub fn is_healthy(self: &Arc<Self>) -> bool {
@@ -201,10 +210,24 @@ impl OutboundNode {
 
     pub fn resolve_leaf(self: &Arc<Self>) -> Arc<OutboundNode> {
         match &**self {
-            Self::Urltest { tag, children, tolerance_ms, test_type, current } => {
+            Self::Urltest { tag, children, tolerance_ms, test_type, current, all_dead } => {
                 let healthy: Vec<_> = children.iter().filter(|c| c.is_healthy()).collect();
                 if healthy.is_empty() {
-                    return self.clone();
+                    if let Some(first) = children.first() {
+                        let was_dead = all_dead.swap(true, std::sync::atomic::Ordering::Relaxed);
+                        if !was_dead {
+                            let first_tag = first.tag();
+                            warn!("urltest group `{}`: all members failed health check, falling back to first member `{}`", tag, first_tag);
+                        }
+                        return first.resolve_leaf();
+                    } else {
+                        return self.clone();
+                    }
+                }
+
+                let was_dead = all_dead.swap(false, std::sync::atomic::Ordering::Relaxed);
+                if was_dead {
+                    info!("urltest group `{}`: members recovered, leaving all-dead fallback", tag);
                 }
 
                 let unpenalized: Vec<_> = healthy.iter().copied().filter(|c| !c.is_penalized()).collect();
@@ -250,6 +273,11 @@ impl OutboundNode {
             }
             Self::Fallback { children, .. } => {
                 for c in children {
+                    if c.is_healthy() && !c.is_penalized() {
+                        return c.resolve_leaf();
+                    }
+                }
+                for c in children {
                     if c.is_healthy() {
                         return c.resolve_leaf();
                     }
@@ -277,8 +305,14 @@ impl OutboundNode {
                     // 无健康成员: 退回首个 child 去试 (别 self.clone 成死路)。
                     return children.first().map(|c| c.resolve_leaf()).unwrap_or_else(|| self.clone());
                 }
-                let i = (next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % healthy.len() as u64) as usize;
-                healthy[i].resolve_leaf()
+                let unpenalized: Vec<_> = healthy.iter().copied().filter(|c| !c.is_penalized()).collect();
+                let candidates = if unpenalized.is_empty() {
+                    healthy
+                } else {
+                    unpenalized
+                };
+                let i = (next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % candidates.len() as u64) as usize;
+                candidates[i].resolve_leaf()
             }
             _ => self.clone(),
         }
@@ -504,6 +538,7 @@ impl tokio::io::AsyncWrite for OutStream {
 pub struct OutboundManager {
     pub outbounds: HashMap<String, Arc<OutboundNode>>,
     pub selector_persist_path: String,
+    pub fingerprint: u64,
 }
 
 impl OutboundManager {
@@ -572,7 +607,27 @@ impl OutboundManager {
         Ok(Arc::new(OutboundNode::Shadowsocks { tag: tag.clone(), cfg, underlying }))
     }
 
+    /// 计算出站配置指纹, 用于热重载时检测出站配置是否有变更
+    pub fn compute_fingerprint(cfg: &Config) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let selector_persist_path = crate::config::resolve_selector_persist_path(cfg);
+        #[derive(serde::Serialize)]
+        struct OutboundFingerprintPayload<'a> {
+            outbounds: &'a [OutboundConfig],
+            selector_persist_path: &'a str,
+        }
+        let payload = OutboundFingerprintPayload {
+            outbounds: &cfg.outbounds,
+            selector_persist_path: &selector_persist_path,
+        };
+        let json = serde_json::to_string(&payload).unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        json.hash(&mut hasher);
+        hasher.finish()
+    }
+
     pub fn new(cfg: &Config) -> anyhow::Result<Self> {
+        let fingerprint = Self::compute_fingerprint(cfg);
         let selector_persist_path = crate::config::resolve_selector_persist_path(cfg);
         // 只有配了 selector 才读写持久化文件: 服务端 / 无组配置 / check 等不碰它
         // (同机服务端与客户端默认共用 state 目录, 不能互相清对方的记录)。
@@ -639,7 +694,7 @@ impl OutboundManager {
                             outbounds.insert(tag.clone(), Arc::new(OutboundNode::Wireguard {
                                 tag: tag.clone(),
                                 cfg: Arc::new(wg),
-                                tunnel: tokio::sync::OnceCell::new(),
+                                tunnel: tokio::sync::Mutex::new(None),
                             }));
                         }
                         Err(e) => {
@@ -784,6 +839,7 @@ impl OutboundManager {
                             tolerance_ms: tolerance,
                             test_type: hc_test_type,
                             current: Arc::new(RwLock::new(None)),
+                            all_dead: std::sync::atomic::AtomicBool::new(false),
                         })
                     } else if otype == "selector" {
                         // 启动时从持久化文件恢复手动选择 (热重载整体保留旧出站, 内存选择不受影响);
@@ -838,7 +894,7 @@ impl OutboundManager {
             crate::proxy::selector_state::remove_selector_choices(&selector_persist_path, &stale_selector_records);
         }
 
-        Ok(Self { outbounds, selector_persist_path })
+        Ok(Self { outbounds, selector_persist_path, fingerprint })
     }
 
     pub fn get(&self, tag: &str) -> Option<Arc<OutboundNode>> {
@@ -1408,6 +1464,7 @@ mod urltest_tests {
             tolerance_ms: 50,
             test_type: "http".into(),
             current: Arc::new(RwLock::new(current)),
+            all_dead: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1608,23 +1665,185 @@ mod urltest_tests {
     }
 
     #[tokio::test]
-    async fn test_urltest_all_dead_returns_self_group() {
+    async fn test_urltest_all_dead_falls_back_to_first_member() {
         let a = mirage("a");
         let b = mirage("b");
         let pool_a = match a.as_ref() { OutboundNode::Mirage { pool, .. } => pool.clone(), _ => unreachable!() };
         let pool_b = match b.as_ref() { OutboundNode::Mirage { pool, .. } => pool.clone(), _ => unreachable!() };
-        pool_a.stats.write().unwrap().record_failure();
-        pool_a.stats.write().unwrap().record_failure();
-        pool_a.stats.write().unwrap().record_failure();
-        pool_b.stats.write().unwrap().record_failure();
-        pool_b.stats.write().unwrap().record_failure();
-        pool_b.stats.write().unwrap().record_failure();
+        for _ in 0..3 {
+            pool_a.stats.write().unwrap().record_failure();
+            pool_b.stats.write().unwrap().record_failure();
+        }
         assert!(!a.is_healthy());
         assert!(!b.is_healthy());
 
+        // 全死时回退到第一个成员的叶子, 且不写 current
         let g = urltest(vec![a.clone(), b.clone()], None);
         let resolved = g.resolve_leaf();
-        assert!(resolved.is_group());
-        assert_eq!(resolved.tag(), g.tag());
+        assert_eq!(resolved.tag(), "a");
+        let OutboundNode::Urltest { current, all_dead, .. } = g.as_ref() else { unreachable!() };
+        assert!(current.read().unwrap().is_none(), "全死回退不应覆盖 current");
+        assert!(all_dead.load(std::sync::atomic::Ordering::Relaxed));
+
+        // 再次调用仍然返回第一个成员, 不重复写 current
+        let resolved2 = g.resolve_leaf();
+        assert_eq!(resolved2.tag(), "a");
+        assert!(current.read().unwrap().is_none());
+
+        // 成员恢复后复位 all_dead
+        // 恢复需连续 RECOVER_AFTER_SUCCESSES (2) 次健康成功
+        pool_b.stats.write().unwrap().record_latency(10);
+        pool_b.stats.write().unwrap().record_latency(10);
+        assert!(b.is_healthy());
+        let resolved3 = g.resolve_leaf();
+        assert_eq!(resolved3.tag(), "b");
+        assert!(!all_dead.load(std::sync::atomic::Ordering::Relaxed));
+
+        // 空 children 时仍返回组自身
+        let empty_group = urltest(vec![], None);
+        let empty_resolved = empty_group.resolve_leaf();
+        assert!(empty_resolved.is_group());
+        assert_eq!(empty_resolved.tag(), empty_group.tag());
+    }
+
+    #[tokio::test]
+    async fn test_fallback_skips_penalized_member() {
+        let a = mirage("a");
+        let b = mirage("b");
+        assert!(a.is_healthy());
+        assert!(b.is_healthy());
+
+        // 主节点 a 健康但被罚分 -> 应选次节点 b
+        for i in 0..3 {
+            stats(&a).record_real_failure(&format!("target{}.example.com:443", i));
+        }
+        assert!(a.is_penalized());
+        assert!(a.is_healthy());
+        assert!(!b.is_penalized());
+
+        let fb = Arc::new(OutboundNode::Fallback {
+            tag: "fb".into(),
+            children: vec![a.clone(), b.clone()],
+        });
+        assert_eq!(fb.resolve_leaf().tag(), "b", "主节点被罚应选第二个健康且未罚成员");
+
+        // 全部被罚分时, 仍选第一个健康成员 a
+        for i in 0..3 {
+            stats(&b).record_real_failure(&format!("target{}.example.com:443", i));
+        }
+        assert!(b.is_penalized());
+        assert_eq!(fb.resolve_leaf().tag(), "a", "全部被罚时退回首个健康成员");
+    }
+
+    #[tokio::test]
+    async fn test_load_balance_skips_penalized_member() {
+        let a = mirage("a");
+        let b = mirage("b");
+        let c = mirage("c");
+
+        // b 被罚分
+        for i in 0..3 {
+            stats(&b).record_real_failure(&format!("target{}.example.com:443", i));
+        }
+        assert!(!a.is_penalized());
+        assert!(b.is_penalized());
+        assert!(!c.is_penalized());
+
+        let lb = Arc::new(OutboundNode::LoadBalance {
+            tag: "lb".into(),
+            children: vec![a.clone(), b.clone(), c.clone()],
+            next: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        });
+        // 轮询 4 次, 应只在 a 和 c 之间分配
+        let seq: Vec<String> = (0..4).map(|_| lb.resolve_leaf().tag().to_string()).collect();
+        assert_eq!(seq, vec!["a", "c", "a", "c"], "应跳过被罚成员 b");
+
+        // 全部被罚分时, 退回所有健康成员轮询
+        for i in 0..3 {
+            stats(&a).record_real_failure(&format!("target{}.example.com:443", i));
+            stats(&c).record_real_failure(&format!("target{}.example.com:443", i));
+        }
+        assert!(a.is_penalized());
+        assert!(c.is_penalized());
+
+        let lb_all_penalized = Arc::new(OutboundNode::LoadBalance {
+            tag: "lb".into(),
+            children: vec![a.clone(), b.clone(), c.clone()],
+            next: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        });
+        let seq_all: Vec<String> = (0..3).map(|_| lb_all_penalized.resolve_leaf().tag().to_string()).collect();
+        assert_eq!(seq_all, vec!["a", "b", "c"], "全部被罚时应在所有健康成员间分摊");
+    }
+
+    #[test]
+    fn test_compute_fingerprint_invariance_and_sensitivity() {
+        let base_json = r#"{
+            "inbounds": [],
+            "outbounds": [
+                {
+                    "type": "mirage",
+                    "tag": "node-1",
+                    "server": "192.0.2.1",
+                    "server_port": 443,
+                    "password": "secret-password-1",
+                    "camouflage_host": "example.com"
+                },
+                {
+                    "type": "urltest",
+                    "tag": "auto",
+                    "outbounds": ["node-1"]
+                }
+            ],
+            "routing": { "default_outbound": "auto", "rules": [] }
+        }"#;
+
+        let cfg1: Config = serde_json::from_str(base_json).unwrap();
+        let cfg2: Config = serde_json::from_str(base_json).unwrap();
+        let fp1 = OutboundManager::compute_fingerprint(&cfg1);
+        let fp2 = OutboundManager::compute_fingerprint(&cfg2);
+        assert_eq!(fp1, fp2, "相同出站配置指纹必须相等");
+
+        // 仅修改 rules, 出站指纹不变
+        let rules_changed_json = r#"{
+            "inbounds": [],
+            "outbounds": [
+                {
+                    "type": "mirage",
+                    "tag": "node-1",
+                    "server": "192.0.2.1",
+                    "server_port": 443,
+                    "password": "secret-password-1",
+                    "camouflage_host": "example.com"
+                },
+                {
+                    "type": "urltest",
+                    "tag": "auto",
+                    "outbounds": ["node-1"]
+                }
+            ],
+            "routing": {
+                "default_outbound": "auto",
+                "rules": [
+                    { "domain": ["example.com"], "outbound": "direct" }
+                ]
+            }
+        }"#;
+        let cfg_rules: Config = serde_json::from_str(rules_changed_json).unwrap();
+        assert_eq!(OutboundManager::compute_fingerprint(&cfg_rules), fp1, "非出站改动指纹必须不变");
+
+        // 修改 server 地址 -> 指纹改变
+        let server_changed_json = base_json.replace("192.0.2.1", "192.0.2.2");
+        let cfg_server: Config = serde_json::from_str(&server_changed_json).unwrap();
+        assert_ne!(OutboundManager::compute_fingerprint(&cfg_server), fp1, "修改 server 后指纹应改变");
+
+        // 修改 password -> 指纹改变
+        let pw_changed_json = base_json.replace("secret-password-1", "secret-password-2");
+        let cfg_pw: Config = serde_json::from_str(&pw_changed_json).unwrap();
+        assert_ne!(OutboundManager::compute_fingerprint(&cfg_pw), fp1, "修改 password 后指纹应改变");
+
+        // 修改组成员 -> 指纹改变
+        let group_changed_json = base_json.replace(r#"["node-1"]"#, r#"["node-1", "direct"]"#);
+        let cfg_group: Config = serde_json::from_str(&group_changed_json).unwrap();
+        assert_ne!(OutboundManager::compute_fingerprint(&cfg_group), fp1, "修改组成员后指纹应改变");
     }
 }

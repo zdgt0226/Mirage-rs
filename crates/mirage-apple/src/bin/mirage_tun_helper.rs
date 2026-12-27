@@ -8,7 +8,6 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -17,10 +16,16 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+// NOTE: `compute_split_route_plan` / `open_macos_utun` are intentionally NOT imported yet:
+// the StartTun path is fail-closed until the SCM_RIGHTS utun FD handoff + packet pump data
+// plane is wired (see HelperState::handle_request). Re-add them in that milestone.
 use mirage_apple::tun_backend::{
-    compute_split_route_plan, open_macos_utun, validate_helper_token, HelperRequest,
-    HelperResponse, SplitRoutePlan, DEFAULT_HELPER_SOCKET_PATH,
+    validate_helper_token, HelperRequest, HelperResponse, SplitRoutePlan,
+    DEFAULT_HELPER_SOCKET_PATH,
 };
+
+/// Hard cap on a single pre-auth IPC request line (pre-auth OOM DoS defence).
+const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
 
 static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -28,6 +33,9 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
     SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
 }
 
+/// Active utun + routes bookkeeping. Kept (with `dead_code` tolerance) so the future
+/// macOS milestone can wire `SCM_RIGHTS` utun FD handoff + packet pump without churn.
+#[allow(dead_code)]
 struct ActiveTunGuard {
     fd: i32,
     iface: String,
@@ -103,13 +111,7 @@ impl HelperState {
                     message: "helper daemon idle".to_string(),
                 },
             },
-            HelperRequest::StartTun {
-                mtu,
-                proxy_server_ip,
-                physical_gateway,
-                bypass_cidrs,
-                ..
-            } => {
+            HelperRequest::StartTun { .. } => {
                 if let Some(existing) = guard.as_ref() {
                     return HelperResponse {
                         ok: true,
@@ -121,48 +123,16 @@ impl HelperState {
                     };
                 }
 
-                let (fd, iface) = match open_macos_utun() {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return HelperResponse {
-                            ok: false,
-                            running: false,
-                            active_interface: None,
-                            routes_installed: 0,
-                            message: format!("failed to open utun: {e}"),
-                        };
-                    }
-                };
-
-                let gw = physical_gateway
-                    .as_deref()
-                    .and_then(|s| s.trim().parse::<IpAddr>().ok());
-                let server = proxy_server_ip
-                    .as_deref()
-                    .and_then(|s| s.trim().parse::<IpAddr>().ok());
-                let plan = compute_split_route_plan(&iface, gw, server, &bypass_cidrs);
-
-                if let Err(e) = configure_utun_and_routes(&iface, mtu.clamp(1280, 9000), &plan) {
-                    let mut rollback = ActiveTunGuard { fd, iface, plan };
-                    rollback.teardown();
-                    return HelperResponse {
-                        ok: false,
-                        running: false,
-                        active_interface: None,
-                        routes_installed: 0,
-                        message: format!("failed to configure utun routes: {e}"),
-                    };
-                }
-
-                let route_count = plan.tun_routes.len() + plan.bypass_routes.len();
-                let iface_name = iface.clone();
-                *guard = Some(ActiveTunGuard { fd, iface, plan });
+                // Fail-closed: the SCM_RIGHTS utun FD handoff + packet pump data plane is
+                // not wired yet. Opening utun and installing host routes now would
+                // blackhole every matched packet (nothing reads/writes the tunnel FD), so
+                // refuse and leave host routes untouched until that milestone lands.
                 HelperResponse {
-                    ok: true,
-                    running: true,
-                    active_interface: Some(iface_name.clone()),
-                    routes_installed: route_count,
-                    message: format!("utun {iface_name} active ({route_count} routes)"),
+                    ok: false,
+                    running: false,
+                    active_interface: None,
+                    routes_installed: 0,
+                    message: "TUN data plane (SCM_RIGHTS utun FD handoff + packet pump) is not wired yet; refusing to install host routes to prevent blackholing traffic".to_string(),
                 }
             }
             HelperRequest::StopTun { .. } => {
@@ -190,6 +160,9 @@ impl HelperState {
     }
 }
 
+// `dead_code` tolerated on purpose: retained for the future macOS milestone that wires
+// SCM_RIGHTS utun FD handoff + packet pump (see StartTun fail-closed above).
+#[allow(dead_code)]
 #[cfg(target_os = "macos")]
 fn configure_utun_and_routes(iface: &str, mtu: u16, plan: &SplitRoutePlan) -> std::io::Result<()> {
     let mtu_str = mtu.to_string();
@@ -233,6 +206,7 @@ fn configure_utun_and_routes(iface: &str, mtu: u16, plan: &SplitRoutePlan) -> st
     Ok(())
 }
 
+#[allow(dead_code)]
 #[cfg(not(target_os = "macos"))]
 fn configure_utun_and_routes(
     _iface: &str,
@@ -245,18 +219,41 @@ fn configure_utun_and_routes(
     ))
 }
 
-fn generate_session_token() -> String {
+/// Read 32 random bytes from `path` and hex-encode them as the session token.
+/// **Fail-closed**: any read failure propagates as `Err` — there is deliberately NO
+/// timestamp/weak-entropy fallback (a predictable token would let anyone able to
+/// reach the UDS impersonate the control side).
+fn generate_session_token_from(path: &Path) -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut bytes).is_ok() {
-            return bytes.iter().map(|b| format!("{b:02x}")).collect();
-        }
+    let mut f = fs::File::open(path)?;
+    f.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn generate_session_token() -> std::io::Result<String> {
+    generate_session_token_from(Path::new("/dev/urandom"))
+}
+
+/// Read one length-bounded line: `take(max_bytes + 1)` first, so a malicious/buggy
+/// pre-auth client cannot make the helper allocate unbounded memory with a giant line
+/// (pre-auth OOM DoS defence).
+fn read_bounded_line<R: Read>(reader: R, max_bytes: u64) -> Result<String, &'static str> {
+    let mut line = String::new();
+    let mut reader = BufReader::new(reader.take(max_bytes + 1));
+    reader
+        .read_line(&mut line)
+        .map_err(|_| "failed to read request line")?;
+    // Oversized: either we read the full max_bytes+1 window, or we hit the cap
+    // exactly without a newline (still not at end-of-line).
+    if line.len() as u64 > max_bytes
+        || (!line.ends_with('\n') && line.len() as u64 >= max_bytes)
+    {
+        return Err("request line exceeds maximum size");
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("mirage-tun-{nanos:032x}")
+    if line.trim().is_empty() {
+        return Err("empty request");
+    }
+    Ok(line)
 }
 
 fn write_token_file(path: &Path, token: &str) -> std::io::Result<()> {
@@ -278,14 +275,30 @@ fn write_token_file(path: &Path, token: &str) -> std::io::Result<()> {
 fn handle_client(mut stream: UnixStream, state: &HelperState) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-    let mut line = String::new();
-    let mut reader = BufReader::new(match stream.try_clone() {
+    let clone = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
-    });
-    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-        return;
-    }
+    };
+    let line = match read_bounded_line(clone, MAX_IPC_LINE_BYTES) {
+        Ok(line) => line,
+        Err(msg) => {
+            // Pre-auth read failure still gets a structured reply (client can tell
+            // "protocol error" from "connection dropped"), then close the stream.
+            let resp = HelperResponse {
+                ok: false,
+                running: false,
+                active_interface: None,
+                routes_installed: 0,
+                message: msg.to_string(),
+            };
+            if let Ok(mut out) = serde_json::to_string(&resp) {
+                out.push('\n');
+                let _ = stream.write_all(out.as_bytes());
+                let _ = stream.flush();
+            }
+            return;
+        }
+    };
     let resp = match serde_json::from_str::<HelperRequest>(line.trim()) {
         Ok(req) => state.handle_request(req),
         Err(e) => HelperResponse {
@@ -339,7 +352,15 @@ fn main() {
         );
     }
 
-    let token = generate_session_token();
+    let token = match generate_session_token() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!(
+                "[mirage-tun-helper] failed to read /dev/urandom for session token: {e}"
+            );
+            std::process::exit(1);
+        }
+    };
     let resolved_token_file = token_file.unwrap_or_else(|| {
         let mut p = socket_path.as_os_str().to_os_string();
         p.push(".token");
@@ -407,4 +428,104 @@ fn main() {
     }
     let _ = fs::remove_file(&socket_path);
     let _ = fs::remove_file(&resolved_token_file);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_line_rejects_oversized_lines() {
+        // 1 MiB 超长行、64 KiB 上限: 必须被拒 (take(max+1) 保证最多只读 max+1 字节,
+        // 不会把整行灌进内存)。
+        let big = "x".repeat(1024 * 1024);
+        let err = read_bounded_line(big.as_bytes(), MAX_IPC_LINE_BYTES).unwrap_err();
+        assert_eq!(err, "request line exceeds maximum size");
+
+        // 恰好顶到上限且以换行结束: 合法。
+        let exact = format!("{}\n", "y".repeat((MAX_IPC_LINE_BYTES - 1) as usize));
+        assert!(
+            read_bounded_line(exact.as_bytes(), MAX_IPC_LINE_BYTES).is_ok(),
+            "恰好 max_bytes 且带换行应放行"
+        );
+
+        // 超上限 1 字节 (仍带换行): 非法。
+        let over = format!("{}\n", "z".repeat(MAX_IPC_LINE_BYTES as usize));
+        assert!(read_bounded_line(over.as_bytes(), MAX_IPC_LINE_BYTES).is_err());
+
+        // 顶到上限但没有换行 (EOF): 同样按超限拒绝。
+        let no_nl = "w".repeat(MAX_IPC_LINE_BYTES as usize);
+        assert!(read_bounded_line(no_nl.as_bytes(), MAX_IPC_LINE_BYTES).is_err());
+    }
+
+    #[test]
+    fn read_bounded_line_rejects_empty_and_accepts_normal() {
+        assert_eq!(
+            read_bounded_line("\n".as_bytes(), MAX_IPC_LINE_BYTES).unwrap_err(),
+            "empty request"
+        );
+        assert_eq!(
+            read_bounded_line("   \n".as_bytes(), MAX_IPC_LINE_BYTES).unwrap_err(),
+            "empty request"
+        );
+        assert!(read_bounded_line("".as_bytes(), MAX_IPC_LINE_BYTES).is_err());
+
+        let ok = read_bounded_line("{\"cmd\":\"status\"}\n".as_bytes(), MAX_IPC_LINE_BYTES).unwrap();
+        assert_eq!(ok.trim(), "{\"cmd\":\"status\"}");
+    }
+
+    #[test]
+    fn session_token_from_urandom_is_64_hex() {
+        let tok =
+            generate_session_token_from(Path::new("/dev/urandom")).expect("/dev/urandom 应可读");
+        assert_eq!(tok.len(), 64, "32 字节 → 64 个 hex 字符");
+        assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn session_token_fails_closed_without_urandom() {
+        // 不存在的路径 → Err。**绝不**回退到时间戳等弱熵 token (fail-closed)。
+        let missing = std::env::temp_dir().join("mirage-tun-helper-no-such-urandom");
+        let _ = std::fs::remove_file(&missing);
+        assert!(generate_session_token_from(&missing).is_err());
+    }
+
+    #[test]
+    fn start_tun_is_fail_closed_until_data_plane_wired() {
+        let state = HelperState {
+            token: "test-token".to_string(),
+            active: Mutex::new(None),
+        };
+        let resp = state.handle_request(HelperRequest::StartTun {
+            token: "test-token".to_string(),
+            mtu: 1500,
+            proxy_server_ip: None,
+            physical_gateway: None,
+            bypass_cidrs: vec![],
+        });
+        assert!(!resp.ok);
+        assert!(!resp.running);
+        assert_eq!(resp.routes_installed, 0, "绝不能安装任何主机路由");
+        assert!(resp.active_interface.is_none());
+        assert!(resp.message.contains("not wired yet"));
+        // 主机路由未被触碰: active guard 仍为空。
+        assert!(state.active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn start_tun_rejects_bad_token_before_fail_closed() {
+        let state = HelperState {
+            token: "test-token".to_string(),
+            active: Mutex::new(None),
+        };
+        let resp = state.handle_request(HelperRequest::StartTun {
+            token: "wrong".to_string(),
+            mtu: 1500,
+            proxy_server_ip: None,
+            physical_gateway: None,
+            bypass_cidrs: vec![],
+        });
+        assert!(!resp.ok);
+        assert_eq!(resp.message, "unauthorized helper token");
+    }
 }

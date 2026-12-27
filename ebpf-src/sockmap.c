@@ -1,5 +1,6 @@
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
 
 // v0.4.5-alpha.3: mirage_sockmap (SOCKHASH) + mirage_bpf_stats (PERCPU_ARRAY) +
 // sk_skb/stream_verdict 已全部删除. 参考 dae 结论 (control/kern/tproxy.c:178) sockmap
@@ -143,7 +144,9 @@ int mirage_sockops(struct bpf_sock_ops *skops)
             .snd_cwnd = cwnd,
             .total_retrans = retr,
             .data_segs_out = segs,
-            .remote_port = (__u16)rport,
+            // UAPI bpf_sock_ops::remote_port 为网络序 (低 16 位 __be16),
+            // 而 tcp_state.remote_port 期望 host byte order (与 Rust TcpState 一致)。
+            .remote_port = bpf_ntohs((__be16)rport),
             .family = (__u16)family,
         };
         if (family == 2) {

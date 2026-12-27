@@ -490,35 +490,66 @@ fn make_empty_response(query: &[u8]) -> Option<Vec<u8>> {
     Some(result)
 }
 
-/// DNS 上游查询: 多上游并行 + 重传。
+/// DNS 上游查询: 多上游并行 + 重传, 双栈 (按上游地址族按需 bind v4/v6 socket)。
 ///
 /// 旧实现单上游单发不重传: 上游丢一个 UDP 包(114 等公共 DNS 高峰期偶发/限速)就返回
 /// None → 网关不回包 → 客户端(Windows)靠自身重传累积 ~11s 才成功。这里每轮向**所有**
 /// 上游各发一份, 等 DNS_RETRANSMIT_INTERVAL, 无匹配响应则重传, 最多 DNS_QUERY_ROUNDS 轮。
 /// 任一上游先回且 tx_id 匹配即返回 —— 上游健康时几十毫秒返回(recv 一到就醒, 不等满
 /// interval), 只有真丢包才触发重传/换上游。
+///
+/// 双栈: 旧实现硬绑 `0.0.0.0:0`, 对 IPv6 上游 (`[2606:4700:4700::1111]:53` / `[::1]:port`)
+/// 发包必然失败 → v6-only DNS 配置 100% 解析失败。现在按需 bind: 有 v4 上游才 bind v4
+/// socket, 有 v6 上游才 bind v6 socket; 单族 bind 失败 (v4-only/v6-only 容器) 仍用另一可用
+/// 族继续, 两族都 bind 不上才返回 None。
 async fn udp_query(req: &[u8], upstreams: &[SocketAddr]) -> Option<Vec<u8>> {
     if upstreams.is_empty() || req.len() < 2 {
         return None;
     }
-    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
-    let mut buf = vec![0u8; DNS_UDP_BUF];
+    // 懒 bind: 只 bind 实际有上游的地址族 (纯 v4 配置不多绑 v6 socket)。
+    let v4_sock = if upstreams.iter().any(|a| a.is_ipv4()) {
+        UdpSocket::bind("0.0.0.0:0").await.ok()
+    } else {
+        None
+    };
+    let v6_sock = if upstreams.iter().any(|a| a.is_ipv6()) {
+        UdpSocket::bind("[::]:0").await.ok()
+    } else {
+        None
+    };
+    if v4_sock.is_none() && v6_sock.is_none() {
+        return None;
+    }
+    // 每族一个 buffer: select! 同时竞速两个 recv future, 共用一个 buf 会发生 borrow 冲突。
+    let mut buf_v4 = vec![0u8; DNS_UDP_BUF];
+    let mut buf_v6 = vec![0u8; DNS_UDP_BUF];
 
     for _round in 0..DNS_QUERY_ROUNDS {
-        // 本轮向所有上游各发一份 (并行竞速 + 单上游丢包由其他上游兜底)
+        // 本轮向所有上游各发一份 (并行竞速 + 单上游丢包由其他上游兜底),
+        // 经与目标地址族匹配的 socket 发出。
         for up in upstreams {
+            let sock = if up.is_ipv4() { v4_sock.as_ref() } else { v6_sock.as_ref() };
+            let Some(sock) = sock else { continue };
             if let Err(e) = sock.send_to(req, up).await {
                 warn_sampled(&DNS_UPSTREAM_SEND_FAIL, |n| {
                     format!("DNS 上游发包失败 {up}: {e} (累计 {n}) —— 持续出现请检查出向 UDP/防火墙")
                 });
             }
         }
-        // 本轮内循环收包, 丢弃 tx_id 不匹配的串扰/迟到响应, 直到匹配或本轮超时
+        // 本轮内循环收包, 丢弃 tx_id 不匹配的串扰/迟到响应, 直到匹配或本轮超时。
+        // 双栈竞速: 哪个已 bind 的 socket 先就绪先处理。
         let deadline = tokio::time::Instant::now() + DNS_RETRANSMIT_INTERVAL;
         loop {
-            match tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
+            let recv = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    r = recv_family(v4_sock.as_ref(), &mut buf_v4) => r,
+                    r = recv_family(v6_sock.as_ref(), &mut buf_v6) => r,
+                }
+            })
+            .await;
+            match recv {
                 // 合法 DNS 响应: ≥12B 头 + tx_id 与查询一致 + QR=1
-                Ok(Ok((size, _))) if response_matches(req, &buf[..size]) => {
+                Ok(Ok((size, buf))) if response_matches(req, &buf[..size]) => {
                     return Some(buf[..size].to_vec());
                 }
                 Ok(Ok(_)) => continue, // 不匹配/畸形, 本轮继续等
@@ -527,6 +558,18 @@ async fn udp_query(req: &[u8], upstreams: &[SocketAddr]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// 双栈竞速收包: 该族 socket 存在则 `recv_from`; 不存在 (无该族上游) 时永远 pending,
+/// 不参与竞速。返回收满的 buffer 及收到的长度。
+async fn recv_family<'a>(
+    sock: Option<&'a UdpSocket>,
+    buf: &'a mut Vec<u8>,
+) -> std::io::Result<(usize, &'a mut Vec<u8>)> {
+    match sock {
+        Some(s) => s.recv_from(buf).await.map(|(n, _)| (n, buf)),
+        None => std::future::pending::<std::io::Result<(usize, &'a mut Vec<u8>)>>().await,
+    }
 }
 
 /// 直连上游解析: 按每个上游的传输协议分派。UDP 上游走 udp_query (并行 + 重传), TCP 上游
@@ -2439,6 +2482,39 @@ mod tests {
     #[tokio::test]
     async fn udp_query_empty_upstreams_none() {
         assert!(udp_query(&a_query(), &[]).await.is_none());
+    }
+
+    /// 同 `fake_upstream`, 但监听 IPv6 loopback。宿主机无 IPv6 栈 (bind 失败) 时返回
+    /// None, 调用方测试优雅跳过。
+    async fn fake_upstream_v6(respond_from: usize) -> Option<SocketAddr> {
+        let up = UdpSocket::bind("[::1]:0").await.ok()?;
+        let addr = up.local_addr().ok()?;
+        tokio::spawn(async move {
+            let mut b = vec![0u8; 1500];
+            let mut count = 0usize;
+            loop {
+                let (n, from) = match up.recv_from(&mut b).await { Ok(v) => v, Err(_) => break };
+                count += 1;
+                if count < respond_from { continue; } // 丢前 N 个
+                let mut resp = b[..n].to_vec();
+                resp[2] |= 0x80; // QR=1
+                let _ = up.send_to(&resp, from).await;
+            }
+        });
+        Some(addr)
+    }
+
+    #[tokio::test]
+    async fn udp_query_ipv6_upstream() {
+        // IPv6 上游: 旧实现硬绑 0.0.0.0:0, 对 [::1] 发包必然失败; 双栈实现应 bind
+        // [::]:0 并正常拿到响应。
+        let Some(up) = fake_upstream_v6(1).await else {
+            eprintln!("skip: no IPv6 loopback on this host");
+            return;
+        };
+        let resp = udp_query(&a_query(), &[up]).await.expect("IPv6 上游应得到响应");
+        assert_eq!(&resp[0..2], &[0x12, 0x34], "tx_id 回显");
+        assert_eq!(resp[2] & 0x80, 0x80, "QR=1");
     }
 
     #[test]

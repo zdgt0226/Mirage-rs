@@ -36,6 +36,14 @@ fn bump() {
     sender().send_modify(|v| *v = v.wrapping_add(1));
 }
 
+#[cfg(test)]
+pub fn bump_for_test() {
+    bump();
+}
+
+#[cfg(test)]
+pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 启动 netlink 监听 (幂等, 全局只一个)。由 WarmPool::new 调 —— 仅客户端/网关 (有连接池)
 /// 才需要, 服务端无 WarmPool 自然不会启动这个线程。
 pub fn spawn_monitor() {
@@ -294,9 +302,6 @@ mod imp {
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
-
-    // EPOCH_TX 是 process-global; 并行测试会互相 bump 干扰。串行化独占。
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[tokio::test]
     async fn subscribe_only_sees_future_bumps() {

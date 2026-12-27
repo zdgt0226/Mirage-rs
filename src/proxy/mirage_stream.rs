@@ -37,7 +37,29 @@ enum ReadState {
 enum WriteState {
     Idle(Writer),
     Busy(WriteFut),
+    /// close_notify 在途 (poll_shutdown 发出后等它落网)。
+    ShuttingDown(WriteFut),
     Poisoned,
+}
+
+/// 双 waker 合并器: 同时安全唤醒两个 waker (零 unsafe)。
+///
+/// 读路径 (reader task) 经 `drive_write` 推进写路径 (writer task) 登记的在途写 future 时,
+/// 若直接用 reader 的 `cx` 去 poll, 会把 socket 上登记的写方 waker 顶替成 reader 的 ——
+/// 写 future 完成时只唤醒 reader task, writer task 永远等不到唤醒 (跨任务 waker 被窃)。
+/// `drive_write` poll 时用本类型把读写两个 waker 合并, 完成时两者都唤醒。
+/// [`super::mirage_stream`] 与 [`super::ss_stream`] 共用。
+pub(crate) struct DualWaker(pub(crate) std::task::Waker, pub(crate) std::task::Waker);
+
+impl std::task::Wake for DualWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.wake_by_ref();
+        self.1.wake_by_ref();
+    }
 }
 
 /// Mirage 隧道字节流。由 [`crate::proxy::outbound::OutboundNode::connect`] 在发完 target 头后交出。
@@ -49,10 +71,12 @@ pub struct MirageStream {
     read_pos: usize,
     /// poll_read 顺带驱动在途写时遇到的写错误, 留到下次 poll_write/poll_flush 报出。
     write_err: Option<io::Error>,
-    /// 最近一次在 poll_write/poll_flush 处 Pending 的写方 waker。drive_write 用读方的 cx 推进写
+    /// 最近一次在 poll_write/poll_flush/poll_shutdown 处 Pending 的写方 waker。drive_write 用读方的 cx 推进写
     /// future 会顶掉 socket 上登记的写方 waker; 读写分在两个 task 时, 写 future 在读路径完成后
     /// 须由这里叫醒写方, 否则它会一直 Pending。
     write_waker: Option<std::task::Waker>,
+    /// close_notify 是否已发出 (poll_shutdown 幂等保证)。
+    shutdown_done: bool,
 }
 
 impl MirageStream {
@@ -65,6 +89,7 @@ impl MirageStream {
             read_pos: 0,
             write_err: None,
             write_waker: None,
+            shutdown_done: false,
         }
     }
 
@@ -73,13 +98,33 @@ impl MirageStream {
     /// poll_write 接受数据后即返回 Ready (单槽缓冲, 同 tokio `BufWriter`), 之后必须有人继续
     /// poll 那个 future 数据才会落网。调用方 `write_all` 后不 flush 就转去读 (如 SS 入站发首包后
     /// 进 `copy_bidirectional`) 时, 只有读路径会被 poll —— 故读路径也要顺带驱动写, 否则首包永远
-    /// 不发, 两端互等到空闲超时。
+    /// 不发, 两端互等到空闲超时。close_notify 在途 (ShuttingDown) 同样在此驱动: 完成且成功时
+    /// 置 `shutdown_done`, 并叫醒写方 waker。
     fn drive_write(&mut self, cx: &mut Context<'_>) {
-        if let WriteState::Busy(fut) = &mut self.write {
-            if let Poll::Ready((writer, res)) = fut.as_mut().poll(cx) {
+        if !matches!(self.write, WriteState::Busy(_) | WriteState::ShuttingDown(_)) {
+            return;
+        }
+        // 跨任务 waker 被窃防护: 读方 cx 直接 poll 会把写方在 socket 上登记的 waker 顶掉,
+        // 故把两个 waker 用 DualWaker 合并后 poll, 写 future 完成时读写双方都被唤醒。
+        let combined = self.write_waker.as_ref().and_then(|ww| {
+            if ww.will_wake(cx.waker()) {
+                None
+            } else {
+                Some(std::task::Waker::from(std::sync::Arc::new(DualWaker(
+                    cx.waker().clone(),
+                    ww.clone(),
+                ))))
+            }
+        });
+        let mut poll_cx = Context::from_waker(combined.as_ref().unwrap_or_else(|| cx.waker()));
+        let shutdown_in_flight = matches!(self.write, WriteState::ShuttingDown(_));
+        if let WriteState::Busy(fut) | WriteState::ShuttingDown(fut) = &mut self.write {
+            if let Poll::Ready((writer, res)) = fut.as_mut().poll(&mut poll_cx) {
                 self.write = WriteState::Idle(writer);
                 if let Err(e) = res {
                     self.write_err = Some(e);
+                } else if shutdown_in_flight {
+                    self.shutdown_done = true;
                 }
                 if let Some(w) = self.write_waker.take() {
                     w.wake();
@@ -174,6 +219,8 @@ impl AsyncWrite for MirageStream {
             return Poll::Ready(Err(e));
         }
         loop {
+            // 注意: 须在 mem::replace 置 Poisoned 之前取真实状态。
+            let shutdown = matches!(me.write, WriteState::ShuttingDown(_));
             match std::mem::replace(&mut me.write, WriteState::Poisoned) {
                 WriteState::Idle(mut writer) => {
                     // 单槽缓冲: 把整个 buf 交给一次 send_data, 完成前不接受新写。
@@ -194,21 +241,30 @@ impl AsyncWrite for MirageStream {
                     }
                     return Poll::Ready(Ok(n));
                 }
-                WriteState::Busy(mut fut) => match fut.as_mut().poll(cx) {
-                    Poll::Ready((writer, res)) => {
-                        me.write = WriteState::Idle(writer);
-                        me.write_waker = None;
-                        if let Err(e) = res {
-                            return Poll::Ready(Err(e));
+                WriteState::Busy(mut fut) | WriteState::ShuttingDown(mut fut) => {
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready((writer, res)) => {
+                            me.write = WriteState::Idle(writer);
+                            me.write_waker = None;
+                            if res.is_ok() && shutdown {
+                                me.shutdown_done = true;
+                            }
+                            if let Err(e) = res {
+                                return Poll::Ready(Err(e));
+                            }
+                            // 上一次写完成, 回循环顶接受本次 buf。
                         }
-                        // 上一次写完成, 回循环顶接受本次 buf。
+                        Poll::Pending => {
+                            me.write = if shutdown {
+                                WriteState::ShuttingDown(fut)
+                            } else {
+                                WriteState::Busy(fut)
+                            };
+                            me.write_waker = Some(cx.waker().clone());
+                            return Poll::Pending;
+                        }
                     }
-                    Poll::Pending => {
-                        me.write = WriteState::Busy(fut);
-                        me.write_waker = Some(cx.waker().clone());
-                        return Poll::Pending;
-                    }
-                },
+                }
                 WriteState::Poisoned => unreachable!("MirageStream write state poisoned"),
             }
         }
@@ -220,19 +276,27 @@ impl AsyncWrite for MirageStream {
             return Poll::Ready(Err(e));
         }
         // 把在途的 send_data 驱动到完成 (send_data 内部已 flush BufWriter)。
+        let shutdown = matches!(me.write, WriteState::ShuttingDown(_));
         match std::mem::replace(&mut me.write, WriteState::Poisoned) {
             WriteState::Idle(writer) => {
                 me.write = WriteState::Idle(writer);
                 Poll::Ready(Ok(()))
             }
-            WriteState::Busy(mut fut) => match fut.as_mut().poll(cx) {
+            WriteState::Busy(mut fut) | WriteState::ShuttingDown(mut fut) => match fut.as_mut().poll(cx) {
                 Poll::Ready((writer, res)) => {
                     me.write = WriteState::Idle(writer);
                     me.write_waker = None;
+                    if res.is_ok() && shutdown {
+                        me.shutdown_done = true;
+                    }
                     Poll::Ready(res)
                 }
                 Poll::Pending => {
-                    me.write = WriteState::Busy(fut);
+                    me.write = if shutdown {
+                        WriteState::ShuttingDown(fut)
+                    } else {
+                        WriteState::Busy(fut)
+                    };
                     me.write_waker = Some(cx.waker().clone());
                     Poll::Pending
                 }
@@ -241,9 +305,60 @@ impl AsyncWrite for MirageStream {
         }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // 先把在途写刷完; close_notify 交由 Drop/上层, 这里只保证数据落网。
-        self.poll_flush(cx)
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let me = &mut *self;
+        if me.shutdown_done {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(e) = me.write_err.take() {
+            return Poll::Ready(Err(e));
+        }
+        loop {
+            match std::mem::replace(&mut me.write, WriteState::Poisoned) {
+                // 在途写 (send_data): 先刷完, close_notify 才能排在它后面。
+                WriteState::Busy(mut fut) => match fut.as_mut().poll(cx) {
+                    Poll::Ready((writer, res)) => {
+                        me.write = WriteState::Idle(writer);
+                        me.write_waker = None;
+                        if let Err(e) = res {
+                            return Poll::Ready(Err(e));
+                        }
+                        // 上一次写完成, 回循环顶 → Idle 分支发 close_notify。
+                    }
+                    Poll::Pending => {
+                        me.write = WriteState::Busy(fut);
+                        me.write_waker = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                },
+                // 空闲: 发 close_notify (TLS 1.3 优雅关闭), 告知对端"本端写结束"。
+                WriteState::Idle(mut writer) => {
+                    let fut: WriteFut = Box::pin(async move {
+                        let r = writer.send_close_notify().await;
+                        (writer, r.map_err(|e| io::Error::other(e.to_string())))
+                    });
+                    me.write = WriteState::ShuttingDown(fut);
+                    // 落入循环顶立即 poll 它 (多数情况本次就完成)。
+                }
+                // close_notify 在途。
+                WriteState::ShuttingDown(mut fut) => match fut.as_mut().poll(cx) {
+                    Poll::Ready((writer, res)) => {
+                        me.write = WriteState::Idle(writer);
+                        me.write_waker = None;
+                        if res.is_ok() {
+                            me.shutdown_done = true;
+                        }
+                        return Poll::Ready(res);
+                    }
+                    Poll::Pending => {
+                        me.write = WriteState::ShuttingDown(fut);
+                        me.write_waker = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                },
+                WriteState::Poisoned => unreachable!("MirageStream write state poisoned"),
+            }
+        }
     }
 }
 
@@ -403,5 +518,104 @@ mod tests {
         let mut got = Vec::new();
         let err = ms.read_to_end(&mut got).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    /// 回归 (审计 P2): poll_shutdown 必须真发 close_notify (旧实现只 flush),
+    /// 服务端 recv_data 须收到认证的 close_notify; 第二次 shutdown 幂等。
+    #[tokio::test]
+    async fn shutdown_sends_close_notify_and_is_idempotent() {
+        let master = [12u8; 32];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, w) = s.into_split();
+            let mut sr = CryptoReader::new(r, &master, false);
+            let mut sw = CryptoWriter::new(w, &master, false);
+            sw.send_data(b"ack").await.unwrap();
+            let got = sr.recv_data().await.unwrap();
+            assert_eq!(&got, b"payload");
+            let err = sr.recv_data().await.unwrap_err();
+            assert!(
+                crate::crypto::aead::is_close_notify(&err),
+                "服务端必须收到 close_notify, 实际: {err:?}"
+            );
+        });
+
+        let cs = TcpStream::connect(addr).await.unwrap();
+        let (r, w) = cs.into_split();
+        let reader = CryptoReader::new(TunnelRead::Tcp(r), &master, true);
+        let writer = CryptoWriter::new(TunnelWrite::Tcp(w), &master, true);
+        let mut ms = MirageStream::from_tunnel(Tunnel::new(reader, writer));
+
+        ms.write_all(b"payload").await.unwrap(); // 刻意不 flush, 验证 shutdown 会刷完在途写
+        ms.shutdown().await.unwrap();
+        ms.shutdown().await.unwrap(); // 幂等: 不重发 close_notify
+        // 读服务端的回帧 (读方向独立于写方向)。
+        let mut buf = [0u8; 8];
+        let n = ms.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ack");
+        srv.await.unwrap();
+    }
+
+    /// 回归 (审计 P2): tokio::io::split 拆到两个 task (一读一写) —— 读路径 drive_write 会
+    /// 推进写 task 登记的写 future, 无 DualWaker 合并时 socket 写方 waker 会被读 task 窃走
+    /// → writer task 永远等不到唤醒。此处写 4×64KiB 后 shutdown、读侧读到 EOF,
+    /// 必须在超时内完成 (无 waker 被窃死锁)。
+    #[tokio::test]
+    async fn split_across_two_tasks_no_waker_theft_deadlock() {
+        let master = [13u8; 32];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, w) = s.into_split();
+            let mut sr = CryptoReader::new(r, &master, false);
+            let mut sw = CryptoWriter::new(w, &master, false);
+            // 逐帧回显; 客户端 close_notify 结束读循环。
+            loop {
+                match sr.recv_data().await {
+                    Ok(v) => sw.send_data(&v).await.unwrap(),
+                    Err(e) => {
+                        assert!(
+                            crate::crypto::aead::is_close_notify(&e),
+                            "预期 close_notify 结束, 实际: {e:?}"
+                        );
+                        break;
+                    }
+                }
+            }
+            sw.send_close_notify().await.unwrap();
+        });
+
+        let cs = TcpStream::connect(addr).await.unwrap();
+        let (r, w) = cs.into_split();
+        let reader = CryptoReader::new(TunnelRead::Tcp(r), &master, true);
+        let writer = CryptoWriter::new(TunnelWrite::Tcp(w), &master, true);
+        let ms = MirageStream::from_tunnel(Tunnel::new(reader, writer));
+        let (mut sr, mut sw) = tokio::io::split(ms);
+
+        let writer_task = tokio::spawn(async move {
+            let chunk = vec![0xABu8; 64 * 1024];
+            for _ in 0..4 {
+                sw.write_all(&chunk).await.unwrap();
+            }
+            sw.shutdown().await.unwrap();
+        });
+        let reader_task = tokio::spawn(async move {
+            let mut got = Vec::new();
+            sr.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        let got = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            writer_task.await.unwrap();
+            reader_task.await.unwrap()
+        })
+        .await
+        .expect("跨两个 task 的读写不得死锁");
+        assert_eq!(got.len(), 4 * 64 * 1024);
+        assert!(got.iter().all(|&b| b == 0xAB));
+        srv.await.unwrap();
     }
 }

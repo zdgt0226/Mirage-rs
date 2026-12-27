@@ -234,6 +234,9 @@ pub async fn start_transparent(
             }
             Err(e) => {
                 error!("Transparent proxy listener accept error: {}", e);
+                // EMFILE/ENFILE 等持续错误下 accept 会立即返回 → 100% CPU 空转 + 日志刷屏。
+                // 退避 100ms 再试。
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
     }

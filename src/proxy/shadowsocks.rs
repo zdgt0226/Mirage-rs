@@ -22,12 +22,72 @@
 use anyhow::{anyhow, bail, Result};
 use md5::{Digest, Md5};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey};
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// SS 单个 chunk 的载荷长度上限 (协议规定 11 位 + 掩码, 实际 0x3FFF)。
 const MAX_CHUNK: usize = 0x3FFF;
 const TAG_LEN: usize = 16;
+
+/// SIP004 salt 重放过滤的**单代**容量上限。两代合计恒定有界 (~65,536 条), 防内存膨胀。
+const SALT_FILTER_MAX_PER_GEN: usize = 32_768;
+
+/// 有界两代轮换的 salt 重放过滤器 (SIP004 入站用)。
+///
+/// 原理: SS 入站的首包 `[salt][加密首块]` 里 salt 是**明文**, 攻击者一旦抓到完整首包
+/// 即可原样重放 —— 重复建连/重复请求/探测。服务端记录近期见过的客户端上行 salt,
+/// 同一 salt 再现即拒。有界两代: `current` 满 `max_per_gen` 后整代滚入 `previous`
+/// (再早的丢弃), 内存恒定上界 2×max_per_gen, 又能覆盖"抓包后短时间内重放"的窗口。
+/// 标准库 Mutex 即可: 每连接只在首包 salt 处锁一次, 非热点。
+pub struct SaltReplayFilter {
+    inner: Mutex<SaltFilterInner>,
+}
+
+#[derive(Default)]
+struct SaltFilterInner {
+    current: HashSet<Vec<u8>>,
+    previous: HashSet<Vec<u8>>,
+    max_per_gen: usize,
+}
+
+impl SaltReplayFilter {
+    pub fn new(max_per_gen: usize) -> Self {
+        Self {
+            inner: Mutex::new(SaltFilterInner {
+                current: HashSet::new(),
+                previous: HashSet::new(),
+                max_per_gen,
+            }),
+        }
+    }
+
+    /// 查 salt 并登记: 没见过 → `true` (已登记); 见过 (两代窗口内) → `false` (重放)。
+    pub fn check_and_insert(&self, salt: &[u8]) -> bool {
+        // 中毒不 panic: 锁内只碰本结构, 持锁线程崩溃不会破坏不变量。
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.current.contains(salt) || inner.previous.contains(salt) {
+            return false;
+        }
+        if inner.current.len() >= inner.max_per_gen {
+            // 当前代满 → 整代滚入上一代 (旧上一代被丢弃, 总量有界)
+            inner.previous = std::mem::take(&mut inner.current);
+        }
+        inner.current.insert(salt.to_vec());
+        true
+    }
+}
+
+impl Default for SaltReplayFilter {
+    fn default() -> Self {
+        Self::new(SALT_FILTER_MAX_PER_GEN)
+    }
+}
+
+/// 进程级 SS 入站 salt 重放过滤器 (跨入站共享): 重放是跨连接的攻击, 过滤窗口也必须跨连接。
+static SERVER_SALT_FILTER: LazyLock<Arc<SaltReplayFilter>> =
+    LazyLock::new(|| Arc::new(SaltReplayFilter::default()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -512,6 +572,8 @@ pub struct SsReader<R> {
     req_salt: Vec<u8>,
     /// SIP022 首个 chunk 混在响应定长头之后, 与后续 chunk 结构不同, 需单独处理一次。
     ss2022_first_done: bool,
+    /// SIP004 服务端: 客户端上行 salt 的重放过滤 (None = 客户端侧/不启用)。
+    replay_filter: Option<Arc<SaltReplayFilter>>,
 }
 
 impl<R: AsyncReadExt + Unpin> SsReader<R> {
@@ -525,6 +587,15 @@ impl<R: AsyncReadExt + Unpin> SsReader<R> {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Vec::new()),
                 Err(e) => return Err(e),
+            }
+            // 服务端: 重放过滤。同一 salt 再现 = 首包重放 (见 SaltReplayFilter)。
+            if let Some(filter) = &self.replay_filter {
+                if !filter.check_and_insert(&salt) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "duplicate shadowsocks salt (replay rejected)",
+                    ));
+                }
             }
             let subkey = if self.method.is_2022() {
                 ss2022_session_key(&self.master, &salt, klen)
@@ -696,6 +767,7 @@ where
         master,
         req_salt: salt,
         ss2022_first_done: false,
+        replay_filter: None, // 客户端侧不参与入站重放过滤
     };
     Ok((reader, writer))
 }
@@ -704,6 +776,8 @@ where
 /// salt (首个 read_chunk 时)。返回 (SsReader, SsWriter)。首个解密 chunk 的前缀是 SOCKS 目标头
 /// (见 decode_socks_addr), 其后是初始载荷。
 ///
+/// 使用进程级 [`SERVER_SALT_FILTER`] 做客户端上行 salt 重放过滤。
+///
 /// SIP022 服务端 (请求盐回显 / EIH / 时间戳防重放) **未实现** —— 调用方须在 check 阶段仅允许
 /// SIP004 method 配 SS 入站, 这里再兜一层。
 pub async fn server_handshake<R, W>(
@@ -711,6 +785,22 @@ pub async fn server_handshake<R, W>(
     write_half: W,
     method: Method,
     password: &str,
+) -> Result<(SsReader<R>, SsWriter<W>)>
+where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    server_handshake_with_filter(read_half, write_half, method, password, SERVER_SALT_FILTER.clone())
+        .await
+}
+
+/// 可注入重放过滤器的服务端握手: 单测用独立过滤器验证重放行为, 不碰进程级全局状态。
+pub(crate) async fn server_handshake_with_filter<R, W>(
+    read_half: R,
+    write_half: W,
+    method: Method,
+    password: &str,
+    filter: Arc<SaltReplayFilter>,
 ) -> Result<(SsReader<R>, SsWriter<W>)>
 where
     R: AsyncReadExt + Unpin,
@@ -744,6 +834,7 @@ where
         master,
         req_salt: Vec::new(),
         ss2022_first_done: false,
+        replay_filter: Some(filter),
     };
     Ok((reader, writer))
 }
@@ -880,6 +971,7 @@ mod tests {
             master: master.clone(),
             req_salt: salt.clone(),
             ss2022_first_done: false,
+            replay_filter: None,
         };
         let mut got = Vec::new();
         loop {
@@ -920,6 +1012,7 @@ mod tests {
             master: evp_bytes_to_key("wrong", method.key_len()),
             req_salt: salt.clone(),
             ss2022_first_done: false,
+            replay_filter: None,
         };
         assert!(r.read_chunk().await.is_err(), "密码不匹配必须解密失败");
     }
@@ -1121,6 +1214,141 @@ mod handshake_shape_tests {
         let back = cr.read_chunk().await.unwrap();
         assert_eq!(&back, b"reply-ss", "客户端应解密服务端回复");
         srv.await.unwrap();
+    }
+
+    /// SIP004 salt 重放防护: 捕获真实客户端首包 → 重放到第二条连接必须被拒 (InvalidData),
+    /// 而全新 salt 的新连接必须正常放行。
+    #[tokio::test]
+    async fn salt_replay_rejected_fresh_salt_ok() {
+        use tokio::io::AsyncRead;
+
+        /// 记录读到的原始字节的读包装: 捕获客户端首包 (= 重放素材)。
+        struct Recording<R> {
+            inner: R,
+            log: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        }
+        impl<R: AsyncRead + Unpin> AsyncRead for Recording<R> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let before = buf.filled().len();
+                let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+                if let std::task::Poll::Ready(Ok(())) = &r {
+                    let filled = buf.filled();
+                    self.log.borrow_mut().extend_from_slice(&filled[before..]);
+                }
+                r
+            }
+        }
+
+        let method = Method::Aes256Gcm;
+        let password = "replay-test-pw";
+        let klen = method.key_len();
+        // 独立过滤器 (不碰全局状态): 两条连接共享同一个。
+        let filter = Arc::new(SaltReplayFilter::new(SALT_FILTER_MAX_PER_GEN));
+        let cfg = SsConfig {
+            server: "example.com".into(),
+            port: 443,
+            password: password.into(),
+            method,
+            block_udp: true,
+        };
+
+        // ── 连接 1: 真实客户端握手, 服务端用 Recording 捕获首包原始字节 ──
+        let (ca, cb) = tokio::io::duplex(1 << 16);
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (cr, cw) = tokio::io::split(ca);
+        client_handshake_over(cr, cw, &cfg, "example.com:443").await.unwrap();
+        let (sr_raw, sw) = tokio::io::split(cb);
+        let rec = Recording { inner: sr_raw, log: log.clone() };
+        let (mut ssr, _ssw) =
+            server_handshake_with_filter(rec, sw, method, password, filter.clone())
+                .await
+                .unwrap();
+        // 服务端读首 chunk (目标头) —— Recording 同时记下原始字节。
+        let first = ssr.read_chunk().await.unwrap();
+        let (target, _) = decode_socks_addr(&first).unwrap();
+        assert_eq!(target, "example.com:443", "首 chunk 应解出目标");
+
+        // 捕获的必须正是客户端首包: [salt][加密长度+tag][加密载荷+tag]
+        let captured = log.borrow().clone();
+        assert!(
+            captured.len() >= klen + (2 + TAG_LEN) + (7 + TAG_LEN),
+            "首包应含 salt + 至少一个地址块, 实得 {} 字节", captured.len()
+        );
+
+        // ── 连接 2: 重放捕获的首包 → 必须 InvalidData 拒绝 ──
+        let (pa, pb) = tokio::io::duplex(1 << 16);
+        let (pb_r, pb_w) = tokio::io::split(pb);
+        let (mut rssr, _rssw) =
+            server_handshake_with_filter(pb_r, pb_w, method, password, filter.clone())
+                .await
+                .unwrap();
+        let (_pa_r, mut pa_w) = tokio::io::split(pa);
+        pa_w.write_all(&captured).await.unwrap();
+        match rssr.read_chunk().await {
+            Err(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "重放应报 InvalidData, 实际: {e}");
+                assert!(e.to_string().contains("replay"), "错误信息应点名重放, 实际: {e}");
+            }
+            Ok(_) => panic!("重放的首包必须被拒绝"),
+        }
+
+        // ── 连接 3: 全新 salt 的新连接 → 必须放行且双向可用 ──
+        let (na, nb) = tokio::io::duplex(1 << 16);
+        let (nr, nw) = tokio::io::split(na);
+        let (mut fresh_cr, mut fresh_cw) =
+            client_handshake_over(nr, nw, &cfg, "example.com:443").await.unwrap();
+        let (nbr, nbw) = tokio::io::split(nb);
+        let (mut fssr, mut fssw) =
+            server_handshake_with_filter(nbr, nbw, method, password, filter.clone())
+                .await
+                .unwrap();
+        let ffirst = fssr.read_chunk().await.unwrap();
+        let (ftarget, _) = decode_socks_addr(&ffirst).unwrap();
+        assert_eq!(ftarget, "example.com:443", "新 salt 的新连接必须放行");
+        fresh_cw.write_all(b"fresh-payload").await.unwrap();
+        let fp = fssr.read_chunk().await.unwrap();
+        assert_eq!(&fp, b"fresh-payload", "上行数据应正常解密");
+        fssw.write_all(b"fresh-reply").await.unwrap();
+        let fr = fresh_cr.read_chunk().await.unwrap();
+        assert_eq!(&fr, b"fresh-reply", "下行数据应正常解密");
+    }
+
+    /// 两代轮换必须有界且干净: 超过 max_per_gen 后旧代滚入上一代 (仍拦重放),
+    /// 更早的丢弃, 总量恒定 ≤ 2×max_per_gen。
+    #[test]
+    fn salt_filter_rotates_generations_and_stays_bounded() {
+        let f = SaltReplayFilter::new(4);
+        // 第一代: 4 个不同 salt 全部放行
+        for i in 0..4u8 {
+            assert!(f.check_and_insert(&[i]), "salt {i} 应放行");
+        }
+        // 重复必须拒
+        assert!(!f.check_and_insert(&[0]));
+        assert!(!f.check_and_insert(&[3]));
+        // 第 5 个不同 salt → 触发换代: previous = 第一代, current = {4}
+        assert!(f.check_and_insert(&[4]));
+        // 第一代的 salt 仍在上一代窗口内 → 仍拒
+        assert!(!f.check_and_insert(&[0]));
+        assert!(!f.check_and_insert(&[2]));
+        // 新的放行
+        assert!(f.check_and_insert(&[5]));
+        // 再灌大量 salt → 有界: 每代 ≤ max_per_gen
+        for i in 100..200u16 {
+            f.check_and_insert(&i.to_be_bytes());
+        }
+        let inner = f.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(inner.current.len() <= 4, "current 必须有界: {}", inner.current.len());
+        assert!(inner.previous.len() <= 4, "previous 必须有界: {}", inner.previous.len());
+        // 最近的 salt 必须还在窗口里; 最老的 (0..4) 早已滚出两代窗口 (不再拦, 可接受)
+        let recent = 199u16.to_be_bytes().to_vec();
+        assert!(
+            inner.current.contains(&recent) || inner.previous.contains(&recent),
+            "最近登记的 salt 必须在窗口内"
+        );
     }
 
     /// 防主动探测: 探针连上但不发数据 → 服务端**一字节不吐** (惰性 salt)。

@@ -36,6 +36,18 @@ pub const TARGET_UNREACHABLE_UPSTREAM_FAILED: u8 = 0x04;
 pub const SESSION_INFO_V2: &[u8] = b"mirage-session-v2";
 pub const SESSION_INFO_V2_PFS: &[u8] = b"mirage-session-v2-pfs";
 
+/// 易失性清零: 防编译器把"写零后不再读"当死存储优化掉 (普通 `= 0` 可被 LLVM 合法删除)。
+/// `write_volatile` 保证写真实落地; `compiler_fence` 防止把密钥的后续使用重排到清零之后。
+/// 零依赖 (不引 zeroize crate), 仅用于密钥材料销毁。
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// 生成会话主密钥 (Session Master Key)。
 /// v0.15 断代: 废弃旧的 "pyrealiy-session" 协议常量，salt 改为 client_random || server_random (64 字节)，
 /// 引入双向新鲜度保证，彻底阻断重放与密钥流复用漏洞。
@@ -60,6 +72,7 @@ fn expand_key(master: &[u8; 32], info: &[u8], cipher: Cipher) -> LessSafeKey {
     let mut okm = [0u8; 32];
     hk.expand(&full_info, &mut okm).unwrap();
     let unbound = UnboundKey::new(cipher.ring_algorithm(), &okm).unwrap();
+    zeroize_bytes(&mut okm); // 派生的密钥中间量用完即毁, 清零后再离开作用域。
     LessSafeKey::new(unbound)
 }
 
@@ -272,6 +285,15 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
     }
 }
 
+// 注: Drop 只碰 master/buffer (与 W 无关); 约束与结构体声明一致 (E0367 要求不严于结构体)。
+impl<W: AsyncWrite + Unpin> Drop for CryptoWriter<W> {
+    fn drop(&mut self) {
+        // 连接结束销毁密钥材料: master (会话主密钥) + buffer (seal 中间区, 含明文帧与密钥调度残留)。
+        zeroize_bytes(&mut self.master);
+        zeroize_bytes(&mut self.buffer);
+    }
+}
+
 // ============================================================================
 // CryptoReader (接收端)
 // ============================================================================
@@ -454,6 +476,15 @@ impl<R: AsyncRead + Unpin> CryptoReader<R> {
     }
 }
 
+// 注: 结构体声明无约束, Drop impl 也不能加 (E0367); 只碰 master/scratch, 无需 R 约束。
+impl<R> Drop for CryptoReader<R> {
+    fn drop(&mut self) {
+        // 连接结束销毁密钥材料: master + scratch (open 中间区, 含解密后明文残留)。
+        zeroize_bytes(&mut self.master);
+        zeroize_bytes(&mut self.scratch);
+    }
+}
+
 // ============================================================================
 // 便捷构造工厂
 // ============================================================================
@@ -493,6 +524,7 @@ fn derive_master_pfs(
     let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
     let mut okm = [0u8; 32];
     hk.expand(SESSION_INFO_V2_PFS, &mut okm).unwrap();
+    zeroize_bytes(&mut ikm); // ikm 含 password || ecdh 共享秘密, 返回前清零。
     okm
 }
 
@@ -511,6 +543,25 @@ pub fn create_crypto_pair_pfs<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         CryptoReader::new(reader, &master, is_initiator),
         CryptoWriter::new(writer, &master, is_initiator),
     )
+}
+
+#[cfg(test)]
+mod zeroize_tests {
+    use super::*;
+
+    #[test]
+    fn zeroize_bytes_clears_nonzero_buffer() {
+        let mut buf = [0xA5u8; 96];
+        buf[0] = 0x7f; // 混合非零字节
+        zeroize_bytes(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0), "zeroize_bytes 应把整个缓冲清零");
+    }
+
+    #[test]
+    fn zeroize_bytes_empty_buffer_ok() {
+        let mut buf: Vec<u8> = Vec::new();
+        zeroize_bytes(&mut buf); // 空缓冲不 panic
+    }
 }
 
 #[cfg(test)]

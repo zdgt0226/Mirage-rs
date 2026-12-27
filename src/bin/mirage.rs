@@ -662,7 +662,14 @@ async fn run_import(path: &str, uri: &str, test: bool, require_live: bool, group
         }
     };
 
-    root["outbounds"].as_array_mut().unwrap().push(mirage_outbound_json(&tag, &node));
+    match root.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
+        Some(arr) => arr.push(mirage_outbound_json(&tag, &node)),
+        None => {
+            // 理论上不可达 (函数入口已校验); 兜底干净报错, 绝不 panic。
+            eprintln!("✗ {path} 里没有 outbounds 数组, 不像是 Mirage 配置");
+            return 1;
+        }
+    }
 
     // --group: 建/更新 urltest 组并指向它 (唯一改路由的路径); 否则仅在代理数>1 时引导建组或给建议。
     let mut group_note: Option<String> = None;
@@ -832,7 +839,12 @@ async fn run_subscribe(path: &str, source: &str, group: Option<&str>, group_opts
     }
 
     let mut taken = existing_outbound_tags(&root);
-    let mut seen: std::collections::HashSet<(String, u16)> = root["outbounds"].as_array().unwrap().iter()
+    let Some(existing) = root.get("outbounds").and_then(|v| v.as_array()) else {
+        // 理论上不可达 (函数入口已校验); 兜底干净报错, 绝不 panic。
+        eprintln!("✗ {path} 里没有 outbounds 数组, 不像是 Mirage 配置");
+        return 1;
+    };
+    let mut seen: std::collections::HashSet<(String, u16)> = existing.iter()
         .filter(|o| o.get("type").and_then(|t| t.as_str()) == Some("mirage"))
         .filter_map(|o| Some((o.get("server")?.as_str()?.to_string(), u16::try_from(o.get("server_port")?.as_u64()?).ok()?)))
         .collect();
@@ -844,7 +856,13 @@ async fn run_subscribe(path: &str, source: &str, group: Option<&str>, group_opts
             continue;
         }
         let tag = unique_auto_tag(&node.host, &mut taken);
-        root["outbounds"].as_array_mut().unwrap().push(mirage_outbound_json(&tag, node));
+        match root.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
+            Some(arr) => arr.push(mirage_outbound_json(&tag, node)),
+            None => {
+                eprintln!("✗ {path} 里没有 outbounds 数组, 不像是 Mirage 配置");
+                return 1;
+            }
+        }
         new_tags.push(tag);
         added += 1;
     }
@@ -1108,6 +1126,25 @@ struct MergeReport {
     skipped_groups: Vec<String>,    // 成员合并后为空而跳过的组 (改名后的 tag)
 }
 
+/// 安全地往 `root[keys[0]][keys[1]]...` 嵌套路径的数组追加元素 (如 `&["outbounds"]`、
+/// `&["routing", "rules"]`、`&["tuning", "geo_sources"]`)。路径缺失或目标不是数组时返回
+/// 错误 —— 替代原先的 `.as_array_mut().unwrap()`, 畸形配置 JSON 下绝不 panic。
+fn push_json_array(
+    root: &mut serde_json::Value,
+    keys: &[&str],
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let path = keys.join(".");
+    let mut cur = root;
+    for &k in keys {
+        cur = cur.get_mut(k).ok_or_else(|| format!("配置缺少 `{path}` 路径"))?;
+    }
+    cur.as_array_mut()
+        .ok_or_else(|| format!("`{path}` 不是数组"))?
+        .push(value);
+    Ok(())
+}
+
 /// 把 export 产出的 JSON 片段合并进配置 root (纯函数, 便于单测)。
 ///
 /// - 节点按 `server:port` 去重: dup 不重复加, 但把片段里它的 tag **重映射到配置里已有同址节点**,
@@ -1117,18 +1154,24 @@ struct MergeReport {
 /// - `direct`/`block` 同名已存在则跳过 (不重复内建叶子)。
 /// - `geo_sources` 按 `name` 去重合并; `geodata_dir` 仅在配置缺失时设。
 /// - `include_routing` 为真才并入 `routing.rules` (侵入性)。`default_outbound` **一律不动**。
-fn merge_fragment(root: &mut serde_json::Value, frag: &serde_json::Value, include_routing: bool) -> MergeReport {
+fn merge_fragment(root: &mut serde_json::Value, frag: &serde_json::Value, include_routing: bool) -> Result<MergeReport, String> {
     use serde_json::Value;
     let mut rep = MergeReport::default();
+    // outbounds 必须已是数组: 缺失或类型不对视为畸形配置, 干净报错 (不再静默重建空数组
+    // —— 那会抹掉用户原字段, 且后续 .unwrap() 依赖该不变量)。
     if !root.get("outbounds").map(|v| v.is_array()).unwrap_or(false) {
-        root["outbounds"] = Value::Array(Vec::new());
+        return Err("配置里没有 outbounds 数组 (或不是数组), 拒绝合并".to_string());
     }
 
     let mut taken = existing_outbound_tags(root);
     // 现有 mirage 节点的 (host,port) → tag, 供 dup 重映射; 现有 tag → type, 供 direct/block 同类判断
     let mut host_port: std::collections::HashMap<(String, u16), String> = std::collections::HashMap::new();
     let mut existing_type: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for o in root["outbounds"].as_array().unwrap() {
+    let outbounds = root
+        .get("outbounds")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "outbounds 不是数组".to_string())?;
+    for o in outbounds {
         let tag = o.get("tag").and_then(|t| t.as_str()).unwrap_or_default().to_string();
         let ty = o.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
         if !tag.is_empty() {
@@ -1173,7 +1216,7 @@ fn merge_fragment(root: &mut serde_json::Value, frag: &serde_json::Value, includ
         }
         let mut nc = n.clone();
         nc["tag"] = Value::String(newtag.clone());
-        root["outbounds"].as_array_mut().unwrap().push(nc);
+        push_json_array(root, &["outbounds"], nc)?;
         host_port.insert(key, newtag);
         rep.added_nodes += 1;
     }
@@ -1219,10 +1262,10 @@ fn merge_fragment(root: &mut serde_json::Value, frag: &serde_json::Value, includ
             remap.insert(tag, newtag.clone());
             let mut gc = g.clone();
             gc["tag"] = Value::String(newtag);
-            root["outbounds"].as_array_mut().unwrap().push(gc);
+            push_json_array(root, &["outbounds"], gc)?;
         } else {
             remap.entry(tag.clone()).or_insert_with(|| tag.clone());
-            root["outbounds"].as_array_mut().unwrap().push(g.clone());
+            push_json_array(root, &["outbounds"], g.clone())?;
             taken.push(tag);
         }
     }
@@ -1269,7 +1312,7 @@ fn merge_fragment(root: &mut serde_json::Value, frag: &serde_json::Value, includ
         let mut gc = g.clone();
         gc["tag"] = Value::String(newtag.clone());
         gc["outbounds"] = Value::Array(mapped);
-        root["outbounds"].as_array_mut().unwrap().push(gc);
+        push_json_array(root, &["outbounds"], gc)?;
         rep.added_groups += 1;
     }
 
@@ -1291,7 +1334,7 @@ fn merge_fragment(root: &mut serde_json::Value, frag: &serde_json::Value, includ
                 }
                 let mut rc = r.clone();
                 rc["outbound"] = Value::String(resolved);
-                root["routing"]["rules"].as_array_mut().unwrap().push(rc);
+                push_json_array(root, &["routing", "rules"], rc)?;
                 rep.added_rules += 1;
             }
         }
@@ -1305,14 +1348,20 @@ fn merge_fragment(root: &mut serde_json::Value, frag: &serde_json::Value, includ
         if !root["tuning"].get("geo_sources").map(|g| g.is_array()).unwrap_or(false) {
             root["tuning"]["geo_sources"] = Value::Array(Vec::new());
         }
-        let have: std::collections::HashSet<String> = root["tuning"]["geo_sources"].as_array().unwrap().iter()
-            .filter_map(|s| s.get("name").and_then(|n| n.as_str()).map(str::to_string)).collect();
+        let have: std::collections::HashSet<String> = root
+            .get("tuning")
+            .and_then(|t| t.get("geo_sources"))
+            .and_then(|g| g.as_array())
+            .ok_or_else(|| "tuning.geo_sources 不是数组".to_string())?
+            .iter()
+            .filter_map(|s| s.get("name").and_then(|n| n.as_str()).map(str::to_string))
+            .collect();
         for s in gs {
             let name = s.get("name").and_then(|n| n.as_str()).unwrap_or("");
             if name.is_empty() || have.contains(name) {
                 continue;
             }
-            root["tuning"]["geo_sources"].as_array_mut().unwrap().push(s.clone());
+            push_json_array(root, &["tuning", "geo_sources"], s.clone())?;
             rep.added_geo += 1;
         }
     }
@@ -1325,7 +1374,7 @@ fn merge_fragment(root: &mut serde_json::Value, frag: &serde_json::Value, includ
         }
     }
 
-    rep
+    Ok(rep)
 }
 
 /// 合并 JSON 片段并写回配置。校验片段含 nodes, 合并后原子写回, 打印统计。
@@ -1338,7 +1387,10 @@ fn apply_fragment(path: &str, content: &str, mut root: serde_json::Value, body: 
         eprintln!("✗ 片段缺 nodes 数组, 不像 export 产出的配置片段");
         return 1;
     }
-    let rep = merge_fragment(&mut root, &frag, include_routing);
+    let rep = match merge_fragment(&mut root, &frag, include_routing) {
+        Ok(rep) => rep,
+        Err(e) => { eprintln!("✗ 合并片段失败: {e} (未改动配置)"); return 1; }
+    };
     if rep.added_nodes == 0 && rep.added_groups == 0 && rep.added_geo == 0 && rep.added_rules == 0 {
         println!("✓ 片段无新增 (节点/组/geo/规则都已存在), 配置未改动");
         return 0;
@@ -2012,7 +2064,7 @@ mod tests {
             "geo_sources": [ { "kind": "geoip", "name": "geoip", "url": "http://x/geoip.dat" } ],
             "geodata_dir": "/geo"
         });
-        let rep = merge_fragment(&mut root, &frag, false);
+        let rep = merge_fragment(&mut root, &frag, false).unwrap();
         assert_eq!((rep.added_nodes, rep.added_groups, rep.added_geo), (2, 1, 1));
         let obs = root["outbounds"].as_array().unwrap();
         let lb = obs.iter().find(|o| o["tag"] == "lb").unwrap();
@@ -2031,7 +2083,7 @@ mod tests {
             "nodes": [ { "type": "mirage", "tag": "n1", "server": "h1", "server_port": 443, "password": "p", "camouflage_host": "s" } ],
             "outbounds": [ { "type": "urltest", "tag": "grp", "outbounds": ["n1"] } ]
         });
-        let rep = merge_fragment(&mut root, &frag, false);
+        let rep = merge_fragment(&mut root, &frag, false).unwrap();
         assert_eq!(rep.added_nodes, 1);
         assert_eq!(rep.renamed, vec![("n1".to_string(), "n1-2".to_string())]);
         let grp = root["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "grp").unwrap();
@@ -2048,7 +2100,7 @@ mod tests {
             "nodes": [ { "type": "mirage", "tag": "n1", "server": "h1", "server_port": 443, "password": "p", "camouflage_host": "s" } ],
             "outbounds": [ { "type": "urltest", "tag": "grp", "outbounds": ["n1"] } ]
         });
-        let rep = merge_fragment(&mut root, &frag, false);
+        let rep = merge_fragment(&mut root, &frag, false).unwrap();
         assert_eq!((rep.added_nodes, rep.dup_nodes), (0, 1));
         let grp = root["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "grp").unwrap();
         assert_eq!(grp["outbounds"], serde_json::json!(["existing"]), "dup 节点的组引用指向已有 tag");
@@ -2066,16 +2118,28 @@ mod tests {
         });
         // 不带 routing → 规则不并
         let mut r1 = serde_json::json!({ "outbounds": [] });
-        let rep1 = merge_fragment(&mut r1, &frag, false);
+        let rep1 = merge_fragment(&mut r1, &frag, false).unwrap();
         assert_eq!(rep1.added_rules, 0);
         assert!(r1.get("routing").is_none(), "未 --routing 不建 routing");
         // 带 routing → n1 规则留, ghost 悬空丢
         let mut r2 = serde_json::json!({ "outbounds": [] });
-        let rep2 = merge_fragment(&mut r2, &frag, true);
+        let rep2 = merge_fragment(&mut r2, &frag, true).unwrap();
         assert_eq!((rep2.added_rules, rep2.dropped_rules), (1, 1));
         let rules = r2["routing"]["rules"].as_array().unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0]["outbound"], "n1");
+    }
+
+    #[test]
+    fn merge_fragment_rejects_malformed_outbounds() {
+        // 畸形配置 (outbounds 非数组 / 缺失 / 根不是对象) → 干净返回 Err, 绝不 panic。
+        let frag = serde_json::json!({ "nodes": [] });
+        let mut r1 = serde_json::json!({ "outbounds": "not-an-array" });
+        assert!(merge_fragment(&mut r1, &frag, false).is_err(), "outbounds 非数组应报错");
+        let mut r2 = serde_json::json!({});
+        assert!(merge_fragment(&mut r2, &frag, false).is_err(), "缺 outbounds 应报错");
+        let mut r3 = serde_json::Value::Null;
+        assert!(merge_fragment(&mut r3, &frag, false).is_err(), "根非对象应报错");
     }
 
     #[test]
@@ -2089,7 +2153,7 @@ mod tests {
                 { "type": "urltest",  "tag": "grpY", "outbounds": ["ghost"] }
             ]
         });
-        let rep = merge_fragment(&mut root, &frag, false);
+        let rep = merge_fragment(&mut root, &frag, false).unwrap();
         assert_eq!(rep.added_groups, 0, "两组都无可达成员 → 全跳过");
         let tags: Vec<&str> = root["outbounds"].as_array().unwrap().iter()
             .filter_map(|o| o["tag"].as_str()).collect();
@@ -2107,7 +2171,7 @@ mod tests {
                 { "type": "urltest", "tag": "grp", "outbounds": ["d1", "n1"] }
             ]
         });
-        let rep = merge_fragment(&mut root, &frag, false);
+        let rep = merge_fragment(&mut root, &frag, false).unwrap();
         assert!(rep.renamed.contains(&("d1".to_string(), "d1-2".to_string())), "异类同名改名");
         let obs = root["outbounds"].as_array().unwrap();
         let blk = obs.iter().find(|o| o["type"] == "block").unwrap();

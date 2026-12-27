@@ -34,6 +34,7 @@ PATH_EXCLUDES=(
     ':!*.dat'
     ':!native/mirage-core/src/vendor/**'
     ':!target/**'
+    ':!crates/mirage-apple/target/**'
     ':!third_party/**'
     ':!CHANGELOG.md'
     ':!scripts/endpoint-allowlist.txt'

@@ -12,11 +12,11 @@
 //! - 每个候选地址独立 3s 连接超时, 单个坏地址不拖垮整体
 //! - target 本身就是 IP 时直接连, 不碰缓存/解析
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -37,6 +37,9 @@ const CACHE_MAX_ENTRIES: usize = 8192;
 /// 阻塞池饿死其他任务 (文件 IO / 其他 TCP 解析). 用信号量把并发解析封顶 128,
 /// 洪泛时新解析排队等待而非无限 spawn, 给阻塞池留 384 线程给别的活.
 const DNS_MAX_CONCURRENT: usize = 128;
+/// keep_warm_dns 为多少个 (host, port) 伪装站保活后台任务的上限. 多入站服务器
+/// 各有 camouflage_host, 基数有限; 超限时整体清空重建 (与 DNS 缓存同策略).
+const KEEP_WARM_MAX_SITES: usize = 64;
 
 /// DNS-over-TCP 探测超时 (连接 + 收发)。
 const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -164,11 +167,22 @@ pub async fn keep_warm_dns(host: &str, port: u16) {
         warn!("Camouflage site DNS keepalive initial resolve timed out ({:?}), startup not blocked; will retry in background", KEEP_WARM_FIRST_WAIT);
     }
 
-    static STARTED: OnceLock<()> = OnceLock::new();
-    if STARTED.set(()).is_err() {
-        return; // 已有保活任务 (start_server 可能被多次调用)
-    }
+    // 每 (host, port) 一个保活任务, 按对去重 (start_server 可能被多次调用; 多入站
+    // 服务器各有 camouflage 站 → 每个不同站点都需要自己的后台任务)。
+    static STARTED: LazyLock<Mutex<HashSet<(String, u16)>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
     let host = h.to_string();
+    let key = (host.clone(), p);
+    {
+        let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        // 有界: 满表且是新键 → 整体清空再插。
+        if started.len() >= KEEP_WARM_MAX_SITES && !started.contains(&key) {
+            started.clear();
+        }
+        if !started.insert(key) {
+            return; // 该 (host, port) 已有保活任务
+        }
+    }
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(keep_warm_interval()).await;
@@ -223,17 +237,27 @@ pub(crate) async fn resolve_cached(host: &str, port: u16) -> io::Result<Vec<IpAd
 }
 
 /// 解析 "host:port" 为 (host, port). 支持 IPv6 字面量 "[::1]:443".
+/// 裸 IP (v4/v6, 无端口) → None; 不带方括号且 host 含 ':' (非 RFC 3986 合法 host:port,
+/// 如裸 v6 "2001:db8::1" / "2001:db8::1:443") → None —— 否则 rsplitn 会把 "2001:db8::1"
+/// 误拆成 ("2001:db8:", 1)。
 /// `pub(crate)`: 伪装站转发路径复用 (伪装站 host 可能配了端口, 如 `127.0.0.1:4443`).
 pub(crate) fn split_host_port(target: &str) -> Option<(&str, u16)> {
-    let parts: Vec<&str> = target.rsplitn(2, ':').collect();
-    if parts.len() != 2 {
+    // 1. 裸 IP 字面量 (含裸 v6) 无端口 → None (也防裸 v6 被误拆成 host:port)。
+    if target.parse::<IpAddr>().is_ok() {
         return None;
     }
-    let port: u16 = parts[0].parse().ok()?;
-    let mut host = parts[1];
-    if host.starts_with('[') && host.ends_with(']') {
-        host = &host[1..host.len() - 1];
+    // 2. 带方括号 [v6]:port → strip_prefix('[') + split_once("]:") 干净剥离。
+    if let Some(rest) = target.strip_prefix('[') {
+        let (v6, port_str) = rest.split_once("]:")?;
+        let port: u16 = port_str.parse().ok()?;
+        return Some((v6, port));
     }
+    // 3. 不带方括号: host 部分不得含 ':' (不带方括号的 v6 字面量不是合法 host:port)。
+    let (host, port_str) = target.rsplit_once(':')?;
+    if host.contains(':') {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
     Some((host, port))
 }
 
@@ -531,6 +555,37 @@ mod keep_warm_tests {
     #[test]
     fn cache_fresh_false_when_absent() {
         assert!(!cache_fresh("203.0.113.9:443"), "未解析过应为 false");
+    }
+}
+
+#[cfg(test)]
+mod split_host_port_tests {
+    use super::split_host_port;
+
+    #[test]
+    fn bare_ipv6_is_not_misparsed() {
+        // 裸 v6 (无端口) 必须 None —— 旧 rsplitn 实现会误拆成 ("2001:db8:", 1)。
+        assert_eq!(split_host_port("2001:db8::1"), None);
+        // 不带方括号的 v6+端口: 非 RFC 3986 合法 host:port (歧义不可解) → None。
+        assert_eq!(split_host_port("2001:db8::1:443"), None);
+    }
+
+    #[test]
+    fn bracketed_ipv6_with_port() {
+        assert_eq!(split_host_port("[2001:db8::1]:443"), Some(("2001:db8::1", 443)));
+        assert_eq!(split_host_port("[::1]:80"), Some(("::1", 80)));
+    }
+
+    #[test]
+    fn domain_and_v4_with_port() {
+        assert_eq!(split_host_port("example.com:443"), Some(("example.com", 443)));
+        assert_eq!(split_host_port("192.0.2.1:80"), Some(("192.0.2.1", 80)));
+    }
+
+    #[test]
+    fn bare_ips_without_port() {
+        assert_eq!(split_host_port("192.0.2.1"), None);
+        assert_eq!(split_host_port("example.com"), None);
     }
 }
 

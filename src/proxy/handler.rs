@@ -396,9 +396,11 @@ pub async fn proxy_tcp_target(
                         return;
                     }
                 };
-                let token = crate::crypto::hello_auth::make_session_token(
+                let server_key = pool.server_key();
+                let token = crate::crypto::hello_auth::make_session_token_for(
                     pool.password(),
                     crate::crypto::hello_auth::QUIC_LEAN_BIND,
+                    Some(&server_key),
                 );
                 let mut hdr = Vec::with_capacity(32 + 2 + target_bytes.len());
                 hdr.extend_from_slice(&token);

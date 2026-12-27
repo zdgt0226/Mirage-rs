@@ -112,10 +112,10 @@ pub(super) async fn handle_tcp_relay(
             _ = async {
                 match &*outlet {
                     crate::proxy::upstream::UpstreamOutlet::Shadowsocks(ss) => {
-                        relay_via_shadowsocks(target, initial_payload, reader, writer, ss, limits).await;
+                        relay_via_shadowsocks(target, initial_payload, reader, writer, ss, limits, _conn.counter()).await;
                     }
                     crate::proxy::upstream::UpstreamOutlet::Wireguard(wg) => {
-                        relay_via_wireguard(target, initial_payload, reader, writer, wg, limits).await;
+                        relay_via_wireguard(target, initial_payload, reader, writer, wg, limits, _conn.counter()).await;
                     }
                 }
             } => {}
@@ -402,6 +402,7 @@ async fn relay_via_shadowsocks(
     mut writer: crate::crypto::aead::CryptoWriter<crate::proxy::tunnel::TunnelWrite>,
     ss: &crate::proxy::shadowsocks::SsConfig,
     limits: UpstreamLimits,
+    counter: crate::monitor::ConnCounter,
 ) {
     debug!("Mirage Server: via SS upstream {} forwarding to {}", ss.addr(), target);
     let (mut up_read, mut up_write, up_fd) =
@@ -423,6 +424,7 @@ async fn relay_via_shadowsocks(
                 reject_with_signal(&mut reader, &mut writer, crate::crypto::aead::TARGET_UNREACHABLE_CONNECT_FAILED).await;
                 return;
             }
+            counter.up(payload.len() as u64);
         }
     }
 
@@ -455,6 +457,8 @@ async fn relay_via_shadowsocks(
     let (target_up, target_dn) = (target.clone(), target);
 
     let up_lim = limits.clone();
+    let up_conn = counter.clone();
+    let dn_conn = counter;
     let upload = async move {
         let mut clean_end = false;
         let mut write_failed = false;
@@ -473,6 +477,7 @@ async fn relay_via_shadowsocks(
                         break;
                     }
                     up_clock.touch();
+                    up_conn.up(data.len() as u64);
                 }
                 Ok(Err(e)) => {
                     clean_end = crate::crypto::aead::is_close_notify(&e);
@@ -520,6 +525,7 @@ async fn relay_via_shadowsocks(
                         break;
                     }
                     dn_clock.touch();
+                    dn_conn.down(chunk.len() as u64);
                 }
                 Ok(Err(_)) => break,
                 Err(_) => {
@@ -565,6 +571,7 @@ async fn relay_via_wireguard(
     mut writer: crate::crypto::aead::CryptoWriter<crate::proxy::tunnel::TunnelWrite>,
     wg: &crate::proxy::upstream::WgUpstream,
     limits: UpstreamLimits,
+    counter: crate::monitor::ConnCounter,
 ) {
     debug!("Mirage Server: via WireGuard upstream {} forwarding to {}", wg.cfg.endpoint, target);
 
@@ -621,6 +628,7 @@ async fn relay_via_wireguard(
                 reject_with_signal(&mut reader, &mut writer, crate::crypto::aead::TARGET_UNREACHABLE_CONNECT_FAILED).await;
                 return;
             }
+            counter.up(payload.len() as u64);
         }
     }
 
@@ -637,6 +645,8 @@ async fn relay_via_wireguard(
     let (target_up, target_dn) = (target.clone(), target);
 
     let up_lim = limits.clone();
+    let up_conn = counter.clone();
+    let dn_conn = counter;
     let upload = async move {
         loop {
             if up_lim.exhausted() {
@@ -652,6 +662,7 @@ async fn relay_via_wireguard(
                         break;
                     }
                     up_clock.touch();
+                    up_conn.up(data.len() as u64);
                 }
                 Ok(Err(_)) => break,
                 Err(_) => {
@@ -700,6 +711,7 @@ async fn relay_via_wireguard(
                         break;
                     }
                     dn_clock.touch();
+                    dn_conn.down(n as u64);
                 }
                 Ok(Err(_)) => break,
                 Err(_) => {
