@@ -357,6 +357,46 @@ EOF
     rm -rf "$d"
 }
 
+section_b8() {
+    echo "[B8] 磁盘空间检查与 journald 上限建议"
+    local out rc
+
+    # B8.1 空间充足 (>=256MB) → 静默返回 0
+    rc=0
+    out=$(check_disk_space "/" 512 2>&1) || rc=$?
+    eq_ "B8.1  磁盘 >=256MB 静默通过" "$rc:${out}" "0:"
+
+    # B8.2 空间偏低 (64..255MB) → 告警但返回 0
+    rc=0
+    out=$(check_disk_space "/" 128 2>&1) || rc=$?
+    eq_ "B8.2  磁盘 128MB 返回 0 并告警" "$rc:$(grep -c 'journalctl' <<<"$out")" "0:1"
+
+    # B8.3 空间严重不足 (<64MB) → 返回 1 阻止写入
+    rc=0
+    out=$(check_disk_space "/" 32 2>&1) || rc=$?
+    eq_ "B8.3  磁盘 32MB 返回 1 拦截" "$rc:$(grep -c '严重不足' <<<"$out")" "1:1"
+
+    # B8.4 journald 未配 SystemMaxUse (仅注释行) → 打印建议
+    local d; d=$(mktemp -d)
+    mkdir -p "$d/journald.conf.d"
+    printf '[Journal]\n#SystemMaxUse=\n' > "$d/journald.conf"
+    out=$(journald_limit_hint "$d" 2>&1)
+    eq_ "B8.4  journald 未设上限时输出 SystemMaxUse 建议" "$(grep -c 'SystemMaxUse=200M' <<<"$out")" "1"
+
+    # B8.5 journald.conf 已设 SystemMaxUse → 静默
+    printf '[Journal]\nSystemMaxUse=200M\n' > "$d/journald.conf"
+    out=$(journald_limit_hint "$d" 2>&1)
+    eq_ "B8.5  journald.conf 已设上限时静默" "$out" ""
+
+    # B8.6 journald.conf.d/*.conf 已设 SystemMaxUse → 静默
+    printf '[Journal]\n#SystemMaxUse=\n' > "$d/journald.conf"
+    printf '[Journal]\nSystemMaxUse=100M\n' > "$d/journald.conf.d/limit.conf"
+    out=$(journald_limit_hint "$d" 2>&1)
+    eq_ "B8.6  journald.conf.d 已设上限时静默" "$out" ""
+
+    rm -rf "$d"
+}
+
 echo "== install.sh UI 护甲 =="
 section_b3
 load_install
@@ -366,6 +406,7 @@ section_b4
 section_b5
 section_b6
 section_b7
+section_b8
 echo "----"
 printf 'PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -418,6 +418,11 @@ impl ConnCounter {
     pub fn down(&self, n: u64) {
         self.0.down.fetch_add(n, Ordering::Relaxed);
     }
+
+    /// 当前累计上/下行字节 (测试/观测用, 无锁读)。
+    pub fn bytes(&self) -> (u64, u64) {
+        (self.0.up.load(Ordering::Relaxed), self.0.down.load(Ordering::Relaxed))
+    }
 }
 
 /// 连接生命周期 RAII 句柄: drop 时从活跃表移除并压进最近关闭环。

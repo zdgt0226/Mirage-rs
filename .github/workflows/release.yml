@@ -166,6 +166,49 @@ jobs:
           fi
           echo "✓ artifact embeds ≥ 3 ELF blobs"
 
+      # Post-build ELF hardening verification: ensure musl releases remain truly static
+      # (no PT_INTERP / ld-musl runtime dependency), NX stack is enforced, and 64-bit targets
+      # preserve PIE + Full RELRO (rust-lld default for x86_64/aarch64 musl).
+      - name: Verify binary hardening (PIE / RELRO / NX / static-musl)
+        run: |
+          set -euo pipefail
+          artifact="mirage-rs-${{ matrix.arch }}"
+          target="${{ matrix.target }}"
+          echo "=== Hardening check: $artifact ($target) ==="
+          file "$artifact"
+          phdr=$(readelf -lW "$artifact")
+          ehdr=$(readelf -hW "$artifact")
+
+          # 1. Non-executable stack (NX): GNU_STACK must NOT carry the E flag
+          if echo "$phdr" | grep -E 'GNU_STACK.*RWE'; then
+              echo "FATAL: $artifact has executable stack (NX missing)" >&2
+              exit 1
+          fi
+
+          # 2. musl targets must be statically linked (no PT_INTERP dynamic loader)
+          if [[ "$target" == *-musl* ]]; then
+              if echo "$phdr" | grep -qw 'INTERP'; then
+                  echo "FATAL: musl artifact $artifact unexpectedly has PT_INTERP (not static)" >&2
+                  exit 1
+              fi
+              echo "✓ musl static verified (no PT_INTERP)"
+          fi
+
+          # 3. 64-bit targets (x86_64 / aarch64) must keep PIE (ET_DYN) + RELRO (+ BIND_NOW on musl)
+          if [[ "$target" == x86_64-* || "$target" == aarch64-* ]]; then
+              echo "$ehdr" | grep -qE 'Type:[[:space:]]+DYN' \
+                  || { echo "FATAL: $artifact is not PIE (expected ET_DYN)" >&2; exit 1; }
+              echo "$phdr" | grep -qw 'GNU_RELRO' \
+                  || { echo "FATAL: $artifact missing GNU_RELRO" >&2; exit 1; }
+              if [[ "$target" == *-musl* ]]; then
+                  readelf -dW "$artifact" | grep -q 'BIND_NOW' \
+                      || { echo "FATAL: $artifact missing BIND_NOW (Full RELRO)" >&2; exit 1; }
+                  echo "✓ 64-bit musl static-PIE + Full RELRO + NX verified"
+              else
+                  echo "✓ 64-bit gnu PIE + RELRO + NX verified"
+              fi
+          fi
+
       - name: Generate SHA256
         run: |
           set -euo pipefail

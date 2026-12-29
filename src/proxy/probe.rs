@@ -10,7 +10,6 @@
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -29,6 +28,9 @@ pub enum ProbeOutcome {
 /// 对一个 mirage 节点做一次探测。永不返回 Err —— 所有错误折叠进 `ProbeOutcome::Fail`,
 /// 便于调用方 (CLI / import --test) 直接按结果分支。
 ///
+/// `pfs`: 须与服务端一致 —— 开时握手做一次性 X25519 ECDH (见 crypto::pfs),
+/// 会话密钥混入 ECDH 共享秘密; 不一致会在首帧解密阶段暴露为认证失败。
+///
 /// `http_probe`: Some(url) 则在认证确认后额外做一次**穿隧道 HTTP 探测** (拉 url, 计端到端
 /// 往返, 含 VPS 出口质量); None 则只做握手+认证 (不产生出口流量, import --test 用)。
 /// 探测本身失败不影响可用性判定 (节点仍 Ok, 只是 http_ms=None)。
@@ -37,10 +39,11 @@ pub async fn probe_mirage(
     port: u16,
     password: &str,
     camouflage_host: &str,
+    pfs: bool,
     timeout_secs: u64,
     http_probe: Option<&str>,
 ) -> ProbeOutcome {
-    match probe_inner(server, port, password, camouflage_host, timeout_secs, http_probe).await {
+    match probe_inner(server, port, password, camouflage_host, pfs, timeout_secs, http_probe).await {
         Ok(o) => o,
         Err(e) => ProbeOutcome::Fail(e.to_string()),
     }
@@ -51,6 +54,7 @@ async fn probe_inner(
     port: u16,
     password: &str,
     camouflage_host: &str,
+    pfs: bool,
     timeout_secs: u64,
     http_probe: Option<&str>,
 ) -> anyhow::Result<ProbeOutcome> {
@@ -70,44 +74,48 @@ async fn probe_inner(
     let t1 = Instant::now();
 
     // 2. 发带 token 的伪装 ClientHello, 读服务端握手 flight, 回假 Finished tail —— 与
-    //    pool::connect_upstream 完全同一套原语。整段包一个总超时。
-    let hs = async {
-        let mut client_random = [0u8; 32];
-        rand::fill(&mut client_random);
-        let token = crate::crypto::hello_auth::make_session_token(password, &client_random);
-        let hello =
-            crate::crypto::tls_raw::build_client_hello_with_random(camouflage_host, &token, &client_random);
-        write_half.write_all(&hello).await?;
-        write_half.flush().await?;
-        let handshake = crate::proxy::pool::read_server_handshake(&mut read_half).await?;
-        if handshake.server_random == [0u8; 32] {
-            anyhow::bail!("failed to capture valid ServerHello.random (all zeros)");
-        }
-        let tail = crate::crypto::tls_raw::build_fake_client_tail(handshake.cipher_suite);
-        write_half.write_all(&tail).await?;
-        write_half.flush().await?;
-        Ok::<_, anyhow::Error>((client_random, handshake.server_random))
-    };
+    //    pool::connect_upstream 共用同一套原语 (perform_fake_tls_handshake)。整段包一个总超时。
+    //    server_key = 本节点 host:port (每服务器时钟偏移隔离, 与暖池一致)。
+    let hs = crate::proxy::pool::perform_fake_tls_handshake(
+        &mut read_half,
+        &mut write_half,
+        password,
+        camouflage_host,
+        Some(&addr),
+        pfs,
+    );
     // 握手阶段超时**下限 15s**: read_server_handshake 本身对真实慢链路容忍到 ~10-14s
     // (CCS 前), 若用外层 8s 总超时去卡它, 慢但可用的服务端会被误判 Fail (--require-live
     // 就会拒掉一个其实能用的节点)。故握手取 max(用户超时, 15s), 不低于协议自身容忍。
     let hs_dl = dl.max(Duration::from_secs(15));
-    let (client_random, server_random) = timeout(hs_dl, hs)
+    let hs = timeout(hs_dl, hs)
         .await
         .map_err(|_| anyhow!("TLS camouflage handshake timed out ({}s)", hs_dl.as_secs()))?
         .map_err(|e| anyhow!("TLS camouflage handshake failed: {e}"))?;
 
     // 3. 派生会话密钥, 尝试解服务端首帧。解密成功 = 密钥正确 = 密码对且是真 Mirage 服务端。
-    let (mut reader, mut writer) = crate::crypto::aead::create_crypto_pair(
-        read_half,
-        write_half,
-        password,
-        &client_random,
-        &server_random,
-        true, // is_initiator
-    );
-    // 认证确认单独一个较短超时 (对齐 connect_upstream 的 3s TIME_SYNC 等待, 不超过总超时)。
-    let auth_wait = dl.min(Duration::from_secs(3));
+    //    PFS 开时混入 ECDH 共享秘密; 关时 ecdh=None, 与旧 create_crypto_pair 严格等价。
+    let (mut reader, mut writer) = match hs.ecdh {
+        Some(ecdh) => crate::crypto::aead::create_crypto_pair_pfs(
+            read_half,
+            write_half,
+            password,
+            &hs.client_random,
+            &hs.server_random,
+            &ecdh,
+            true, // is_initiator
+        ),
+        None => crate::crypto::aead::create_crypto_pair(
+            read_half,
+            write_half,
+            password,
+            &hs.client_random,
+            &hs.server_random,
+            true, // is_initiator
+        ),
+    };
+    // 认证确认单独一个超时 (对齐 connect_upstream 的 TIME_SYNC 10s 基准等待, 不超过总超时)。
+    let auth_wait = auth_wait_budget(dl);
     match timeout(auth_wait, reader.recv_data()).await {
         // 解密成功 (任意帧): 会话密钥正确 → 认证通过。
         Ok(Ok(_data)) => {
@@ -131,6 +139,10 @@ async fn probe_inner(
             note: "TLS 握手可达但未收到认证确认帧 (旧服务端?)".to_string(),
         }),
     }
+}
+
+fn auth_wait_budget(dl: Duration) -> Duration {
+    dl.min(crate::proxy::pool::CONTROL_FRAME_TIMEOUT_BASE)
 }
 
 /// 解析明文 HTTP 探测 URL → (host, port, path)。只支持 `http://` (穿隧道到目标是裸 TCP,
@@ -215,7 +227,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::parse_http_probe_url;
+    use super::{parse_http_probe_url, probe_mirage, ProbeOutcome};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn parse_probe_url_variants() {
@@ -247,5 +260,152 @@ mod tests {
             Some(("[2001:db8::1]".into(), 80, "/".into()))
         );
         assert!(parse_http_probe_url("http://[]/x").is_none()); // 空 IPv6
+    }
+
+    const PROBE_TEST_PASSWORD: &str = "probe_e2e_test_pwd";
+
+    /// 最小本地回环 "Mirage 服务端" (仅测试替身, 非真实服务端路径): 读 ClientHello 取
+    /// client_random, 回放 ServerHello flight (pfs: server_random = 一次性公钥) + CCS + 哑加密段,
+    /// 消费假 tail, 再用会话密钥加密下发 TIME_SYNC 帧。不校验 token (真实服务端鉴权逻辑由
+    /// mirage_server::handshake 的测试覆盖), 全程不访问公网 (仅 127.0.0.1)。
+    /// 可重复接受连接 (每次 probe 调用一条), 由调用方 abort 结束。
+    async fn spawn_fake_mirage_server(
+        pfs: bool,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    return; // listener 已 drop (测试结束)
+                };
+                serve_one_probe_conn(stream, pfs).await;
+            }
+        });
+        (addr, handle)
+    }
+
+    async fn serve_one_probe_conn(mut stream: tokio::net::TcpStream, pfs: bool) {
+        // 1. 读 ClientHello 记录: [0x16][2B len][body]; body 布局 [0x01][3B len][2B ver][32B random]...
+        let mut hdr = [0u8; 5];
+        if stream.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x16 {
+            return;
+        }
+        let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        let mut ch = vec![0u8; len];
+        if stream.read_exact(&mut ch).await.is_err() || ch.first() != Some(&0x01) || ch.len() < 38 {
+            return;
+        }
+        let client_random: [u8; 32] = ch[6..38].try_into().unwrap();
+
+        // 2. ServerHello flight: pfs 时 server_random = 服务端一次性公钥 (与客户端 random 做 ECDH)。
+        let server_eph = if pfs { crate::crypto::pfs::Ephemeral::generate().ok() } else { None };
+        let server_random = match &server_eph {
+            Some(e) => e.public,
+            None => {
+                let mut r = [0u8; 32];
+                rand::fill(&mut r);
+                r
+            }
+        };
+        let mut sh = vec![0x02u8, 0x00, 0x00, 0x00, 0x03, 0x03];
+        sh.extend_from_slice(&server_random);
+        sh.push(0x00); // session_id_len = 0
+        sh.extend_from_slice(&[0x13, 0x01]); // cipher_suite = TLS_AES_128_GCM_SHA256
+        let mut flight = vec![0x16u8, 0x03, 0x03];
+        flight.extend_from_slice(&(sh.len() as u16).to_be_bytes());
+        flight.extend_from_slice(&sh);
+        flight.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]); // ChangeCipherSpec
+        flight.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x01, 0xAA]); // 哑加密段 (客户端只认记录类型)
+        if stream.write_all(&flight).await.is_err() || stream.flush().await.is_err() {
+            return;
+        }
+
+        // 3. 消费假 Finished tail (cipher 0x1301 → 64B), 再用会话密钥包 TIME_SYNC 帧。
+        let mut tail = [0u8; 64];
+        if stream.read_exact(&mut tail).await.is_err() {
+            return;
+        }
+        let (rd, wr) = stream.into_split();
+        let (_reader, mut writer) = match server_eph {
+            Some(e) => match e.agree(&client_random) {
+                Ok(ecdh) => crate::crypto::aead::create_crypto_pair_pfs(
+                    rd,
+                    wr,
+                    PROBE_TEST_PASSWORD,
+                    &client_random,
+                    &server_random,
+                    &ecdh,
+                    false, // is_initiator = false (Server)
+                ),
+                // pfs 不匹配: client_random 不是合法临时公钥 (低阶点拒绝) → 断开。
+                Err(_) => return,
+            },
+            None => crate::crypto::aead::create_crypto_pair(
+                rd,
+                wr,
+                PROBE_TEST_PASSWORD,
+                &client_random,
+                &server_random,
+                false, // is_initiator = false (Server)
+            ),
+        };
+        // TIME_SYNC 帧: [0x01 type][0x01 proto_ver][8B u64 BE server unix sec] = 10 字节。
+        let mut frame = [0u8; 10];
+        frame[0] = 0x01;
+        frame[1] = 0x01;
+        frame[2..].copy_from_slice(&crate::time_sync::local_now_sec().to_be_bytes());
+        // 发送失败 (客户端已断开 / 对端密钥不匹配已断) 属预期分支, 结束本连接即可。
+        let _ = writer.send_data(&frame).await;
+    }
+
+    #[tokio::test]
+    async fn probe_mirage_succeeds_with_pfs_enabled() {
+        let (addr, srv) = spawn_fake_mirage_server(true).await;
+        let host = addr.ip().to_string();
+        // 两端都开 pfs → 会话密钥一致 → 认证成功。
+        assert!(
+            matches!(
+                probe_mirage(&host, addr.port(), PROBE_TEST_PASSWORD, "camouflage.test", true, 20, None).await,
+                ProbeOutcome::Ok { .. }
+            ),
+            "pfs 两端同开应探测成功"
+        );
+        // 客户端关 pfs → 会话密钥派生不含 ecdh, 解不开服务端 pfs 密钥加密的首帧 → 认证失败。
+        let mismatch = probe_mirage(&host, addr.port(), PROBE_TEST_PASSWORD, "camouflage.test", false, 20, None).await;
+        match mismatch {
+            ProbeOutcome::Fail(_) => {}
+            _ => panic!("pfs 不匹配应探测失败, 实际未 Fail"),
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_mirage_succeeds_without_pfs() {
+        let (addr, srv) = spawn_fake_mirage_server(false).await;
+        let host = addr.ip().to_string();
+        // 两端都关 pfs → 会话密钥一致 → 认证成功。
+        assert!(
+            matches!(
+                probe_mirage(&host, addr.port(), PROBE_TEST_PASSWORD, "camouflage.test", false, 20, None).await,
+                ProbeOutcome::Ok { .. }
+            ),
+            "pfs 两端同关应探测成功"
+        );
+        // 客户端开 pfs → 客户端派生混入 ecdh, 解不开服务端非 pfs 密钥加密的首帧 → 认证失败。
+        let mismatch = probe_mirage(&host, addr.port(), PROBE_TEST_PASSWORD, "camouflage.test", true, 20, None).await;
+        match mismatch {
+            ProbeOutcome::Fail(_) => {}
+            _ => panic!("pfs 不匹配应探测失败, 实际未 Fail"),
+        }
+        srv.abort();
+    }
+
+    #[test]
+    fn auth_wait_budget_aligns_with_control_frame_base() {
+        use std::time::Duration;
+        assert_eq!(super::auth_wait_budget(Duration::from_secs(20)), Duration::from_secs(10));
+        assert_eq!(super::auth_wait_budget(Duration::from_secs(10)), Duration::from_secs(10));
+        assert_eq!(super::auth_wait_budget(Duration::from_secs(5)), Duration::from_secs(5));
     }
 }

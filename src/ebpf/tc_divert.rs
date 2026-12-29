@@ -6,6 +6,22 @@
 //! 部署侧还需 (install.sh 网关模式已配): ip rule fwmark 1 lookup 100 +
 //! ip route add local default dev lo table 100, 否则 sk_assign 的包走转发不投本地。
 
+/// 透明分流配置 —— **必须跟 `ebpf-src/tc_divert.c::divert_cfg` 字段顺序/大小一致
+/// (5×u32, size_of=20, 4 字节对齐无填充)**。改动时两边同步; 布局由
+/// cfg_layout_tests 钉死。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DivertCfg {
+    pub listen_port: u32,
+    pub mtu: u32,        // MSS clamp: max_mss=mtu-40; 0 关闭
+    pub fakeip_net: u32, // 网络序; fake-IP 段网络地址
+    pub fakeip_mask: u32, // 网络序; 0 关闭 ICMP echo 反射
+    pub dns_hijack: u32, // P0-07: 0/1; 启用时 TCP/UDP dport==53 强制分流 (旁路直连判定)
+}
+
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+unsafe impl aya::Pod for DivertCfg {}
+
 #[cfg(all(feature = "ebpf", target_os = "linux"))]
 mod sys {
     use anyhow::{Context, Result};
@@ -20,15 +36,7 @@ mod sys {
     use std::sync::Mutex;
     use tracing::{info, warn};
 
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct DivertCfg {
-        listen_port: u32,
-        mtu: u32, // MSS clamp: max_mss=mtu-40; 0 关闭
-        fakeip_net: u32,  // 网络序; fake-IP 段网络地址
-        fakeip_mask: u32, // 网络序; 0 关闭 ICMP echo 反射
-    }
-    unsafe impl aya::Pod for DivertCfg {}
+    use super::DivertCfg;
 
     pub struct TcDivertEngine {
         bpf: Mutex<Ebpf>,
@@ -39,7 +47,7 @@ mod sys {
     }
 
     impl TcDivertEngine {
-        pub fn init(listen_port: u16, mtu: u32, fakeip_net: Ipv4Addr, prefix_len: u8) -> Result<Self> {
+        pub fn init(listen_port: u16, mtu: u32, fakeip_net: Ipv4Addr, prefix_len: u8, dns_hijack: bool) -> Result<Self> {
             static TC_DIVERT_ELF: &[u8] = aya::include_bytes_aligned!(env!("BPF_TC_DIVERT_ELF"));
             let mut bpf = Ebpf::load(TC_DIVERT_ELF).context("Failed to load tc_divert.elf")?;
             // fake-IP 段掩码 (prefix_len==0 或 >32 → 0, 关闭 ICMP 反射)。
@@ -53,12 +61,14 @@ mod sys {
                     mtu,
                     fakeip_net: (u32::from(fakeip_net) & mask).to_be(),
                     fakeip_mask: mask.to_be(),
+                    dns_hijack: u32::from(dns_hijack),
                 }, 0)?;
             }
             info!(
-                "eBPF tc_divert engine initialized (listen_port={}, mss_clamp mtu={}, fake-IP ICMP reflection={}).",
+                "eBPF tc_divert engine initialized (listen_port={}, mss_clamp mtu={}, fake-IP ICMP reflection={}, dns_hijack={}).",
                 listen_port, mtu,
-                if mask != 0 { format!("{}/{}", fakeip_net, prefix_len) } else { "off".to_string() }
+                if mask != 0 { format!("{}/{}", fakeip_net, prefix_len) } else { "off".to_string() },
+                dns_hijack
             );
             Ok(Self {
                 bpf: Mutex::new(bpf),
@@ -158,7 +168,7 @@ mod sys {
     pub struct TcDivertEngine {}
 
     impl TcDivertEngine {
-        pub fn init(_listen_port: u16, _mtu: u32, _fakeip_net: Ipv4Addr, _prefix_len: u8) -> Result<Self> {
+        pub fn init(_listen_port: u16, _mtu: u32, _fakeip_net: Ipv4Addr, _prefix_len: u8, _dns_hijack: bool) -> Result<Self> {
             Err(anyhow::anyhow!("eBPF disabled"))
         }
         pub fn attach(&self, _iface: &str) -> Result<()> {
@@ -172,3 +182,23 @@ mod sys {
 }
 
 pub use sys::TcDivertEngine;
+
+#[cfg(test)]
+mod cfg_layout_tests {
+    use super::DivertCfg;
+
+    /// divert_cfg 布局护栏: 必须跟 ebpf-src/tc_divert.c::divert_cfg 逐字节一致
+    /// (5×__u32, 4 字节对齐, 无填充, 共 20 字节)。aya 的类型化 map 会与 BPF map
+    /// 的 value_size 做运行时校验 —— 两边漂移时首次 cfg.set 即失败; 本测试把
+    /// Rust 侧钉死在编译/测试期。
+    #[test]
+    fn divert_cfg_matches_c_layout() {
+        assert_eq!(std::mem::size_of::<DivertCfg>(), 20);
+        assert_eq!(std::mem::align_of::<DivertCfg>(), 4);
+        assert_eq!(core::mem::offset_of!(DivertCfg, listen_port), 0);
+        assert_eq!(core::mem::offset_of!(DivertCfg, mtu), 4);
+        assert_eq!(core::mem::offset_of!(DivertCfg, fakeip_net), 8);
+        assert_eq!(core::mem::offset_of!(DivertCfg, fakeip_mask), 12);
+        assert_eq!(core::mem::offset_of!(DivertCfg, dns_hijack), 16);
+    }
+}

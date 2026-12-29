@@ -13,7 +13,7 @@
 #
 # 用法:
 #   scripts/ci-local.sh          # 全跑 (含 eBPF netns 验证器, 需 root)
-#   scripts/ci-local.sh --fast   # 只跑 build/check/test, 跳过 eBPF (不需 root)
+#   scripts/ci-local.sh --fast   # 只跑 build/check/test/clippy/门禁, 跳过 eBPF netns 验证器 (不需 root)
 
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -36,10 +36,17 @@ run_step() {
 
 echo "内核: $(uname -r)   (CI 用的是 5.15 —— 本地绿不代表 CI 绿)"
 
-# ── job: build ──
+# ── job: build (与 build.yml 对齐, 不重复已有步骤) ──
+run_step "Check no real endpoints" bash scripts/check-no-real-endpoints.sh
 run_step "Build"                 cargo build --verbose
 run_step "Check with ebpf feature" cargo check --features ebpf --verbose
+run_step "eBPF instruction-count gate" bash scripts/check-ebpf-insns.sh
+run_step "Clippy"               cargo clippy --all-targets -- -D warnings
+run_step "Clippy (quic feature)" cargo clippy --all-targets --features quic -- -D warnings
 run_step "Run tests"             cargo test --verbose
+run_step "Run tests (quic lib)"  cargo test --features quic --lib
+run_step "install.sh syntax & UI tests" bash -c 'bash -n install.sh && bash tests/install_ui_test.sh'
+run_step "mirage-apple (fmt/clippy/test)" bash -c 'cd crates/mirage-apple && cargo fmt --check && cargo clippy --no-deps --all-targets -- -D warnings && cargo test'
 
 # ── job: ebpf-verify ──
 if [ "$FAST" = "1" ]; then

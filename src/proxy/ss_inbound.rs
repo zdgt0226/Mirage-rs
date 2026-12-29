@@ -95,6 +95,8 @@ pub async fn handle_ss_client(
 
     // 1. SS 服务端握手 (发下行 salt; 读端懒读客户端上行 salt) + 2. 首个解密 chunk 前缀
     //    (= SOCKS 目标头): 共用一个 deadline, 握手阶段挂住即拒 (见 SS_HANDSHAKE_TIMEOUT)。
+    //    有界性 (P0-09): salt 重放拒绝 / 解密失败 / 静默客户端全部被同一 deadline
+    //    吸收, 失败即 return 释放连接两半 —— 不存在无界慢速攻击 (slowloris) 挂持。
     let (mut ssr, mut ssw, first) =
         match handshake_phase(r, w, method, &password, SS_HANDSHAKE_TIMEOUT).await {
             Ok(x) => x,

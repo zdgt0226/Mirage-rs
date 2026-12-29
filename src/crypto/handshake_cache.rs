@@ -9,6 +9,8 @@ use rand::RngExt;
 use ring::agreement::{self, EphemeralPrivateKey};
 use ring::rand::SystemRandom;
 
+use super::tls_parse;
+
 /// 每 camouflage_host 缓存注册表上限。多入站服务器各有一个 camouflage_host, 基数有限;
 /// 满表且新键时整体清空 (与 DNS 缓存同策略, 粗暴但有界)。
 const MAX_HOST_CACHES: usize = 64;
@@ -34,6 +36,9 @@ struct HostCache {
     refresh_spawned: AtomicBool,
     /// 最近一次**成功**装上模板的 Unix 秒。用于陈旧告警 (见 `install_templates`)。
     last_ok_secs: AtomicU64,
+    /// 本主机缓存**创建** (首次尝试) 的 Unix 秒。`last_ok_secs` 从未成功 (== 0) 时
+    /// 陈旧告警以它为基准 —— 否则"一直用合成 fallback"的场景下告警永不触发 (P0-02)。
+    created_at_secs: AtomicU64,
     /// 最近一次向**本主机**伪装站建连的 TCP connect 耗时 (微秒, 0=尚无)。
     last_connect_us: AtomicU64,
 }
@@ -45,36 +50,107 @@ impl HostCache {
             warming_up: AtomicBool::new(false),
             refresh_spawned: AtomicBool::new(false),
             last_ok_secs: AtomicU64::new(0),
+            created_at_secs: AtomicU64::new(now_secs()),
             last_connect_us: AtomicU64::new(0),
         }
     }
 }
 
-/// 按 camouflage_host (规范化小写) 分区的缓存注册表。
-static HOST_CACHES: LazyLock<std::sync::Mutex<HashMap<String, Arc<HostCache>>>> =
-    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// 按 camouflage_host (规范化小写) 分区的缓存注册表 (P1-6 可注入测试接缝): 封装
+/// 原进程全局 HOST_CACHES 表 + MAX_HOST_CACHES 有界逻辑。生产单例见 [`HOST_CACHES`]。
+///
+/// 单测可用 [`HostCacheRegistry::new()`] 建独立实例, 彻底避免并行测试互相污染全局表。
+pub(crate) struct HostCacheRegistry {
+    caches: std::sync::Mutex<HashMap<String, Arc<HostCache>>>,
+}
+
+impl HostCacheRegistry {
+    fn new() -> Self {
+        Self {
+            caches: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 取出 (或创建) 指定 camouflage_host 的缓存 (键规范化小写)。
+    fn get_or_create(&self, camouflage_host: &str) -> Arc<HostCache> {
+        let key = camouflage_host.to_lowercase();
+        let mut registry = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = registry.get(&key) {
+            return entry.clone();
+        }
+        // 有界: 满表且是新键 → 整体清空再插。
+        if registry.len() >= MAX_HOST_CACHES {
+            registry.clear();
+        }
+        let entry = Arc::new(HostCache::new());
+        registry.insert(key, entry.clone());
+        entry
+    }
+
+    /// 表内当前条目数 (受 MAX_HOST_CACHES 有界)。
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.caches.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// 同 [`last_connect_us_for`], 但查本注册表实例 (0 = 尚未测到)。
+    fn last_connect_us_for(&self, camouflage_host: &str) -> u64 {
+        self.get_or_create(camouflage_host)
+            .last_connect_us
+            .load(Ordering::Relaxed)
+    }
+
+    /// 给指定主机装上一批模板 (测试接缝: 不经网络 fetch 直接注入模板)。
+    #[cfg(test)]
+    pub(crate) fn install_templates_for(&self, camouflage_host: &str, templates: Vec<Vec<u8>>) {
+        let entry = self.get_or_create(camouflage_host);
+        let mut guard = entry.templates.blocking_lock();
+        let old = std::mem::take(&mut *guard);
+        *guard = merge_templates(old, templates);
+        entry.last_ok_secs.store(now_secs(), Ordering::Relaxed);
+    }
+
+    /// 纯本地缓存命中路径 (测试接缝, 零网络依赖): 选模板 + patch + random 覆写,
+    /// 与 [`get_server_hello_pfs`] 的命中分支同逻辑。表空或无匹配模板返 None
+    /// (生产路径此时回落现场合成 fallback, 并可能触发懒预热 fetch)。
+    #[cfg(test)]
+    pub(crate) fn get_server_hello_from_cached(
+        &self,
+        camouflage_host: &str,
+        client_hello: &[u8],
+        server_random_override: Option<&[u8; 32]>,
+    ) -> Option<(Vec<u8>, [u8; 32])> {
+        let entry = self.get_or_create(camouflage_host);
+        let client_session_id = get_session_id(client_hello).unwrap_or(&[]);
+        let response = {
+            let guard = entry.templates.blocking_lock();
+            if guard.is_empty() {
+                return None;
+            }
+            let template_idx = select_template(&guard, client_hello)?;
+            guard[template_idx].clone()
+        };
+        Some(apply_server_random(
+            patch_server_hello(&response, client_session_id),
+            server_random_override,
+        ))
+    }
+}
+
+/// 按 camouflage_host (规范化小写) 分区的缓存注册表 (生产路径单例)。
+static HOST_CACHES: LazyLock<HostCacheRegistry> = LazyLock::new(HostCacheRegistry::new);
 
 /// 取出 (或创建) 指定 camouflage_host 的缓存。
 fn host_cache(camouflage_host: &str) -> Arc<HostCache> {
-    let key = camouflage_host.to_lowercase();
-    let mut registry = HOST_CACHES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = registry.get(&key) {
-        return entry.clone();
-    }
-    // 有界: 满表且是新键 → 整体清空再插。
-    if registry.len() >= MAX_HOST_CACHES {
-        registry.clear();
-    }
-    let entry = Arc::new(HostCache::new());
-    registry.insert(key, entry.clone());
-    entry
+    HOST_CACHES.get_or_create(camouflage_host)
 }
 
 /// 同 [`last_connect_us`], 但返回**指定 camouflage_host** 的值 (0 = 尚未测到)。
 pub fn last_connect_us_for(camouflage_host: &str) -> u64 {
-    host_cache(camouflage_host).last_connect_us.load(Ordering::Relaxed)
+    HOST_CACHES.last_connect_us_for(camouflage_host)
 }
 
 /// 预热守卫: Drop 时只清**本主机**的 warming_up (全局版会误清别的主机的懒预热)。
@@ -99,6 +175,26 @@ pub(crate) const BATCH: usize = 5;
 /// 缓存保留的模板上限 (淘汰最旧)。
 pub(crate) const MAX_TEMPLATES: usize = 10;
 
+/// TLS 明文 record 上限 + RFC 8446 §5.2 密文扩展上限。网络 record 声称的 len 在
+/// 分配缓冲前必须 clamp 到该值, 否则恶意/异常对端声称 65535 即触发超大分配 (P0-02)。
+const MAX_RECORD_BODY: usize = 16384 + 256;
+/// 读到首个 0x17 后继续抽干后续 0x17 记录的上限 (证书链 flight 常拆成多条记录;
+/// 旧版看到首个 0x17 就 break, 把后面 2-4KB 证书链全丢 → 回放模板与真站字节数悬殊)。
+/// 抽干后将全部 0x17 记录体合并为单条 `0x17` 记录 (封顶 `MAX_SINGLE_ENC_RECORD_BODY`,
+/// 符合 RFC 8446 §5.1): 既保留真实证书链总字节数, 又与所有客户端 `read_server_handshake`
+/// (收到首条 `0x17` 即返回并开始解 `TIME_SYNC`, 含历史版本) 100% 字节对齐, 零额外 RTT。
+const MAX_ENC_RECORDS: usize = 16;
+const MAX_ENC_BODY_TOTAL: usize = 64 * 1024;
+/// 合并后的单条 `0x17` 记录体上限 (TLS 1.3 RFC 8446 §5.1 明文记录上限 16384B,
+/// 严格小于客户端 `MAX_HANDSHAKE_RECORD_LEN = 16384 + 256`)。
+const MAX_SINGLE_ENC_RECORD_BODY: usize = 16384;
+/// 新鲜拉取的真实模板的加密体总长下限 (证书链典型 2-5KB; 低于此几乎必是截断/
+/// 异常响应, 不入池)。单元测试的小合成模板不经 fetch 门禁, 不受影响。
+const MIN_REAL_ENC_BODY_TOTAL: usize = 1024;
+/// 0x17 抽干阶段的帧间短超时: 真服务器整条 flight 一次性发出, 200ms 收不到
+/// 下一条即认为 flight 结束 (不让空闲连接吊住 fetch)。
+const ENC_DRAIN_GAP: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// 合并新旧模板集。整批成功(>= BATCH)整体替换; 部分成功新在前旧在后, 上限 MAX_TEMPLATES 淘汰最旧。
 pub(crate) fn merge_templates(old: Vec<Vec<u8>>, mut new: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     if new.len() >= BATCH {
@@ -110,6 +206,22 @@ pub(crate) fn merge_templates(old: Vec<Vec<u8>>, mut new: Vec<Vec<u8>>) -> Vec<V
     }
 }
 
+/// 陈旧判定: 以最近一次**成功**刷新时间为基准; 从未成功过 (last_ok_secs == 0)
+/// 时退到缓存创建时间 —— 否则"长期用合成 fallback"的场景下告警永不触发 (P0-02)。
+/// 超过 `STALE_WARN_SECS` 返回 Some(age)。
+fn stale_age_secs(last_ok_secs: u64, created_at_secs: u64, now: u64) -> Option<u64> {
+    let base = if last_ok_secs != 0 { last_ok_secs } else { created_at_secs };
+    if base == 0 {
+        return None;
+    }
+    let age = now.saturating_sub(base);
+    if age > STALE_WARN_SECS {
+        Some(age)
+    } else {
+        None
+    }
+}
+
 /// 装上一批新模板 (写入**本主机**的缓存)。
 ///
 /// 两个不变量 (都关系到反指纹):
@@ -117,18 +229,19 @@ pub(crate) fn merge_templates(old: Vec<Vec<u8>>, mut new: Vec<Vec<u8>>) -> Vec<V
 ///    那样所有客户端会收到**同一个** ServerHello (可被被动侧识别), 故改为与旧集合并。
 /// 2. **陈旧可观测**: 刷新失败时旧模板会一直被回放。若伪装站已轮换证书/密钥, 回放的
 ///    ServerHello 会与真站当前状态不一致（可区分）。无法自动判定轮换, 故一旦超过
-///    `STALE_WARN_SECS` 就周期性告警, 由运维介入。
+///    `STALE_WARN_SECS` 就周期性告警, 由运维介入。从未成功装过模板 (last_ok_secs == 0)
+///    时以 `created_at_secs` 为基准, 保证降级用合成 fallback 超期也告警 (P0-02)。
 async fn install_templates(entry: &HostCache, new: Vec<Vec<u8>>) {
     if new.is_empty() {
-        let last = entry.last_ok_secs.load(Ordering::Relaxed);
-        if last != 0 {
-            let age = now_secs().saturating_sub(last);
-            if age > STALE_WARN_SECS {
-                warn!(
-                    "HandshakeCache has not been updated for {age}s (camouflage site unreachable?): continuing to replay old templates - \
-                     if camouflage site rotated cert/keys, replayed ServerHello will differ from real site -> distinguishable"
-                );
-            }
+        if let Some(age) = stale_age_secs(
+            entry.last_ok_secs.load(Ordering::Relaxed),
+            entry.created_at_secs.load(Ordering::Relaxed),
+            now_secs(),
+        ) {
+            warn!(
+                "HandshakeCache has not been updated for {age}s (camouflage site unreachable?): continuing to replay old templates - \
+                 if camouflage site rotated cert/keys, replayed ServerHello will differ from real site -> distinguishable"
+            );
         }
         return;
     }
@@ -155,22 +268,13 @@ async fn install_templates(entry: &HostCache, new: Vec<Vec<u8>>) {
 ///
 /// 顺带校验帧完整性: 每条 record 的 body 必须在 buf 内 (无有头无体的截断帧)。
 pub(crate) fn template_is_complete(t: &[u8]) -> bool {
-    let mut pos = 0usize;
     let (mut sh, mut ccs, mut enc) = (false, false, false);
-    while pos + 5 <= t.len() {
-        let ct = t[pos];
-        let len = u16::from_be_bytes([t[pos + 3], t[pos + 4]]) as usize;
-        if pos + 5 + len > t.len() {
-            return false; // 截断帧: 有头无体
-        }
-        match ct {
-            0x16 => sh = true,
-            0x14 => ccs = true,
-            0x17 => enc = true,
-            _ => {}
-        }
-        pos += 5 + len;
-    }
+    let pos = tls_parse::walk_records(t, 0, |rec| match rec.content_type {
+        0x16 => sh = true,
+        0x14 => ccs = true,
+        0x17 => enc = true,
+        _ => {}
+    });
     // 必须**恰好**消费完整个 buf (无尾部残字节) 且三种齐。
     pos == t.len() && sh && ccs && enc
 }
@@ -273,8 +377,10 @@ pub async fn get_server_hello_pfs(
                 // WARN 而非 ERROR: 这是**优雅降级**, 非故障 —— 拉不到真模板 (无外网/camouflage
                 // 不可达的 VPS/容器很常见) 就用恒完整的合成 fallback, 握手照常。降级为 WARN 免得
                 // 无外网服务端满屏吓人的 ERROR。
+                // 合成 fallback **绝不入池** (P0-02): 入池会让后续刷新窗口内所有连接
+                // 重放同一条固定长度合成模板 = 可识别指纹; 且 last_ok_secs 保持 0,
+                // 陈旧告警靠 created_at_secs 兜底触发。池为空时由本函数末尾现场动态合成。
                 warn!("Failed to fetch any templates from {}. Using synthetic fallback (handshake unaffected).", camouflage_host);
-                guard.push(fallback_server_hello(client_hello, client_session_id));
             }
             drop(guard);
             spawn_refresh_task(camouflage_host);
@@ -293,11 +399,71 @@ pub async fn get_server_hello_pfs(
     }
 
     let guard = entry.templates.lock().await;
-    let template_idx = rand::rng().random_range(0..guard.len());
+    if guard.is_empty() {
+        // 池仍为空 (fetch 失败): 现场动态合成 fallback 直接返回, **绝不入池**。
+        drop(guard);
+        let fb = fallback_server_hello(client_hello, client_session_id);
+        return apply(patch_server_hello(&fb, client_session_id));
+    }
+    let template_idx = match select_template(&guard, client_hello) {
+        Some(i) => i,
+        None => {
+            // 池内没有任何模板的 key_share 曲线在客户端预发集合内 (如 P-256 模板
+            // 对 X25519-only 客户端) —— 回放会违反 RFC 8446 §4.2.8, 改用现场合成
+            // 的 fallback (恒 X25519, 结构自洽)。
+            drop(guard);
+            let fb = fallback_server_hello(client_hello, client_session_id);
+            return apply(patch_server_hello(&fb, client_session_id));
+        }
+    };
     let response = guard[template_idx].clone();
     drop(guard);
 
     apply(patch_server_hello(&response, client_session_id))
+}
+
+/// 解析 ClientHello 实际预发的 key_share (0x0033) 曲线列表 (RFC 8446 §4.2.8:
+/// 非 HRR ServerHello 只能选择客户端在 key_share 中实际预发的 group, 而非仅在
+/// supported_groups 0x000a 里广播的 group)。解析失败/缺扩展返 None。
+fn client_key_share_groups(client_hello: &[u8]) -> Option<Vec<u16>> {
+    let ch = tls_parse::parse_client_hello(client_hello)?;
+    // 只认第一个 0x0033 (与原手写版一致: 命中即返回, 畸形即 None, 不再看后续扩展)。
+    let mut result: Option<Vec<u16>> = None;
+    let mut seen_key_share = false;
+    let _ = tls_parse::walk_extensions(
+        client_hello,
+        ch.extensions_start,
+        ch.extensions_end,
+        |ext| {
+            if !seen_key_share && ext.ext_type == 0x0033 {
+                seen_key_share = true;
+                result = tls_parse::parse_client_key_share_groups(ext.data);
+            }
+        },
+    );
+    result
+}
+
+/// 从池里选模板: 优先选 key_share group 在客户端**实际预发** key_share (0x0033) 集合内的模板
+/// (P0-02: P-256 模板不得回放给 X25519-only 客户端 = 违反 RFC 8446 §4.2.8;
+/// ML-KEM 0x11ec 模板同理按 0x11ec 分桶匹配)。客户端 key_share 解析不出时不限制。
+/// 池内无任何匹配模板返 None (调用方现场合成 fallback)。
+fn select_template(templates: &[Vec<u8>], client_hello: &[u8]) -> Option<usize> {
+    let offered = client_key_share_groups(client_hello);
+    let matches: Vec<usize> = templates
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| match (&offered, key_share_group(t)) {
+            (None, _) => true,
+            (Some(groups), Some((g, _))) => groups.contains(&g),
+            (Some(_), None) => false,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    Some(matches[rand::rng().random_range(0..matches.len())])
 }
 
 async fn fetch_real_server_hello(host: &str) -> anyhow::Result<Vec<u8>> {
@@ -359,6 +525,13 @@ async fn fetch_real_server_hello(host: &str) -> anyhow::Result<Vec<u8>> {
     }
     buf.extend_from_slice(&header);
     let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    // 网络声称的 record 长度必须先 clamp 再分配 (P0-02): 否则异常对端声称 65535
+    // 即触发超大分配。16384 + RFC 8446 §5.2 密文扩展上限。
+    if len > MAX_RECORD_BODY {
+        return Err(anyhow::anyhow!(
+            "camouflage host record length {len} exceeds TLS maximum ({MAX_RECORD_BODY})"
+        ));
+    }
     let mut body = vec![0u8; len];
     if tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_exact(&mut body)).await.is_err() {
         return Err(anyhow::anyhow!("timeout reading ServerHello body (len={}) from camouflage host", len));
@@ -373,23 +546,76 @@ async fn fetch_real_server_hello(host: &str) -> anyhow::Result<Vec<u8>> {
     // **读到集齐 0x16+0x14+0x17 才停** (封顶 8 帧防坏站吊死)。旧版固定读 2 帧, 遇到把
     // flight 拆成多条记录的站 (或 TLS 1.2 站) 会漏掉 0x14/0x17, 缓存出不完整模板 → 客户端
     // read_server_handshake 永等不到三型齐、不发 tail → 服务端 read_exact tail timed out。
-    // 见 template_is_complete。
+    // 同时把所有 `0x17` 记录体收集到 `enc_body` 并在末尾合并为**单条** `0x17` 记录:
+    // 若原样保留多条 `0x17`, 客户端 `read_server_handshake` 在首条 `0x17` 处即返回,
+    // 残留在 TCP 缓冲区的第 2..N 条假 `0x17` 会被 `CryptoReader::recv_data()` 当作首帧
+    // `TIME_SYNC` 解密 → `decryption failed: Unspecified`。合并后保留完整证书链总长度且
+    // 兼容全部新旧客户端。
+    let mut saw_ccs = false;
+    let mut enc_records = 0usize;
+    let mut enc_body_total = 0usize;
+    let mut enc_body = Vec::new();
+    let push_enc = |body: &[u8], enc_body: &mut Vec<u8>, enc_records: &mut usize, enc_body_total: &mut usize| {
+        *enc_records += 1;
+        *enc_body_total += body.len();
+        if enc_body.len() < MAX_SINGLE_ENC_RECORD_BODY {
+            let take = body.len().min(MAX_SINGLE_ENC_RECORD_BODY - enc_body.len());
+            enc_body.extend_from_slice(&body[..take]);
+        }
+    };
     for _ in 0..8 {
-        if template_is_complete(&buf) {
+        if saw_ccs && enc_records > 0 {
             break;
         }
         if tokio::time::timeout(std::time::Duration::from_secs(2), stream.read_exact(&mut header)).await.is_ok() {
             let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            if len > MAX_RECORD_BODY {
+                break; // 超长 record 拒绝 (不分配/不缓存)
+            }
             let mut body = vec![0u8; len];
             if tokio::time::timeout(std::time::Duration::from_secs(2), stream.read_exact(&mut body)).await.is_ok() {
-                buf.extend_from_slice(&header);
-                buf.extend_from_slice(&body);
+                if header[0] == 0x17 {
+                    push_enc(&body, &mut enc_body, &mut enc_records, &mut enc_body_total);
+                } else {
+                    if header[0] == 0x14 {
+                        saw_ccs = true;
+                    }
+                    buf.extend_from_slice(&header);
+                    buf.extend_from_slice(&body);
+                }
             } else {
                 break;
             }
         } else {
             break;
         }
+    }
+
+    // 读到首个 0x17 后继续抽干后续 0x17 记录 (P0-02): 证书链 flight 常拆成多条
+    // 0x17 记录, 旧版在首个 0x17 (常仅为 EncryptedExtensions) 处就 break, 丢掉后面
+    // 2-4KB 证书链 → 回放模板与真站字节数悬殊。帧间短超时 (200ms): 真服务器整条
+    // flight 一次性发出, 200ms 收不到下一条即认为 flight 结束; 封顶 MAX_ENC_RECORDS /
+    // MAX_ENC_BODY_TOTAL 防坏站吊死。非 0x17 记录 (或超长) 即停止抽干, 不消费该记录。
+    if saw_ccs && enc_records > 0 {
+        while enc_records < MAX_ENC_RECORDS && enc_body_total < MAX_ENC_BODY_TOTAL {
+            if tokio::time::timeout(ENC_DRAIN_GAP, stream.read_exact(&mut header)).await.is_err() {
+                break;
+            }
+            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            if header[0] != 0x17 || len > MAX_RECORD_BODY {
+                break;
+            }
+            let mut body = vec![0u8; len];
+            if tokio::time::timeout(std::time::Duration::from_secs(2), stream.read_exact(&mut body)).await.is_err() {
+                break;
+            }
+            push_enc(&body, &mut enc_body, &mut enc_records, &mut enc_body_total);
+        }
+    }
+    if !enc_body.is_empty() {
+        buf.extend_from_slice(&[0x17, 0x03, 0x03]);
+        buf.extend_from_slice(&(enc_body.len() as u16).to_be_bytes());
+        buf.extend_from_slice(&enc_body);
     }
     // 完整性门禁: 模板缺三型之一决不缓存 (否则毒化 cache)。返回 Err 让上层回落到恒完整的
     // fallback_server_hello。空 buf 也在此被挡 (不完整)。
@@ -400,10 +626,21 @@ async fn fetch_real_server_hello(host: &str) -> anyhow::Result<Vec<u8>> {
         ));
     }
 
-    // 校验 ServerHello 的 key_share 是可重生成的 group (X25519 32B 或 P-256 65B),
-    // 否则 key_share 跨连接恒定, 当作不合格模板返回 Err (让上层回落 fallback)。
+    // 新鲜拉取的真实模板门禁 (P0-02): 0x17 加密体总长必须达到合理阈值 (证书链
+    // 典型 2-5KB)。低于此几乎必是截断/异常响应 (如只回了 EncryptedExtensions),
+    // 不入池, 让上层回落 fallback。单元测试的小合成模板不经 fetch, 不受此门禁影响。
+    if enc_body_total < MIN_REAL_ENC_BODY_TOTAL {
+        return Err(anyhow::anyhow!(
+            "camouflage host template encrypted flight too small ({} bytes of 0x17 body, need >= {MIN_REAL_ENC_BODY_TOTAL})",
+            enc_body_total
+        ));
+    }
+
+    // 校验 ServerHello 的 key_share 是可重生成的 group (X25519 32B / P-256 65B /
+    // X25519MLKEM768 ServerHello 1120B = ML-KEM-768 ct 1088 + X25519 pk 32, 符合
+    // draft-ietf-tls-ecdhe-mlkem), 否则 key_share 跨连接恒定, 当作不合格模板返回 Err。
     match key_share_group(&buf) {
-        Some((0x001d, 32)) | Some((0x0017, 65)) => {}
+        Some((0x001d, 32)) | Some((0x0017, 65)) | Some((0x11ec, SERVER_HYBRID_KEYSHARE_LEN)) => {}
         Some((g, len)) => {
             return Err(anyhow::anyhow!(
                 "camouflage host template has unsupported key_share group 0x{g:04x} (len {len})"
@@ -480,61 +717,22 @@ fn generate_key_share(group: u16) -> Option<Vec<u8>> {
 /// 解析 ServerHello 扩展中的 key_share (0x0033):
 /// 返回 Option<(group, key_len, key_start_offset)>
 fn key_share_info(flight: &[u8]) -> Option<(u16, usize, usize)> {
-    if flight.len() < 9 || flight[0] != 0x16 {
-        return None;
-    }
-    let sh_rec_len = u16::from_be_bytes([flight[3], flight[4]]) as usize;
-    let rec_end = 5 + sh_rec_len;
-    if rec_end > flight.len() || rec_end < 9 {
-        return None;
-    }
-    // HandshakeType 必须是 ServerHello (0x02)
-    if flight[5] != 0x02 {
-        return None;
-    }
-    let hs_len = u32::from_be_bytes([0, flight[6], flight[7], flight[8]]) as usize;
-    let hs_end = 9 + hs_len;
-    if hs_end > rec_end || hs_end < 44 {
-        return None;
-    }
-    let sid_len = flight[43] as usize;
-    let cipher_off = 44 + sid_len;
-    if cipher_off + 5 > hs_end {
-        return None;
-    }
-    let ext_len_off = cipher_off + 3;
-    let ext_len = u16::from_be_bytes([flight[ext_len_off], flight[ext_len_off + 1]]) as usize;
-    let ext_start = ext_len_off + 2;
-    let ext_end = ext_start + ext_len;
-    if ext_end > hs_end {
-        return None;
-    }
-
-    let mut curr = ext_start;
-    while curr + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([flight[curr], flight[curr + 1]]);
-        let ext_data_len = u16::from_be_bytes([flight[curr + 2], flight[curr + 3]]) as usize;
-        let data_start = curr + 4;
-        let data_end = data_start + ext_data_len;
-        if data_end > ext_end {
-            break;
-        }
-        if ext_type == 0x0033 {
-            // key_share ServerHello: group (2B) + key_exchange_len (2B) + key_exchange
-            if ext_data_len >= 4 {
-                let group = u16::from_be_bytes([flight[data_start], flight[data_start + 1]]);
-                let klen = u16::from_be_bytes([flight[data_start + 2], flight[data_start + 3]]) as usize;
-                let key_start = data_start + 4;
-                let key_end = key_start + klen;
-                if key_end == data_end {
-                    return Some((group, klen, key_start));
-                }
+    let sh = tls_parse::parse_server_hello(flight)?;
+    // 只认第一个 0x0033 (与原手写版一致: 命中即返回, 畸形即 None, 不再看后续扩展)。
+    let mut result: Option<(u16, usize, usize)> = None;
+    let mut seen_key_share = false;
+    let _ = tls_parse::walk_extensions(
+        flight,
+        sh.extensions_start,
+        sh.extensions_end,
+        |ext| {
+            if !seen_key_share && ext.ext_type == 0x0033 {
+                seen_key_share = true;
+                result = tls_parse::parse_server_key_share(ext.data, ext.data_offset);
             }
-            break;
-        }
-        curr = data_end;
-    }
-    None
+        },
+    );
+    result
 }
 
 /// 解析 ServerHello 扩展中的 key_share group 与公钥长度: (group, klen)。
@@ -542,8 +740,15 @@ pub(crate) fn key_share_group(flight: &[u8]) -> Option<(u16, usize)> {
     key_share_info(flight).map(|(g, klen, _)| (g, klen))
 }
 
+/// draft-ietf-tls-ecdhe-mlkem: ServerHello X25519MLKEM768 (0x11ec) key_share =
+/// ML-KEM-768 ciphertext (1088B) || X25519 public key (32B) = 1120B.
+const MLKEM768_CT_LEN: usize = 1088;
+const SERVER_HYBRID_KEYSHARE_LEN: usize = MLKEM768_CT_LEN + 32;
+
 /// 解析 ServerHello 扩展, 查找 key_share (0x0033) 并用全新真公钥替换 key_exchange 内容。
 /// 全程边界检查, 遇到越界或畸形结构安全退回 (不改 key_share)。
+/// X25519MLKEM768 (0x11ec, 1120B) 同样刷新: ML-KEM-768 密文 (1088B 均匀随机) +
+/// 全新 32B X25519 公钥尾部, 避免重放同一份静态 KEM 密文 (P0-03 ML-KEM 跨方向对齐)。
 fn patch_key_share(buf: &mut [u8], _sh_rec_len: usize) {
     if let Some((group, klen, key_start)) = key_share_info(buf) {
         let key_end = key_start + klen;
@@ -551,6 +756,17 @@ fn patch_key_share(buf: &mut [u8], _sh_rec_len: usize) {
             if let Some(new_key) = generate_key_share(group) {
                 buf[key_start..key_end].copy_from_slice(&new_key);
             }
+        } else if group == 0x11ec && klen == SERVER_HYBRID_KEYSHARE_LEN {
+            let mut new_key = vec![0u8; SERVER_HYBRID_KEYSHARE_LEN];
+            rand::fill(&mut new_key[..MLKEM768_CT_LEN]);
+            match generate_key_share(0x001d) {
+                Some(x) => new_key[MLKEM768_CT_LEN..].copy_from_slice(&x),
+                None => {
+                    rand::fill(&mut new_key[MLKEM768_CT_LEN..]);
+                    new_key[SERVER_HYBRID_KEYSHARE_LEN - 1] &= 0x7f;
+                }
+            }
+            buf[key_start..key_end].copy_from_slice(&new_key);
         }
     }
 }
@@ -559,17 +775,15 @@ fn patch_key_share(buf: &mut [u8], _sh_rec_len: usize) {
 /// 替换为等长随机字节; 0x14 (CCS) 不动。按记录头长度遍历, 遇到截断/畸形记录停止遍历保持剩余原样。
 fn randomize_encrypted_records(buf: &mut [u8], sh_rec_len: usize) {
     let mut pos = 5 + sh_rec_len;
-    while pos + 5 <= buf.len() {
-        let ct = buf[pos];
-        let rec_len = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
-        let body_end = pos + 5 + rec_len;
-        if body_end > buf.len() {
-            break; // 截断/畸形记录, 停止遍历保持剩余原样
+    while let Some((rec, next)) = tls_parse::parse_record_at(buf, pos) {
+        // 先取出所需字段 (rec 借用 buf, 与下面的可变借用冲突)
+        let is_enc = rec.content_type == 0x17;
+        let body_offset = rec.body_offset;
+        let body_len = rec.body.len();
+        if is_enc {
+            rand::fill(&mut buf[body_offset..body_offset + body_len]);
         }
-        if ct == 0x17 {
-            rand::fill(&mut buf[pos + 5..body_end]);
-        }
-        pos = body_end;
+        pos = next;
     }
 }
 
@@ -618,28 +832,19 @@ fn patch_server_hello(flight: &[u8], client_session_id: &[u8]) -> Vec<u8> {
 }
 
 fn get_session_id(client_hello: &[u8]) -> Option<&[u8]> {
-    if client_hello.len() < 44 { return None; }
-    let sid_len = client_hello[43] as usize;
-    if client_hello.len() >= 44 + sid_len {
-        Some(&client_hello[44..44+sid_len])
-    } else {
-        None
-    }
+    tls_parse::parse_client_hello_header(client_hello).map(|(_, sid)| sid)
 }
 
 /// 从 ClientHello 选一个客户端**确实提供**的 TLS 1.3 cipher (否则真实服务器不会
 /// 选它没提供的套件, 浅层探针可识破). 偏好 AES256>AES128>ChaCha; 解析失败退 1301.
 fn pick_cipher(client_hello: &[u8]) -> [u8; 2] {
     let default = [0x13, 0x01];
-    if client_hello.len() < 44 { return default; }
-    let sid_len = client_hello[43] as usize;
-    let off = 44 + sid_len;
-    if client_hello.len() < off + 2 { return default; }
-    let cl = u16::from_be_bytes([client_hello[off], client_hello[off + 1]]) as usize;
-    let end = (off + 2 + cl).min(client_hello.len());
-    let ciphers = &client_hello[off + 2..end];
+    // 解析失败 / 极简截断输入安全回落默认 (与原语义一致)。
+    let Some(ch) = tls_parse::parse_client_hello(client_hello) else {
+        return default;
+    };
     // as_chunks::<2> 而非 chunks_exact(2): 常量块大小, 新 clippy 要求前者 (语义同, 丢末尾奇数字节)。
-    let (pairs, _rem) = ciphers.as_chunks::<2>();
+    let (pairs, _rem) = ch.cipher_suites.as_chunks::<2>();
     for pref in [[0x13u8, 0x02], [0x13, 0x01], [0x13, 0x03]] {
         if pairs.contains(&pref) {
             return pref;
@@ -1221,6 +1426,314 @@ mod tests {
         pool = merge_templates(pool, full.clone());
         assert_eq!(pool.len(), BATCH, "整批成功后池收缩回整批大小");
         assert_eq!(pool, full);
+    }
+
+    // ── P0-02: 多记录 0x17 抽干 / fallback 不入池 / 陈旧告警 / 曲线分桶 ────────
+
+    use super::{
+        client_key_share_groups, get_server_hello_pfs, host_cache, select_template, stale_age_secs,
+        MLKEM768_CT_LEN, STALE_WARN_SECS,
+    };
+
+    /// 构造带指定 supported_groups 的最小合法 ClientHello (select_template 测试用)。
+    fn make_client_hello_with_key_shares(groups: &[u16]) -> Vec<u8> {
+        let mut ch = vec![0x16, 0x03, 0x01, 0x00, 0x00]; // record header (len 占位)
+        let mut hs = vec![0x01, 0x00, 0x00, 0x00]; // hs type + len 占位
+        hs.extend_from_slice(&[0x03, 0x03]); // version
+        hs.extend_from_slice(&[0u8; 32]); // random
+        hs.push(0); // sid_len = 0
+        hs.extend_from_slice(&4u16.to_be_bytes()); // cipher_len
+        hs.extend_from_slice(&[0x13, 0x01, 0x13, 0x02]); // ciphers
+        hs.extend_from_slice(&[0x01, 0x00]); // compression
+        // key_share (0x0033) 扩展
+        let mut entries = Vec::new();
+        for &g in groups {
+            entries.extend_from_slice(&g.to_be_bytes());
+            entries.extend_from_slice(&32u16.to_be_bytes());
+            entries.extend_from_slice(&[0x11u8; 32]);
+        }
+        let mut ks_data = (entries.len() as u16).to_be_bytes().to_vec();
+        ks_data.extend_from_slice(&entries);
+        let mut ext_body = vec![0x00, 0x33];
+        ext_body.extend_from_slice(&(ks_data.len() as u16).to_be_bytes());
+        ext_body.extend_from_slice(&ks_data);
+        hs.extend_from_slice(&(ext_body.len() as u16).to_be_bytes()); // extensions total len
+        hs.extend_from_slice(&ext_body);
+        let body_len = (hs.len() - 4) as u32;
+        hs[1..4].copy_from_slice(&body_len.to_be_bytes()[1..4]);
+        let rec_len = hs.len() as u16;
+        ch[3..5].copy_from_slice(&rec_len.to_be_bytes());
+        ch.extend_from_slice(&hs);
+        ch
+    }
+
+    /// 假 camouflage 站把加密 flight 拆成 3 条 0x17 记录逐条发出 (模拟真站拆帧) ——
+    /// fetch 必须全部捕获, 不能在首个 0x17 (EncryptedExtensions) 处截断 (P0-02)。
+    #[tokio::test]
+    async fn fetch_captures_multi_record_encrypted_flight() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // 造一个完整模板 (fallback: 0x16+0x14+0x17, key_share X25519 合法), 再把它的
+        // 0x17 体拆成 3 条记录。
+        let ch = make_client_hello();
+        let fb = fallback_server_hello(&ch, &[0xAB; 32]);
+        let sh_len = u16(&fb, 3);
+        let enc_off = 5 + sh_len + 6; // 0x16 record + 0x14 CCS record 之后
+        assert_eq!(fb[enc_off], 0x17);
+        let enc_body_len = u16(&fb, enc_off + 3);
+        let enc_body = fb[enc_off + 5..].to_vec();
+        assert_eq!(enc_body.len(), enc_body_len);
+        // 拆 3 份 (第一份故意小, 模拟 EncryptedExtensions 短、证书链长的真实分布)
+        let c1 = enc_body_len / 4;
+        let parts = [enc_body[..c1].to_vec(), enc_body[c1..c1 * 2].to_vec(), enc_body[c1 * 2..].to_vec()];
+        let mut flight = fb[..enc_off].to_vec(); // 0x16 + 0x14
+        for part in &parts {
+            flight.extend_from_slice(&[0x17, 0x03, 0x03]);
+            flight.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            flight.extend_from_slice(part);
+        }
+        let head_len = enc_off;
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await; // 读掉 ClientHello
+            let _ = sock.write_all(&flight[..head_len]).await;
+            let mut pos = head_len;
+            while pos < flight.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                let rlen = u16::from_be_bytes([flight[pos + 3], flight[pos + 4]]) as usize;
+                let _ = sock.write_all(&flight[pos..pos + 5]).await;
+                let _ = sock.write_all(&flight[pos + 5..pos + 5 + rlen]).await;
+                pos += 5 + rlen;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let t = fetch_real_server_hello(&addr.to_string())
+            .await
+            .expect("多记录 0x17 flight 必须被完整捕获");
+        // 扫记录链: 数 0x17 条数与体总长
+        let mut pos = 0;
+        let (mut n17, mut total) = (0usize, 0usize);
+        while pos + 5 <= t.len() {
+            let ct = t[pos];
+            let l = u16::from_be_bytes([t[pos + 3], t[pos + 4]]) as usize;
+            if ct == 0x17 {
+                n17 += 1;
+                total += l;
+            }
+            pos += 5 + l;
+        }
+        assert_eq!(pos, t.len(), "记录链自洽");
+        assert_eq!(n17, 1, "全部 3 条 0x17 记录必须合并为单条 0x17, 防客户端 read_server_handshake 残留字节破坏首帧 TIME_SYNC 解密");
+        assert_eq!(total, enc_body_len, "合并后的 0x17 体总长必须等于原 3 条之和 (保留真实证书链尺寸)");
+        assert!(template_is_complete(&t));
+
+        // 端到端对齐校验: patch 后送入客户端 read_server_handshake, 后面紧跟模拟 AEAD TIME_SYNC 字节,
+        // 必须恰好消费完整个模板、零字节残留。
+        let patched = patch_server_hello(&t, &[0xCD; 32]);
+        let mut wire = patched.clone();
+        wire.extend_from_slice(b"TIME_SYNC_NEXT");
+        let mut cursor = std::io::Cursor::new(wire);
+        let hs = crate::proxy::pool::read_server_handshake(&mut cursor)
+            .await
+            .expect("客户端 read_server_handshake 必须正常完成");
+        assert_ne!(hs.server_random, [0u8; 32]);
+        assert_eq!(
+            cursor.position() as usize,
+            patched.len(),
+            "read_server_handshake 必须消费完 100% 模板字节, 下一字节直指 AEAD TIME_SYNC"
+        );
+    }
+
+    /// fetch 失败 (降级路径) 时返回的合成 fallback **绝不入池** (P0-02): 入池会让
+    /// 后续所有连接重放同一条固定长度合成模板 = 可识别指纹。
+    #[tokio::test]
+    async fn synthetic_fallback_never_pooled() {
+        // 127.0.0.1:1 几乎必然无监听 → fetch 必失败 → 走降级路径。
+        let host = "127.0.0.1:1";
+        let ch = make_client_hello();
+        let (flight, _random) = get_server_hello_pfs(host, &ch, None).await;
+        assert_eq!(flight[0], 0x16, "应返回合法 ServerHello flight");
+        assert!(template_is_complete(&flight));
+        let entry = host_cache(host);
+        assert!(
+            entry.templates.lock().await.is_empty(),
+            "合成 fallback 绝不入模板池"
+        );
+    }
+
+    /// 陈旧告警在 last_ok_secs == 0 (从未成功装模板) 时也要触发: 以 created_at_secs
+    /// 为基准 (P0-02; 旧版 `if last != 0` 使告警永不触发)。
+    #[test]
+    fn stale_warning_fires_when_last_ok_zero() {
+        let now = 1_000_000u64;
+        // 从未成功过: 创建超期 → 触发。
+        assert_eq!(
+            stale_age_secs(0, now - STALE_WARN_SECS - 10, now),
+            Some(STALE_WARN_SECS + 10)
+        );
+        // 刚创建: 不触发。
+        assert_eq!(stale_age_secs(0, now, now), None);
+        // 成功刷新过: 以 last_ok_secs 为基准 (未超期 → 不触发, 尽管创建更早)。
+        assert_eq!(stale_age_secs(now - 10, now - STALE_WARN_SECS - 100, now), None);
+        // 成功刷新过但已超期 → 触发。
+        assert_eq!(
+            stale_age_secs(now - STALE_WARN_SECS - 1, now, now),
+            Some(STALE_WARN_SECS + 1)
+        );
+    }
+
+    /// 模板选择按客户端预发曲线分桶: P-256 模板不得回放给 X25519-only 客户端
+    /// (RFC 8446 §4.2.8); 无匹配模板返 None (调用方现场合成 fallback)。
+    #[test]
+    fn select_template_matches_client_groups() {
+        // X25519 模板 (fallback 的 key_share = 0x001d/32)。
+        let x_tpl = fallback_server_hello(&make_client_hello(), &[0xAA; 32]);
+        assert_eq!(key_share_group(&x_tpl), Some((0x001d, 32)));
+        // P-256 模板: 把 fallback 的 key_share group 改写为 0x0017 (选择只看 group)。
+        let mut p_tpl = x_tpl.clone();
+        let mut found = false;
+        for i in 0..p_tpl.len() - 6 {
+            if p_tpl[i..i + 6] == [0x00, 0x33, 0x00, 0x24, 0x00, 0x1d] {
+                p_tpl[i + 4] = 0x00;
+                p_tpl[i + 5] = 0x17;
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "fallback 必须含可改写的 key_share 槽");
+        let templates = vec![p_tpl, x_tpl.clone()];
+
+        // X25519-only 客户端: 必须永远选 X25519 模板 (即使 supported_groups 里广播了 P-256)。
+        let ch_x_only = make_client_hello_with_key_shares(&[0x001d]);
+        assert_eq!(client_key_share_groups(&ch_x_only), Some(vec![0x001d]));
+        for _ in 0..20 {
+            let i = select_template(&templates, &ch_x_only).expect("X25519 模板应匹配");
+            assert_eq!(key_share_group(&templates[i]), Some((0x001d, 32)));
+        }
+        // 同时预发 0x11ec + 0x001d 的客户端: 两者皆可 (ML-KEM 按 0x11ec 分桶)。
+        let ch_mlkem = make_client_hello_with_key_shares(&[0x11ec, 0x001d]);
+        for _ in 0..20 {
+            let i = select_template(&templates, &ch_mlkem).expect("应匹配");
+            let g = key_share_group(&templates[i]).unwrap().0;
+            assert!(g == 0x001d || g == 0x11ec);
+        }
+        // 两者都没预发的客户端: 无匹配模板 → None。
+        let ch_other = make_client_hello_with_key_shares(&[0x0018]);
+        assert!(select_template(&templates, &ch_other).is_none());
+        // 无 key_share 扩展的客户端: 不限制, 任意模板可匹配。
+        let ch_nogroups = make_client_hello();
+        assert_eq!(client_key_share_groups(&ch_nogroups), None);
+        for _ in 0..10 {
+            assert!(select_template(&templates, &ch_nogroups).is_some());
+        }
+        // 畸形 40 字节短 ClientHello (hs_end ∈ 38..=43): 不得在 client_hello[43] 越界 panic。
+        let mut short_ch = vec![0x16, 0x03, 0x01, 0x00, 35, 0x01, 0x00, 0x00, 31];
+        short_ch.resize(40, 0);
+        assert_eq!(client_key_share_groups(&short_ch), None);
+    }
+
+    // ── P1-6: 基于独立 HostCacheRegistry 实例的隔离单测 (完全不碰全局 HOST_CACHES) ──
+
+    use super::{Arc, HostCacheRegistry, MAX_HOST_CACHES};
+
+    #[test]
+    fn registry_case_normalization_and_partition_isolation() {
+        let reg = HostCacheRegistry::new();
+        // 大小写归一: 不同写法的同一主机 → 同一个分区。
+        let a = reg.get_or_create("Example.COM");
+        let a2 = reg.get_or_create("example.com");
+        assert!(Arc::ptr_eq(&a, &a2), "大小写不同的同一主机必须归一到同一分区");
+        // 不同主机 → 不同分区。
+        let b = reg.get_or_create("other.example.com");
+        assert!(!Arc::ptr_eq(&a, &b), "不同主机必须是不同分区");
+        assert_eq!(reg.len(), 2);
+    }
+
+    #[test]
+    fn registry_stays_bounded_at_max_host_caches() {
+        let reg = HostCacheRegistry::new();
+        // 灌满 MAX_HOST_CACHES 个不同键。
+        for i in 0..MAX_HOST_CACHES {
+            reg.get_or_create(&format!("host{i}.example.com"));
+        }
+        assert_eq!(reg.len(), MAX_HOST_CACHES);
+
+        // 重设已有键: 不得触发清空。
+        reg.get_or_create("host0.example.com");
+        assert_eq!(reg.len(), MAX_HOST_CACHES);
+
+        // 新键 + 满表: 整体清空后再插, 表仍有界。
+        reg.get_or_create("brand-new.example.com");
+        assert!(reg.len() <= MAX_HOST_CACHES, "表必须有界, got {}", reg.len());
+    }
+
+    #[test]
+    fn registry_cached_server_hello_with_pfs_override_no_network() {
+        let reg = HostCacheRegistry::new();
+        let host = "camo.example.com";
+        // 注入完整模板 (0x16+0x14+0x17), 全程零网络。
+        let ch = make_client_hello();
+        let template = fallback_server_hello(&ch, &[0xAB; 32]);
+        reg.install_templates_for(host, vec![template]);
+
+        // PFS 覆写: 返回的 random 与 flight[11..43] 都必须 == 注入的 32B 公钥。
+        let pk = [0x5Au8; 32];
+        let (flight, random) = reg
+            .get_server_hello_from_cached(host, &ch, Some(&pk))
+            .expect("缓存命中必须返回 ServerHello flight");
+        assert_eq!(random, pk, "PFS 覆写: 返回的 server_random == 注入公钥");
+        assert_eq!(&flight[11..43], &pk, "PFS 覆写: ServerHello.random 已被覆写");
+        assert_eq!(flight[0], 0x16, "首记录必须是 Handshake");
+        assert!(
+            template_is_complete(&flight),
+            "注入模板生成的 flight 必须含齐 0x16+0x14+0x17"
+        );
+
+        // 表空的主机 → None (不触发懒预热/网络, 纯本地语义)。
+        assert!(
+            reg.get_server_hello_from_cached("empty.example.com", &ch, None)
+                .is_none(),
+            "表空时必须返回 None (零网络依赖)"
+        );
+    }
+
+    /// patch_key_share 对 ServerHello X25519MLKEM768 (0x11ec, 1120B = 1088B ct + 32B X25519)
+    /// 的刷新: KEM 密文与 X25519 尾部都必须换血 (P0-03)。
+    #[test]
+    fn patch_key_share_refreshes_mlkem_hybrid() {
+        let sid = [0x44u8; 32];
+        const KLEN: usize = MLKEM768_CT_LEN + 32;
+        let mut hs_body = Vec::new();
+        hs_body.extend_from_slice(&[0x03, 0x03]);
+        hs_body.extend_from_slice(&[0u8; 32]); // random
+        hs_body.push(32);
+        hs_body.extend_from_slice(&sid);
+        hs_body.extend_from_slice(&[0x13, 0x01]);
+        hs_body.push(0x00);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&[0x00, 0x33]);
+        exts.extend_from_slice(&((4 + KLEN) as u16).to_be_bytes());
+        exts.extend_from_slice(&[0x11, 0xec]); // group = X25519MLKEM768
+        exts.extend_from_slice(&(KLEN as u16).to_be_bytes());
+        exts.extend_from_slice(&[0u8; KLEN]); // 占位全零 key
+        hs_body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        hs_body.extend_from_slice(&exts);
+        let mut flight = Vec::new();
+        flight.extend_from_slice(&[0x16, 0x03, 0x03]);
+        flight.extend_from_slice(&((4 + hs_body.len()) as u16).to_be_bytes());
+        flight.push(0x02);
+        flight.extend_from_slice(&(hs_body.len() as u32).to_be_bytes()[1..4]);
+        flight.extend_from_slice(&hs_body);
+
+        let patched = patch_server_hello(&flight, &sid);
+        let (g, key) = extract_key_share(&patched).expect("extract 0x11ec ks");
+        assert_eq!(g, 0x11ec);
+        assert_eq!(key.len(), KLEN);
+        assert_ne!(&key[..MLKEM768_CT_LEN], &[0u8; MLKEM768_CT_LEN], "ML-KEM ct 必须被刷新");
+        assert_ne!(&key[MLKEM768_CT_LEN..], &[0u8; 32], "X25519 尾部必须被刷新");
+        assert_eq!(key[MLKEM768_CT_LEN + 31] & 0x80, 0, "X25519 尾部 MSB 必须为 0 (真临时公钥)");
     }
 }
 

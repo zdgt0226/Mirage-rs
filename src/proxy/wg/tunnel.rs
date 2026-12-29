@@ -21,6 +21,7 @@ use super::WgConfig;
 use anyhow::{Context, Result};
 use boringtun::noise::{Tunn, TunnResult};
 use smoltcp::iface::{Config as IfConfig, Interface, SocketSet};
+use smoltcp::socket::{tcp, udp, AnySocket};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
 use std::sync::Arc;
@@ -30,7 +31,7 @@ use std::sync::Mutex;
 use tokio::sync::Notify;
 
 /// 收包缓冲。取 UDP 载荷上限, 免得对端用大 MTU 时 `recv` 静默截断 —— 截断的包
-/// 认证必然失败, 表现为"隧道通但偶发丢包", 极难查。每隧道两块, 开销可忽略。
+/// 认证必然失败, 表现为"隧道通但偶发丢包", 极难查。每隧道几块, 开销可忽略。
 const MAX_DATAGRAM: usize = 65535;
 /// boringtun 数据包头开销 (4 类型 + 4 index + 8 counter + 16 tag)。
 const WG_DATA_OVERHEAD: usize = 32;
@@ -40,6 +41,11 @@ const WG_DATA_OVERHEAD: usize = 32;
 const MAX_MTU: usize = MAX_DATAGRAM - WG_DATA_OVERHEAD;
 /// 定时器驱动间隔。WG 协议的重传/轮换都是秒级, 250ms 足够精细又不烧 CPU。
 const TIMER_TICK: Duration = Duration::from_millis(250);
+/// 每条隧道的 socket (TCP+UDP) 数上限。每个 socket 带 128KB 收发缓冲, 无上限时
+/// 连接洪泛会把 SocketSet 与内存无限撑大。
+pub(crate) const MAX_WG_SOCKETS: usize = 4096;
+/// peer endpoint 解析超时。DNS 挂死不该把建隧道永久钉住 (原 `lookup_host` 无上限)。
+const ENDPOINT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 一条 WireGuard 隧道的共享状态。pump 任务与调用方 (创建 socket 的一侧) 共用。
 ///
@@ -99,22 +105,29 @@ pub(crate) fn bind_addr_for(peer: std::net::SocketAddr) -> &'static str {
 /// 把 peer endpoint 解析成单个具体 `SocketAddr`。
 ///
 /// 已是字面量地址 (`192.0.2.1:51820` / `[2001:db8::1]:51820`) 时直接用, 不打 DNS;
-/// 否则走 `lookup_host` (支持域名)。v4/v6 都解析出来时优先 IPv4; 只有 v6 可用
-/// (endpoint 是 `[v6]:port` 或域名只有 v6 记录) 时用 v6。
+/// 否则走 `resolve_cached` (带缓存 + 并发封顶 + 超时, 而不是无上限的裸 `lookup_host`)。
+/// v4/v6 都解析出来时优先 IPv4; 只有 v6 可用 (域名只有 v6 记录) 时用 v6。
 async fn resolve_peer_endpoint(endpoint: &str) -> Result<std::net::SocketAddr> {
     if let Ok(addr) = endpoint.parse::<std::net::SocketAddr>() {
         return Ok(addr);
     }
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(endpoint)
+    let (host, port) =
+        crate::proxy::resolver::split_host_port(endpoint).unwrap_or((endpoint, 51820));
+    let ips = tokio::time::timeout(ENDPOINT_RESOLVE_TIMEOUT, crate::proxy::resolver::resolve_cached(host, port))
         .await
-        .with_context(|| format!("WireGuard: failed to resolve endpoint {endpoint}"))?
-        .collect();
-    addrs
-        .iter()
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "WireGuard: endpoint {endpoint} resolution timed out ({}s)",
+                ENDPOINT_RESOLVE_TIMEOUT.as_secs()
+            )
+        })?
+        .with_context(|| format!("WireGuard: failed to resolve endpoint {endpoint}"))?;
+    ips.iter()
         .find(|a| a.is_ipv4())
-        .or_else(|| addrs.first())
+        .or_else(|| ips.first())
         .copied()
         .with_context(|| format!("WireGuard: endpoint {endpoint} resolved to no address"))
+        .map(|ip| std::net::SocketAddr::new(ip, port))
 }
 
 impl WgTunnel {
@@ -142,7 +155,9 @@ impl WgTunnel {
             .with_context(|| format!("WireGuard: failed to connect to peer endpoint {}", cfg.endpoint))?;
         let udp = Arc::new(udp);
 
-        let tunn = super::build_tunn(cfg, 1);
+        // sender index 随机化 (1..2^24): 硬编码 1 会让同进程所有隧道共用同一 index,
+        // 对端难以区分会话; 随机 index 消除跨隧道的包混淆。
+        let tunn = super::build_tunn(cfg, fastrand::usize(1..(1usize << 24)) as u32);
 
         let mut device = WgDevice::new(cfg.mtu);
         // Medium::Ip 无硬件地址。
@@ -183,18 +198,26 @@ impl WgTunnel {
 
     /// pump 任务是否还活着。`false` 表示隧道已死 (pump 已退出), 调用方应重建。
     pub fn is_alive(&self) -> bool {
-        self.alive.load(std::sync::atomic::Ordering::Relaxed)
+        self.alive.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// 分配一个隧道内本端端口。
-    ///
-    /// **顺序分配而非随机**: 端口空间只有约 64K, 随机取在 500 条并发时碰撞概率已达 86%
-    /// (生日问题)。而 smoltcp 按 (本地端口, 对端) 派发 —— 同端口**且**同目标的两个 socket
-    /// 会造成派发歧义, 数据被送进另一条连接。代理场景大量连接打同一个热门目标, 这不是
-    /// 理论风险。顺序分配把碰撞推迟到 6.4 万条**同时存活**的连接之后。
+    /// 在调用方已持有 `inner` 锁时分配一个未被占用的隧道内本端端口 (无 TOCTOU)。
+    pub(crate) fn alloc_port_locked(&self, sockets: &SocketSet<'_>) -> u16 {
+        // 循环次数受 MAX_WG_SOCKETS (≤4096 个 socket) 封顶, 不会真死循环。
+        loop {
+            let n = self.next_port.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let port = 1024 + (n % (65536 - 1024)) as u16;
+            if !port_in_use(sockets, port) {
+                return port;
+            }
+        }
+    }
+
+    /// 分配一个隧道内本端端口。**调用方不得持有 `inner` 锁** (内部要加锁)。
+    #[cfg(test)]
     pub(crate) fn alloc_port(&self) -> u16 {
-        let n = self.next_port.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        1024 + (n % (65536 - 1024)) as u16
+        let g = lock_inner(&self.inner);
+        self.alloc_port_locked(&g.sockets)
     }
 
     /// 驱动一次 smoltcp poll 并叫醒 pump 立刻发包。**同步**, 以便从 `poll_read`/
@@ -216,12 +239,13 @@ impl WgTunnel {
 ///
 /// 这是硬约束而非风格选择: `TunnelInner` 用同步 `Mutex` (`poll_read`/`poll_write` 是同步的,
 /// 锁不了 async mutex), 一旦持锁 `.await` 就会把整个 runtime worker 连同锁一起卡住。
-fn poll_and_collect(g: &mut TunnelInner, start: std::time::Instant) -> Vec<Vec<u8>> {
+/// `scratch` 是调用方在**锁外**分配、跨轮复用的 64KB 加密缓冲 —— 每轮在锁内现分配
+/// 一次 64KB 既浪费又要付分配开销。
+fn poll_and_collect(g: &mut TunnelInner, start: std::time::Instant, scratch: &mut [u8]) -> Vec<Vec<u8>> {
     g.iface.poll(smol_now(start), &mut g.device, &mut g.sockets);
     let mut out = Vec::new();
-    let mut buf = vec![0u8; MAX_DATAGRAM];
     while let Some(pkt) = g.device.pop_tx() {
-        match g.tunn.encapsulate(&pkt, &mut buf) {
+        match g.tunn.encapsulate(&pkt, scratch) {
             TunnResult::WriteToNetwork(p) => out.push(p.to_vec()),
             TunnResult::Err(e) => tracing::debug!("[WG] encapsulate: {e:?}"),
             _ => {}
@@ -234,23 +258,55 @@ fn poll_and_collect(g: &mut TunnelInner, start: std::time::Instant) -> Vec<Vec<u
 ///
 /// **必须循环**: 一次 `decapsulate` 可能产生多个待发包 (握手应答 + 排队的数据),
 /// 只发第一个会卡在握手中途。
-fn drain_queued(g: &mut TunnelInner, out: &mut Vec<Vec<u8>>) {
-    let mut buf = vec![0u8; MAX_DATAGRAM];
+fn drain_queued(g: &mut TunnelInner, out: &mut Vec<Vec<u8>>, scratch: &mut [u8]) {
     loop {
-        match g.tunn.decapsulate(None, &[], &mut buf) {
+        match g.tunn.decapsulate(None, &[], scratch) {
             TunnResult::WriteToNetwork(p) => out.push(p.to_vec()),
             _ => break,
         }
     }
 }
 
-/// RAII 守卫: pump 无论怎么退出 (正常返回 / panic / 任务被 abort) 都把隧道标记为已死,
-/// 调用方靠 `is_alive()` 发现并重建。
-struct AliveDrop(Arc<std::sync::atomic::AtomicBool>);
+/// 本地端口是否被 SocketSet 里的 socket 占用 (TCP 的本地端点 / UDP 的绑定端口)。
+pub(crate) fn port_in_use(sockets: &SocketSet<'_>, port: u16) -> bool {
+    for (_, sock) in sockets.iter() {
+        if let Some(t) = tcp::Socket::downcast(sock) {
+            if t.local_endpoint().is_some_and(|e| e.port == port) {
+                return true;
+            }
+        } else if let Some(u) = udp::Socket::downcast(sock) {
+            if u.endpoint().port == port {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// RAII 守卫: pump 无论怎么退出 (正常返回 / panic / 任务被 abort / 网络变更) 都把隧道
+/// 标记为已死, 调用方靠 `is_alive()` 发现并重建; 同时**叫醒所有等在这个隧道 socket 上
+/// 的任务** —— 否则 pump 死后, 阻塞在 `poll_read`/`poll_write`/`recv_from` 的读写方会
+/// 一直挂到自己的超时 (本项目里是 1800s), 每条这样的连接钉住一个 task + 128KB 缓冲。
+struct AliveDrop {
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    inner: Arc<Mutex<TunnelInner>>,
+}
 
 impl Drop for AliveDrop {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        // 先标记 alive=false (Release), 再持 inner 锁清扫所有 socket:
+        // 与 connect/bind 单锁内先检 is_alive() (Acquire) 形成全序, 避免新加 socket 漏扫。
+        self.alive.store(false, std::sync::atomic::Ordering::Release);
+        let mut g = lock_inner(&self.inner);
+        // abort()/close() 会改状态并唤醒注册的 waker (smoltcp async), 阻塞的读写方
+        // 立刻醒来看到 Closed/不可用。
+        for (_, sock) in g.sockets.iter_mut() {
+            if let Some(t) = tcp::Socket::downcast_mut(sock) {
+                t.abort();
+            } else if let Some(u) = udp::Socket::downcast_mut(sock) {
+                u.close();
+            }
+        }
     }
 }
 
@@ -292,10 +348,20 @@ async fn pump(
     wake: Arc<Notify>,
     alive: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let _alive_guard = AliveDrop(alive);
+    let _alive_guard = AliveDrop {
+        alive,
+        inner: inner.clone(),
+    };
 
     let mut net_buf = vec![0u8; MAX_DATAGRAM];
     let mut dec_buf = vec![0u8; MAX_DATAGRAM];
+    // 加密/排空用的 scratch 缓冲: 在**锁外**分配、跨轮复用, 不在同步 Mutex 持锁期间
+    // 每轮现分配 64KB。
+    let mut enc_buf = vec![0u8; MAX_DATAGRAM];
+    // 订阅网络变更: 物理路径切换 (Wi-Fi↔蜂窝、IP 续租等) 后, 本隧道绑在旧路由/旧源地址上
+    // 已静默失效 —— 干净退出, 由 AliveDrop 标记已死, 调用方懒重建。
+    let mut net_changed = crate::net_monitor::subscribe();
+    let mut net_watch = true;
     let mut tick = tokio::time::interval(TIMER_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // 暂时性 recv 错误的日志限速用: 至多 10s 一条, 免得对端持续不可达时刷屏。
@@ -333,7 +399,7 @@ async fn pump(
                     // 握手应答/cookie: 发回网络。
                     TunnResult::WriteToNetwork(p) => {
                         out.push(p.to_vec());
-                        drain_queued(g, &mut out);
+                        drain_queued(g, &mut out, &mut enc_buf);
                     }
                     TunnResult::WriteToTunnelV4(pkt, _) | TunnResult::WriteToTunnelV6(pkt, _) => {
                         g.device.push_rx(pkt.to_vec());
@@ -341,7 +407,7 @@ async fn pump(
                     TunnResult::Err(e) => tracing::debug!("[WG] decapsulate: {e:?}"),
                     TunnResult::Done => {}
                 }
-                out.extend(poll_and_collect(g, start));
+                out.extend(poll_and_collect(g, start, &mut enc_buf));
                 out
             }
 
@@ -350,24 +416,37 @@ async fn pump(
                 let mut g = lock_inner(&inner);
                 let g = &mut *g;
                 let mut out = Vec::new();
-                let mut tbuf = vec![0u8; MAX_DATAGRAM];
-                if let TunnResult::WriteToNetwork(p) = g.tunn.update_timers(&mut tbuf) {
+                if let TunnResult::WriteToNetwork(p) = g.tunn.update_timers(&mut enc_buf) {
                     out.push(p.to_vec());
                 }
-                out.extend(poll_and_collect(g, start));
+                out.extend(poll_and_collect(g, start, &mut enc_buf));
                 out
             }
 
             // ── 被叫醒: 应用刚写了数据, 立刻发, 别等 tick ──
             _ = wake.notified() => {
                 let mut g = lock_inner(&inner);
-                poll_and_collect(&mut g, start)
+                poll_and_collect(&mut g, start, &mut enc_buf)
+            }
+
+            // ── 网络变更: 干净退出 pump, 由 AliveDrop 标记已死触发调用方懒重建 ──
+            r = net_changed.changed(), if net_watch => {
+                if r.is_err() {
+                    // 通道已关 (sender 全部 drop): 禁用本分支, 避免 changed() 每轮立即
+                    // 返回 Err 造成忙循环。
+                    net_watch = false;
+                    continue;
+                }
+                tracing::info!("[WG] network path changed, pump exiting for lazy reconnect");
+                return;
             }
         };
 
         for p in out {
+            // 单个瞬时发送失败 (对端瞬时不可达等) 不拆剩余包 —— 尤其不能因此
+            // 丢掉排队在后的握手/keepalive 包, 否则隧道会卡在握手中途。
             if udp.send(&p).await.is_err() {
-                break;
+                continue;
             }
         }
     }
@@ -537,6 +616,37 @@ mod tests {
         assert_eq!(bind_addr_for("0.0.0.0:0".parse().unwrap()), "0.0.0.0:0");
         assert_eq!(bind_addr_for("[2001:db8::1]:51820".parse().unwrap()), "[::]:0");
         assert_eq!(bind_addr_for("[::]:0".parse().unwrap()), "[::]:0");
+    }
+
+    /// alloc_port 必须跳过被存活 socket 占用的端口: smoltcp 按 (本地端口, 对端) 派发,
+    /// 同端口且同目标的两个 socket 会造成数据被送进另一条连接。
+    #[tokio::test]
+    async fn alloc_port_skips_occupied_ports() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let t = Arc::new(
+            WgTunnel::connect(&cfg_to(peer.local_addr().unwrap().to_string(), 1420))
+                .await
+                .unwrap(),
+        );
+        // 占一个 UDP 端口, 记下它
+        let s = crate::proxy::wg::socket::WgUdpSocket::bind(t.clone()).unwrap();
+        let used = {
+            let g = lock_inner(&t.inner);
+            let mut ports = Vec::new();
+            for (_, sock) in g.sockets.iter() {
+                if let Some(u) = udp::Socket::downcast(sock) {
+                    ports.push(u.endpoint().port);
+                }
+            }
+            assert_eq!(ports.len(), 1);
+            ports[0]
+        };
+        // 把游标拨到正好指向被占用的端口, 下一次分配必须跳过它
+        t.next_port
+            .store((used - 1024) as u32, std::sync::atomic::Ordering::SeqCst);
+        let p = t.alloc_port();
+        assert_ne!(p, used, "alloc_port 不得返回被存活 socket 占用的端口");
+        drop(s);
     }
 
     /// 暂时性 recv 错误 (peer 重启的 ICMP 不可达等) 不得拆隧道; 真正致命的 (EBADF 等) 必须。

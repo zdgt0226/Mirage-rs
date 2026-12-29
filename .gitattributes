@@ -1,0 +1,8 @@
+# Internal / agent working artifacts — excluded from `git archive` exports.
+# Tracked in-repo for history, but never shipped in source archives.
+brain/ export-ignore
+.claude/ export-ignore
+.gemini/ export-ignore
+EVIDENCE-*.md export-ignore
+SPEC-*.md export-ignore
+docs/*real-machine-verification*.md export-ignore

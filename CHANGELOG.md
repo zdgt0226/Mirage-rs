@@ -1,5 +1,32 @@
 # Changelog - Mirage-rs
 
+## [Unreleased]
+
+- **无协议断代**, 与 v0.17.x 及更早版本两端互通 (实机远端 Linux VPS 隔离部署与公网 TCP/UDP/QUIC/抗探测 10/10 E2E 验证通过)。
+
+### security,fix: 深度审计 P0–P2 修复与实机握手对齐 (2026-12-30)
+
+- **抗探测与伪装握手 (P0-01 / P0-02 / P0-03)**:
+  - `mirage_server/handshake.rs`: 认证前限流槽 (`UNAUTH_CONNS` / `IpSlotGuard`) 提前至 `UNAUTH_RATE_PACE` 休眠前获取; 拆包/畸形 `record_len=0`/截断 `0x16` 探针不泄假 ServerHello 且无死锁。
+  - `crypto/handshake_cache.rs`: 抽干伪装站完整多条 `0x17` 加密记录并**合并为单条 `0x17` 记录** (封顶 16384B, 既保留真实证书链尺寸, 又消除实机暴露的多 `0x17` 残留字节破坏 `TIME_SYNC` 首帧解密问题, 100% 兼容新旧客户端); 合成 fallback 绝不入池; 模板选择按客户端预发 `key_share (0x0033)` 曲线匹配; 修正 ServerHello `X25519MLKEM768 (0x11ec)` 密钥份额长度 `1120B` (`1088B ct + 32B X25519`) 与刷新逻辑。
+  - `crypto/tls_parse.rs`: 新建统一无 panic (`checked_add` + `.get()`) 的 TLS 记录 / ClientHello / ServerHello / 扩展解析器并补 2,400 组确定性对抗模糊测试, 替换 `handshake_cache.rs`、`tls_raw.rs`、`mirage_server/handshake.rs` 三处手写偏移。
+- **协议、密钥与数据面加固**:
+  - `proxy/pool.rs` / `proxy/probe.rs` / `mirage_server/handshake.rs`: 抽出共享原语 `perform_fake_tls_handshake` 消除 `probe.rs` 握手分叉, `probe_mirage` 及全部 4 处调用方 (`mirage test` / `import --test` / `config` / `mirage-apple`) 完整透传 `pfs` 与 `server_key`。
+  - **移动网 `TIME_SYNC` / `CIPHER_ACK` / tail 超时调优**: 客户端加密控制帧等待超时从 v0.4 遗留 `3s` 调至 `8~12s` 每连接抖动 (基准 `10s`, 消除固定超时指纹并覆盖 3 次 TCP RTO + 基站切换抖动); `probe` `auth_wait` 对齐 `10s`; 服务端认证后 `consume_fake_client_tail` 由 `5s` 放宽至 `8s` (杜绝客户端先于服务端放弃的倒挂)。
+  - `proxy/mod.rs`: 抽出单层展平 `write_timeout` / `lock_write_timeout` 与 `#[must_use] IdleOutcome` / `idle_read_timeout` 组合子, 收拢 `tcp_relay`、`mirage_server/udp_relay`、`udp_relay`、`transparent_udp` 重复超时逻辑, 修复此前嵌套 `Result` 吞写错与 `Err(Elapsed) => continue` 问题。
+  - `proxy/shadowsocks.rs` / `proxy/quic.rs`: 敏感密钥缓冲改用 `zeroize` / volatile 清零; 修复 `SsWriter::into_inner` 缓冲泄露与原子重放登记; `quic` 缓冲配置限幅 `1..=256MB` 并清零 PEM。
+  - `proxy/udp_relay.rs` / `proxy/transparent_udp.rs` / `proxy/wg/`: SOCKS5 UDP ASSOCIATE 绑定收敛回环 (`127.0.0.1`); 修复 Fake-IP 经 Mirage UDP 转发域名泄露与回包改写; 修复 `DnsHijackPermit` 零计数键泄漏; 加固 WireGuard DNS 标签边界与锁序。
+- **DNS、eBPF、WebUI 与配置/热重载**:
+  - `dns/fake_ip.rs` / `dns/server.rs`: `/8` 128 MiB 稠密时间戳数组改为 `ip_to_domain` 内稀疏 `(String, AtomicU64)`; 拒控制字符并守卫 `0.0.0.0` 哨兵; 全死出站组返回 `SERVFAIL`。
+  - `ebpf-src/{dns_xdp,tc_divert}.c` / `src/ebpf/mod.rs`: C 侧 SipHash ASCII 转小写、去 `#pragma unroll` (`dns_xdp.elf` 由 26,819 压降至 **1,371** 条 BPF 指令, `tc_divert.elf` 429 条)、非零 `DnsSeed` 校验与静态边界检查。
+  - `api/` / `config.rs` / `config_watcher.rs` / `crates/mirage-apple`: WebUI Cookie 认证 (`303` + `HttpOnly; SameSite=Strict` + `Referrer-Policy: no-referrer`)、`trusted_proxies` XFF 防伪造限流、热重载非法配置 `fail-closed` 保留旧状态、`mirage_tun_helper` 权限与并发收口。
+- **工程化、测试与运维门禁 (P0 / P1 / P2)**:
+  - 新增离线全链路 E2E `tests/test_multi_enc_pfs_padding_e2e.rs` (多记录 `0x17` Mock 伪装站 + `pfs=true` + `tls_padding=true` + TCP/UDP); `scripts/interop-prev-release.sh` 新增 Phase 2 跨版本 `pfs + tls_padding + SOCKS5 UDP` 校验。
+  - 新增独立 eBPF 指令数回归相对门禁 `scripts/check-ebpf-insns.sh` + `scripts/ebpf-insns-baseline.txt` (已接入 `build.yml` 与 `ci-local.sh`); `scripts/ci-local.sh` 补齐端点门禁、`clippy`、`quic`、`install_ui_test` 与 `mirage-apple`。
+  - `time_sync.rs` / `handshake_cache.rs` / `hello_auth.rs`: 补齐 `TimeOffsetStore` / `HostCacheRegistry` / 显式时钟校验等最小可注入测试接缝。
+  - `install.sh` + `tests/install_ui_test.sh`: 新增安装/更新前磁盘剩余空间检查 (`<64MB` 拦截, `<256MB` 告警) 与 systemd `journald` `SystemMaxUse=200M` 建议 (84/84 PASS); `.github/workflows/release.yml` 新增 ELF 硬化门禁 (musl 无 `PT_INTERP` + 64 位 PIE / Full RELRO / NX)。
+  - 新增设计评审草案: `docs/design-p2-inchannel-capabilities.md` (P2-7 加密信道内能力协商) 与 `docs/design-quic-p1-fingerprint.md` (N1 QUIC P1 指纹仿真)。
+
 ## [v0.17.13] - 全局深度审计安全/协议/双栈/eBPF 加固 (2026-12-27)
 
 - **无协议断代**, 与 v0.17.x 及更早版本两端互通。

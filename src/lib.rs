@@ -389,6 +389,8 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
     let mut stats_persist_path: Option<String> = None;
     #[cfg(feature = "gui")]
     let mut gui_cors_origins: Vec<String> = Vec::new();
+    #[cfg(feature = "gui")]
+    let mut gui_trusted_proxies: Vec<String> = Vec::new();
 
     if let Ok(content) = std::fs::read_to_string(config_path) {
         if let Ok(config) = serde_json::from_str::<crate::config::Config>(&content) {
@@ -432,6 +434,7 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
                 #[cfg(feature = "gui")]
                 {
                     gui_cors_origins = gui.cors_origins;
+                    gui_trusted_proxies = gui.trusted_proxies;
                 }
             }
             // 统计持久化: 启动即加载 (在流量累积前), 再挂 60s 周期落盘任务。退出落盘见 shutdown。
@@ -479,6 +482,28 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
         }
     }
 
+    // 热重载钩子 (P1-16):
+    // 1. fake-ip 排除名单随 advanced_dns.fakeip.exclude 更新 (mapper 内原子换新, 不阻塞并发查询)。
+    //    新配置未启用 fakeip 时保持现名单不动 (mapper 无法在运行时拆除)。
+    if let Some(fm) = &fake_ip_mapper {
+        let fm = fm.clone();
+        watcher.set_reload_hook(move |st| {
+            if let Some(rs) = st
+                .advanced_dns
+                .as_ref()
+                .and_then(|adv| adv.fakeip.as_ref())
+                .filter(|f| f.enabled)
+                .map(|f| &f.exclude)
+            {
+                fm.update_exclude(rs);
+            }
+        });
+    }
+    // 2. 清空所有 DNS forwarder 缓存: 防热重载后旧上游/旧规则的陈旧答案继续存活。
+    watcher.set_reload_hook(|_st| {
+        crate::dns::server::clear_all_dns_caches();
+    });
+
 
     if gui_enabled {
         // WebUI 走 `gui` 编译特性 (默认开)。headless/纯服务端可 `--no-default-features` 剔掉整个
@@ -492,8 +517,19 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
             let cfg_path = config_path.to_string();
             let token = gui_token.clone();
             let cors_origins = gui_cors_origins.clone();
+            // 可信反向代理 (P1-03): 仅直连源 IP 落在这些网段内时才采信 X-Forwarded-For /
+            // X-Forwarded-Proto (见 api::auth_mw / api::request_is_https)。非法项在 config
+            // check (semantic_issues) 阶段已被拦; 这里逐项防御性跳过并 WARN (fail-closed:
+            // 解析失败 = 不信任该段, 对应 header 被忽略)。
+            let mut trusted_proxies: Vec<ipnet::IpNet> = Vec::new();
+            for s in &gui_trusted_proxies {
+                match crate::router::parse_ip_nets(std::slice::from_ref(s)) {
+                    Ok(mut nets) => trusted_proxies.append(&mut nets),
+                    Err(bad) => tracing::warn!("gui.trusted_proxies: `{bad}` is not a valid IP/CIDR; ignored"),
+                }
+            }
             tokio::spawn(async move {
-                crate::api::start_server(&listen, gui_state, ebp, xdp, cfg_path, token, is_server, cors_origins).await;
+                crate::api::start_server(&listen, gui_state, ebp, xdp, cfg_path, token, is_server, cors_origins, trusted_proxies).await;
             });
         }
         #[cfg(not(feature = "gui"))]
@@ -635,11 +671,12 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
                 quic_erasure_cc,
                 quic_obfs,
                 quic_key_path,
+                quic_cert_path,
                 allow_local_targets,
                 ..
             } => {
                 #[cfg(not(feature = "quic"))]
-                let _ = (&quic_window_mb, &quic_erasure_cc, &quic_obfs, &quic_key_path); // 仅 quic 特性下使用
+                let _ = (&quic_window_mb, &quic_erasure_cc, &quic_obfs, &quic_key_path, &quic_cert_path); // 仅 quic 特性下使用
                 let listen_addr = crate::net_util::join_host_port(&listen, port);
                 let cam_host = camouflage_host.unwrap_or_else(|| "www.apple.com".to_string());
                 // 凭据快照: [0]=("default", 主密码), 其余=多用户 users。按 tag 注册到全局表, 支持热重载原子替换。
@@ -675,6 +712,7 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
                                 crate::proxy::quic::QuicCc::from_config(quic_erasure_cc.unwrap_or(true), brutal_bps),
                                 quic_obfs.clone(),
                                 quic_key_path.as_deref(),
+                                quic_cert_path.as_deref(),
                                 allow_local_targets,
                                 Some(tag.clone()),
                             ).await;
@@ -787,7 +825,7 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
                         let (fk_net, fk_prefix) = fake_ip_mapper.as_ref()
                             .map(|fm| (fm.network(), fm.prefix_len()))
                             .unwrap_or((std::net::Ipv4Addr::UNSPECIFIED, 0));
-                        match crate::ebpf::TcDivertEngine::init(port, mtu, fk_net, fk_prefix) {
+                        match crate::ebpf::TcDivertEngine::init(port, mtu, fk_net, fk_prefix, dns_hijack) {
                             Ok(engine) => {
                                 let engine = std::sync::Arc::new(engine);
                                 let cidrs = watcher.state.load().direct_v4_cidrs();

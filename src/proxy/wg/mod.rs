@@ -45,7 +45,7 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 ///
 /// 密钥都是标准 WireGuard 的 **base64 编码的 32 字节 x25519 密钥** (与 `wg genkey` / `wg pubkey`
 /// 输出一致), **不是**任意密码 —— 填错会连不上。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WgConfig {
     /// 本端私钥 (`wg genkey` 生成的 base64)。
     pub private_key: [u8; 32],
@@ -67,6 +67,37 @@ pub struct WgConfig {
     /// 意味着 ①查询本身不经隧道, ②拿到的是本机所在地区的解析结果 (CDN/流媒体会因此
     /// 把 WG 出口白配)。不配 = 保持本机解析, 不强加一次额外往返。
     pub dns: Option<std::net::IpAddr>,
+}
+
+/// 密钥材料不得泄进日志/panic 消息: `private_key`/`preshared_key` 在 Debug 里一律脱敏,
+/// 其余字段照常展示 (公钥不敏感, 排障时反而需要对照服务端)。
+impl std::fmt::Debug for WgConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgConfig")
+            .field("private_key", &"<redacted>")
+            .field("peer_public_key", &hex::encode(self.peer_public_key))
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("address", &self.address)
+            .field("mtu", &self.mtu)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .field("dns", &self.dns)
+            .finish()
+    }
+}
+
+impl Drop for WgConfig {
+    fn drop(&mut self) {
+        // 密钥材料随配置销毁做易失性清零: 防止私钥/PSK 在配置被丢弃后仍 linger 在进程
+        // 内存里。普通 `= 0` 可能被编译器当死存储优化掉, 故用 write_volatile 的 zeroize_bytes。
+        crate::crypto::aead::zeroize_bytes(&mut self.private_key);
+        if let Some(psk) = self.preshared_key.as_mut() {
+            crate::crypto::aead::zeroize_bytes(psk);
+        }
+    }
 }
 
 /// 解码一个标准 WireGuard base64 密钥为 32 字节。
@@ -246,6 +277,36 @@ mod tests {
             let dec = decode_wg_key(&b64, "test_priv").unwrap();
             assert_eq!(dec, priv_k);
         }
+    }
+
+    /// Debug 不得泄露私钥/预共享密钥 (它们常进日志与 panic 消息); 非敏感字段仍需可见。
+    #[test]
+    fn debug_redacts_key_material() {
+        let cfg = WgConfig {
+            private_key: [0xAAu8; 32],
+            peer_public_key: [0xBBu8; 32],
+            preshared_key: Some([0xCCu8; 32]),
+            endpoint: "192.0.2.1:51820".into(),
+            address: "10.0.0.2".parse().unwrap(),
+            mtu: 1420,
+            persistent_keepalive: Some(25),
+            dns: Some("10.0.0.1".parse().unwrap()),
+        };
+        let s = format!("{cfg:?}");
+        // 私钥/PSK 无论以何种进制出现都不得泄露
+        for secret in [0xAAu8, 0xCC] {
+            let hexed = hex::encode([secret; 32]);
+            let decimal = format!("{secret}, {secret}");
+            assert!(!s.contains(&hexed), "密钥不得以 hex 出现在 Debug: {s}");
+            assert!(!s.contains(&decimal), "密钥不得以十进制出现在 Debug: {s}");
+        }
+        // 非敏感字段照常可见, 公钥不敏感应展示
+        assert!(s.contains("192.0.2.1:51820"), "endpoint 应可见: {s}");
+        assert!(s.contains("<redacted>"), "脱敏标记应可见: {s}");
+        assert!(
+            s.contains(&hex::encode([0xBBu8; 32])),
+            "公钥不敏感, 应展示以便与服务端对照: {s}"
+        );
     }
 
     /// 阶段1 里程碑: 用配置构造 Tunn, 驱动它产出**第一个握手包**, 验证它是合法的

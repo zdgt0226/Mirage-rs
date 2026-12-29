@@ -103,6 +103,7 @@ pub fn test_node_uri(rt: &tokio::runtime::Runtime, uri: &str, timeout_ms: u64) -
         parsed.port,
         &parsed.password,
         &parsed.sni,
+        parsed.pfs.unwrap_or(false),
         timeout_secs,
         None,
     ));

@@ -24,6 +24,8 @@ pub use server_router::{
 // 供隧道 DNS 目标头回归测试直接调服务端真解析 (dns::server 测试用)。
 #[cfg(test)]
 pub(crate) use control::parse_tcp_target;
+#[cfg(test)]
+pub(crate) use handshake::FAKE_CLIENT_TAIL_TIMEOUT;
 
 // 服务端 ClientHello 计时/判定参数 (`tuning.client_hello_guard`): 由 startup 设置。
 pub use handshake::{client_hello_guard_params, set_client_hello_guard};
@@ -133,13 +135,17 @@ use tracing::{debug, error, info, warn};
 
 pub use std::sync::atomic::AtomicBool;
 
-/// 凭据条目: 携带吊销令牌。改口令或删用户时, 旧条目的 `revoked` 置为 true,
+/// 凭据条目: 携带吊销令牌与**每凭据**重放缓存。改口令或删用户时, 旧条目的 `revoked` 置为 true,
 /// 促使已建立的会话在下次数据块转发或状态检查时立即断开。
+///
+/// 审计 P1-02: `replay_cache` 直接绑定在凭据上 (而非按口令查全局表), 用户删除/口令轮换
+/// 时缓存随 ArcSwap 快照一并释放, 不再永久泄漏在全局 `REPLAY_CACHES` 里。
 #[derive(Clone)]
 pub struct CredEntry {
     pub name: String,
     pub password: String,
     pub revoked: Arc<AtomicBool>,
+    pub replay_cache: Arc<crate::crypto::hello_auth::TokenReplayCache>,
 }
 
 // 手写 Debug: 口令绝不能经 {:?} 进日志。
@@ -159,6 +165,7 @@ impl CredEntry {
             name: name.into(),
             password: password.into(),
             revoked: Arc::new(AtomicBool::new(false)),
+            replay_cache: Arc::new(crate::crypto::hello_auth::TokenReplayCache::new()),
         }
     }
 }
@@ -239,8 +246,12 @@ pub fn build_creds(password: &str, users: &[crate::config::MirageUser]) -> Vec<C
     v
 }
 
-/// 内部辅助: 比对新旧快照。同名同口令条目复用旧条目的 revoked 状态 Arc,
+/// 内部辅助: 比对新旧快照。同名同口令条目复用旧条目的 revoked 状态 Arc 与重放缓存 Arc,
 /// 旧快照中在新快照中不存在的条目置 revoked = true, 原地替换快照指针。
+///
+/// 审计 P1-02 (CRITICAL): 未变更条目必须继承 `old.replay_cache` (与 `old.revoked` 同理),
+/// 否则热重载其它用户时会把活跃用户的重放保护清空 (已见 token 可被重放)。
+/// 被删除条目的缓存则随旧快照释放 (ArcSwap store 后无引用即回收)。
 fn reconcile_and_swap_creds(target: &CredsSnapshot, mut new_creds: Vec<CredEntry>) {
     let old_snapshot = target.load_full();
     for new_entry in &mut new_creds {
@@ -249,6 +260,7 @@ fn reconcile_and_swap_creds(target: &CredsSnapshot, mut new_creds: Vec<CredEntry
             .find(|o| o.name == new_entry.name && o.password == new_entry.password)
         {
             new_entry.revoked = old.revoked.clone();
+            new_entry.replay_cache = old.replay_cache.clone();
         }
     }
     for old in old_snapshot.iter() {
@@ -858,6 +870,7 @@ pub async fn start_quic_server(
     quic_cc: crate::proxy::quic::QuicCc,
     quic_obfs: Option<String>,
     quic_key_path: Option<&str>,
+    quic_cert_path: Option<&str>,
     allow_local_targets: bool,
     inbound_tag: Option<String>,
 ) {
@@ -869,7 +882,7 @@ pub async fn start_quic_server(
             return;
         }
     };
-    let endpoint = match crate::proxy::quic::server_endpoint(addr, quic_window_mb, quic_cc, quic_obfs.as_deref(), quic_key_path) {
+    let endpoint = match crate::proxy::quic::server_endpoint(addr, quic_window_mb, quic_cc, quic_obfs.as_deref(), quic_key_path, quic_cert_path) {
         Ok(ep) => ep,
         Err(e) => {
             error!("Mirage QUIC Server: failed to bind {}: {:#}", listen_addr, e);
@@ -1094,11 +1107,13 @@ async fn authenticate_quic_stream_token(
     }
     let creds_snapshot = creds.load_full();
     let (user, cred_revoked) = match creds_snapshot.iter().position(|entry| {
-        crate::crypto::hello_auth::verify_session_token(
+        // 审计 P1-02: 用凭据绑定的重放缓存 (随快照释放), 不再查全局表。
+        crate::crypto::hello_auth::verify_session_token_with_cache(
             &entry.password,
             &token,
             crate::crypto::hello_auth::QUIC_LEAN_BIND,
             tol,
+            &entry.replay_cache,
         )
     }) {
         Some(idx) => (
@@ -1649,6 +1664,50 @@ mod quic_limiter_tests {
     }
 
     #[test]
+    fn test_reconcile_preserves_replay_cache_for_unchanged_and_releases_removed() {
+        // 串行: config_watcher 的 apply_user_config 测试会吊销注册表中"不在其配置里"的所有 tag。
+        let _creds_serial = crate::proxy::user_limits::REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = format!("test_p1_02_replay_{}", fastrand::u64(..));
+        let c = register_creds(&tag, vec![
+            CredEntry::new("default", "pw_main"),
+            CredEntry::new("alice", "pw_alice"),
+        ]);
+
+        // 本地持有 alice 的 replay_cache Arc: 此时引用数 = 2 (注册表快照 + 本地克隆)。
+        let alice_cache = { let s = c.load_full(); s[1].replay_cache.clone() };
+        assert_eq!(Arc::strong_count(&alice_cache), 2);
+
+        // (a) 热重载但 alice (name, password) 未变 → 必须继承旧 replay_cache Arc
+        //     (CRITICAL: 否则热重载其它用户会清空活跃用户的重放保护)。
+        assert!(reload_creds(&tag, vec![
+            CredEntry::new("default", "pw_main"),
+            CredEntry::new("alice", "pw_alice"),
+        ]));
+        let snap2 = c.load_full();
+        assert!(
+            Arc::ptr_eq(&alice_cache, &snap2[1].replay_cache),
+            "未变更凭据必须继承旧条目的 replay_cache (防重放保护被热重载清空)"
+        );
+        drop(snap2); // 释放本地快照句柄, 后续引用数只反映注册表 + 本地克隆
+        // 旧快照已释放、新快照继承同一 Arc → 引用数仍为 2 (注册表快照 + 本地克隆)。
+        assert_eq!(Arc::strong_count(&alice_cache), 2);
+
+        // (b) 删除 alice → 其 replay_cache 随快照释放 (仅剩本地克隆)。
+        assert!(reload_creds(&tag, vec![
+            CredEntry::new("default", "pw_main"),
+        ]));
+        assert!(
+            !c.load_full().iter().any(|e| e.name == "alice"),
+            "alice 应已从快照移除"
+        );
+        assert_eq!(
+            Arc::strong_count(&alice_cache),
+            1,
+            "被删用户的 replay_cache 应随 ArcSwap 快照释放, 不再泄漏"
+        );
+    }
+
+    #[test]
     fn test_reload_creds_main_password_change_revokes_old_default() {
         // 串行: config_watcher 的 apply_user_config 测试会吊销注册表中"不在其配置里"的所有 tag。
         let _creds_serial = crate::proxy::user_limits::REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1953,6 +2012,7 @@ mod quic_gate_tests {
                 QuicCc::Stock,
                 None,
                 Some(&key_str),
+                None, // quic_cert_path: 用默认自签证书
                 allow_local_targets,
                 None,
             )

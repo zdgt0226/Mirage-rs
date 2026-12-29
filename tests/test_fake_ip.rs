@@ -54,9 +54,11 @@ fn test_cidr_prefix_too_large_rejected() {
 
 #[test]
 fn test_cidr_prefix_zero_handled() {
-    // prefix = 0 means "match everything" — must not overflow `!0u32 << 32`
+    // prefix < 8 现在构造即拒 (fake-ip 段须是有意义子网, 且每槽位 LRU 时间戳表在 /0-
+    // /7 下会爆炸)。本回归的重点不变: "0.0.0.0/0" 不得触发 `!0u32 << 32` 溢出 panic,
+    // 而是干净 Err。
     let result = FakeIpMapper::new("0.0.0.0/0");
-    assert!(result.is_ok(), "prefix = 0 must not panic");
+    assert!(result.is_err(), "prefix = 0 应被拒 (且绝不 panic/溢出)");
 }
 
 #[test]

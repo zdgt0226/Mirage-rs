@@ -1574,7 +1574,7 @@ pub async fn run_interactive_session<R: BufRead, W: Write, E: CommandExecutor>(
                     ) {
                         Ok(_) => {
                             writeln!(writer, "✓ 节点 `{tag}` 已添加。").map_err(|e| e.to_string())?;
-                            (Some((tag, server, port, final_pwd, final_cam, final_trans.to_string())), true)
+                            (Some((tag, server, port, final_pwd, final_cam, final_trans.to_string(), pfs)), true)
                         }
                         Err(e) => {
                             writeln!(writer, "✗ 添加失败: {e}").map_err(|e| e.to_string())?;
@@ -1592,7 +1592,7 @@ pub async fn run_interactive_session<R: BufRead, W: Write, E: CommandExecutor>(
                             writeln!(writer, "✓ 节点 `{tag}` 已添加。").map_err(|e| e.to_string())?;
                             let parsed = mirage_rs::node_uri::NodeUri::parse(&uri).ok();
                             if let Some(n) = parsed {
-                                (Some((tag, n.host, n.port, n.password, n.sni, "tcp".to_string())), true)
+                                (Some((tag, n.host, n.port, n.password, n.sni, "tcp".to_string(), n.pfs.unwrap_or(false))), true)
                             } else {
                                 (None, false)
                             }
@@ -1615,11 +1615,11 @@ pub async fn run_interactive_session<R: BufRead, W: Write, E: CommandExecutor>(
                 }
 
                 if need_probe {
-                    if let Some((tag, host, port, pwd, sni, trans)) = new_tag {
+                    if let Some((tag, host, port, pwd, sni, trans, pfs)) = new_tag {
                         if trans == "tcp" && prompt_yes_no(reader, writer, &format!("是否立即测活节点 `{tag}`？"), false) {
                             write!(writer, "正在测试节点连接性 ... ").map_err(|e| e.to_string())?;
                             let _ = writer.flush();
-                            match mirage_rs::proxy::probe::probe_mirage(&host, port, &pwd, &sni, 5, None).await {
+                            match mirage_rs::proxy::probe::probe_mirage(&host, port, &pwd, &sni, pfs, 5, None).await {
                                 mirage_rs::proxy::probe::ProbeOutcome::Ok { handshake_ms, .. } => {
                                     writeln!(writer, "✓ 可用 (握手+认证成功: {handshake_ms}ms)").map_err(|e| e.to_string())?;
                                 }

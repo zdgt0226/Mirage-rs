@@ -1,5 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -25,6 +25,9 @@ const DNS_UDP_BUF: usize = 4096;
 // DNS 入站并发查询封顶: 每查询 spawn 一个任务且向上游多发+重传, 无封顶时 LAN 洪水/伪源可
 // 无界 spawn + 放大上游流量。满了丢本查询 (客户端会重试)。
 const DNS_MAX_CONCURRENT: usize = 256;
+/// 单一来源 IP 的并发 DNS 查询封顶 (与全局 [`DNS_MAX_CONCURRENT`] 并存, P1-12):
+/// 防单 IP 用海量并发占满全局名额, 饿死其他客户端。
+const DNS_MAX_PER_IP: usize = 64;
 /// 直连上游单飞 key: `(域名, qtype, DO, CD, size, 上游集合指纹)`。
 type FlightKey = (String, u16, bool, bool, u32, u64);
 
@@ -50,36 +53,67 @@ fn warn_sampled(counter: &std::sync::atomic::AtomicU64, msg: impl FnOnce(u64) ->
 static DNS_INFLIGHT: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(DNS_MAX_CONCURRENT));
 
+/// 提取问题段域名。**严格模式** (P1-12): 压缩指针 (`n & 0xC0 != 0`)、label 截断、
+/// 缺失根终结符 `0x00` 一律返回 None —— 绝不返回"看似域名"的截断前缀 (旧行为遇异常
+/// `break` 后返回已收集前缀, 该前缀会进缓存/单飞 key, 给跨查询投毒可乘之机)。
 fn extract_domain(data: &[u8]) -> Option<String> {
     if data.len() < 12 {
         return None;
     }
     let mut offset = 12;
     let mut labels = Vec::new();
-    while offset < data.len() {
-        let n = data[offset] as usize;
+    loop {
+        let n = *data.get(offset)?;
         offset += 1;
+        if n == 0 {
+            break; // 根终结符: 问题名完整
+        }
+        if n & 0xC0 != 0 {
+            return None; // 压缩指针不得出现在查询问题段
+        }
+        let end = offset.checked_add(n as usize)?;
+        if end > data.len() {
+            return None; // label 被截断
+        }
+        let label = std::str::from_utf8(&data[offset..end]).ok()?;
+        if label.chars().any(|c| c.is_control()) {
+            return None; // 拒绝含控制字符 (\r \n \0 等) 的畸形 label
+        }
+        labels.push(label.to_lowercase());
+        offset = end;
+    }
+    if labels.is_empty() {
+        None // 仅根 (空名) 不是有效查询
+    } else {
+        Some(labels.join("."))
+    }
+}
+
+/// **查询**问题段的严格结束位置: QDCOUNT 必须为 1、无压缩指针、无截断、有根终结符,
+/// 且 QTYPE+QCLASS 完整。畸形一律 None (与 [`extract_domain`] 同属 P1-12 严格校验)。
+fn question_end_strict(data: &[u8]) -> Option<usize> {
+    if data.len() < 12 || u16::from_be_bytes([data[4], data[5]]) != 1 {
+        return None;
+    }
+    let mut pos = 12;
+    loop {
+        let n = *data.get(pos)?;
+        pos += 1;
         if n == 0 {
             break;
         }
         if n & 0xC0 != 0 {
-            break; // pointer compression not expected in question
-        }
-        if offset + n > data.len() {
-            break;
-        }
-        if let Ok(label) = std::str::from_utf8(&data[offset..offset + n]) {
-            labels.push(label.to_lowercase());
-        } else {
             return None;
         }
-        offset += n;
+        pos = pos.checked_add(n as usize)?;
+        if pos > data.len() {
+            return None;
+        }
     }
-    if labels.is_empty() {
-        None
-    } else {
-        Some(labels.join("."))
+    if pos + 4 > data.len() {
+        return None; // QTYPE + QCLASS 被截断
     }
+    Some(pos + 4)
 }
 
 fn question_end(data: &[u8]) -> usize {
@@ -155,8 +189,10 @@ pub struct AutoClassify {
     ttl: std::time::Duration,
     cn_cidrs: Vec<ipnet::IpNet>,
     foreign: std::sync::Mutex<ForeignCache>,
-    /// 学习为"应走 cn 解析"的域名 (带 TTL)。remote 选路查出首个 A 属 CN → 学此表, 后续该域名
-    /// 改用 cn 解析 (case ②: 境外解析出国内域名 → 降级 cn, 免隧道 + 就近)。与 foreign 对称。
+    /// 学习为"应走 cn 解析"的域名 (带 TTL)。**P0-08 后禁用**: 显式 `server: remote`
+    /// 规则不受 cn_learned 降级影响, 解析结果也不回填它 —— 保留数据结构与单测,
+    /// 生产路径已无写入/消费方。
+    #[allow(dead_code)]
     cn_learned: std::sync::Mutex<ForeignCache>,
     /// 国内判 CN 时后台隧道交叉校验 (非阻塞, 污染则标记海外供下次)。
     verify_async: bool,
@@ -251,6 +287,8 @@ impl AutoClassify {
     }
 
     /// 域名是否已学习为"应走 cn 解析"且未过 TTL (过期顺手清)。与 is_foreign_cached 对称。
+    /// P0-08 后生产路径无消费方 (显式 remote 规则不受 cn_learned 降级), 仅单测覆盖。
+    #[allow(dead_code)]
     fn is_cn_learned(&self, domain: &str) -> bool {
         let mut g = self.cn_learned.lock().unwrap_or_else(|e| e.into_inner());
         match g.map.get(domain) {
@@ -263,7 +301,9 @@ impl AutoClassify {
         }
     }
 
-    /// 学习标记域名走 cn 解析 (带 TTL, 软上限同 foreign)。remote 选路查出 CN IP 时调。
+    /// 学习标记域名走 cn 解析 (带 TTL, 软上限同 foreign)。**P0-08 后禁用**: 显式 remote
+    /// 规则结果不再回填此表, 仅单测覆盖。
+    #[allow(dead_code)]
     fn mark_cn_learned(&self, domain: &str) {
         let now = std::time::Instant::now();
         let mut g = self.cn_learned.lock().unwrap_or_else(|e| e.into_inner());
@@ -285,8 +325,8 @@ fn make_nxdomain(query: &[u8]) -> Vec<u8> {
     }
     let end = question_end(query);
     let mut header = query[..12].to_vec();
-    header[2] |= 0x80; // QR=1
-    header[3] = (header[3] & 0xF0) | 0x03; // RCODE=NXDOMAIN
+    header[2] = (header[2] & 0xF8) | 0x80; // QR=1, 清 AA/TC (合成响应非权威、未截断)
+    header[3] = 0x80 | 0x03; // RA=1, RCODE=NXDOMAIN
     header[6] = 0;
     header[7] = 0; // ANCOUNT
     header[8] = 0;
@@ -299,15 +339,42 @@ fn make_nxdomain(query: &[u8]) -> Vec<u8> {
     result
 }
 
+/// 合成 SERVFAIL (RCODE=2): 上游不可达/隧道失败/规则 fail-closed 时返回。与 NXDOMAIN
+/// (域名不存在, 仅 Block 出站使用) 语义严格区分 —— SERVFAIL 客户端会重试或换路径,
+/// NXDOMAIN 会被按"不存在"负缓存。合成响应置 RA=1、清 AA/TC。
+fn make_servfail(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    let end = question_end(query);
+    let mut header = query[..12].to_vec();
+    header[2] = (header[2] & 0xF8) | 0x80; // QR=1, 清 AA/TC
+    header[3] = 0x80 | 0x02; // RA=1, RCODE=SERVFAIL
+    header[6] = 0;
+    header[7] = 0; // ANCOUNT
+    header[8] = 0;
+    header[9] = 0; // NSCOUNT
+    header[10] = 0;
+    header[11] = 0; // ARCOUNT
+    let mut result = header;
+    result.extend_from_slice(&query[12..end]);
+    Some(result)
+}
+
 /// 隧道目标头: [2B len][host:port 字符串]。必须与服务端 control.rs TCP 分派 / outbound.rs::connect
 /// 解析一致。历史上此处曾发 SOCKS5 ATYP 头, 服务端把 ATYP 首字节当 target_len 高位 →
 /// first_chunk too short 丢弃 → 隧道 DNS 全静默失败 (无测试覆盖)。本 helper + 单测锁死格式。
-fn tunnel_target_header(host: &str, port: u16) -> Vec<u8> {
-    let target = format!("{host}:{port}");
+/// IPv6 字面量必须经 [`crate::net_util::join_host_port`] 加方括号 (P1-12: 裸 `::1:53`
+/// 有歧义, 服务端解析失败); target 超 u16::MAX 会静默截断长度字段 → 拒绝。
+fn tunnel_target_header(host: &str, port: u16) -> Option<Vec<u8>> {
+    let target = crate::net_util::join_host_port(host, port);
+    if target.len() > u16::MAX as usize {
+        return None;
+    }
     let mut buf = Vec::with_capacity(2 + target.len());
     buf.extend_from_slice(&(target.len() as u16).to_be_bytes());
     buf.extend_from_slice(target.as_bytes());
-    buf
+    Some(buf)
 }
 
 /// 隧道 DNS 响应重组状态: 从累积字节按 TCP-DNS 帧 `[2B len][报文体]` 判定。抽成纯函数便于
@@ -361,8 +428,8 @@ fn make_fake_ip_response(query: &[u8], ip: std::net::Ipv4Addr) -> Option<Vec<u8>
     if end <= 12 || end > query.len() || query.len() < 12 { return None; }
 
     let mut header = query[..12].to_vec();
-    header[2] |= 0x80; // QR=1
-    header[3] &= 0x0F; // No error
+    header[2] = (header[2] & 0xF8) | 0x80; // QR=1, 清 AA/TC (合成响应非权威、未截断)
+    header[3] = 0x80; // RA=1, RCODE=NOERROR
     
     // ANCOUNT = 1
     header[6] = 0;
@@ -378,10 +445,10 @@ fn make_fake_ip_response(query: &[u8], ip: std::net::Ipv4Addr) -> Option<Vec<u8>
     result.extend_from_slice(&query[12..end]);
     
     // Answer: Name ptr(0xc00c) Type A(1) Class IN(1) TTL RDLength(4) RData(ip)。
-    // TTL=300s: fake-IP 映射稳定 (一个域名的 fake-IP 不变, 池 131071 淘汰极罕见), 之前
-    // TTL=1s 让客户端几乎每个请求都重新查网关 DNS → 查询量放大数百倍 → DNS 被打爆偶发
-    // 丢包 → Windows 重传 11s 卡顿。300s 大幅降低查询频率, 陈旧风险≤5min 可接受。
-    result.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x04]);
+    // TTL=60s: 与 ebpf-src/dns_xdp.c 的 Fake-IP TTL 对齐 (内核/用户态两条路径答案一致)。
+    // 不用 1s —— 1s 让客户端几乎每个请求都重新查网关 DNS → 查询量放大数百倍 → DNS 被打爆
+    // 偶发丢包 → Windows 重传 11s 卡顿; 60s 在降低查询频率与映射陈旧风险间取平衡。
+    result.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04]);
     result.extend_from_slice(&ip.octets());
     
     Some(result)
@@ -393,8 +460,8 @@ fn make_aaaa_response(query: &[u8], ip: std::net::Ipv6Addr) -> Option<Vec<u8>> {
     let end = question_end(query);
     if end <= 12 || end > query.len() || query.len() < 12 { return None; }
     let mut header = query[..12].to_vec();
-    header[2] |= 0x80; // QR=1
-    header[3] &= 0x0F; // No error
+    header[2] = (header[2] & 0xF8) | 0x80; // QR=1, 清 AA/TC (合成响应非权威、未截断)
+    header[3] = 0x80; // RA=1, RCODE=NOERROR
     header[6] = 0; header[7] = 1; // ANCOUNT=1
     header[8] = 0; header[9] = 0; // NSCOUNT=0
     header[10] = 0; header[11] = 0; // ARCOUNT=0
@@ -436,7 +503,7 @@ fn ip_strategy_suppresses(strategy: crate::config::IpStrategy, qtype: u16, has_v
 /// 则回该记录; 该域名被静态接管, 被抑制 / 无对应家族 / 其他类型一律回 NODATA
 /// (**不放行上游**, 防拿到真实记录泄漏)。
 fn static_answer(req: &[u8], qtype: u16, ips: &[std::net::IpAddr], strategy: crate::config::IpStrategy) -> Option<Vec<u8>> {
-    let nodata = || make_empty_response(req).or_else(|| Some(make_nxdomain(req)));
+    let nodata = || make_empty_response(req).or_else(|| make_servfail(req));
     let has_v4 = ips.iter().any(|ip| ip.is_ipv4());
     let has_v6 = ips.iter().any(|ip| ip.is_ipv6());
     if ip_strategy_suppresses(strategy, qtype, has_v4, has_v6) {
@@ -458,8 +525,8 @@ fn make_empty_response(query: &[u8]) -> Option<Vec<u8>> {
     if end > query.len() || query.len() < 12 { return None; }
 
     let mut header = query[..12].to_vec();
-    header[2] |= 0x80; // QR=1
-    header[3] &= 0x0F; // No error
+    header[2] = (header[2] & 0xF8) | 0x80; // QR=1, 清 AA/TC (合成响应非权威、未截断)
+    header[3] = 0x80; // RA=1, RCODE=NOERROR
 
     header[6] = 0; header[7] = 0;   // ANCOUNT=0
     header[8] = 0; header[9] = 1;   // NSCOUNT=1 (authority 段带 SOA, 供负缓存)
@@ -472,7 +539,7 @@ fn make_empty_response(query: &[u8]) -> Option<Vec<u8>> {
     // stub resolver 不缓存该 (qname, qtype) → getaddrinfo 每次都重查 AAAA/type65
     // → 自造查询风暴 + 偶发丢包致 11s 卡顿。合成一条最小 SOA, owner/MNAME/RNAME 均用
     // 压缩指针 0xC00C 指向问题名 (RFC 1035 §4.1.4 允许 SOA RDATA 压缩)。负缓存 TTL
-    // = min(SOA.TTL, SOA.MINIMUM) = 300s, 与 fake-IP A 记录 TTL 对齐。
+    // = min(SOA.TTL, SOA.MINIMUM) = 300s。
     result.extend_from_slice(&[
         0xC0, 0x0C,             // Name → ptr 问题名
         0x00, 0x06,             // Type = SOA
@@ -536,7 +603,9 @@ async fn udp_query(req: &[u8], upstreams: &[SocketAddr]) -> Option<Vec<u8>> {
                 });
             }
         }
-        // 本轮内循环收包, 丢弃 tx_id 不匹配的串扰/迟到响应, 直到匹配或本轮超时。
+        // 本轮内循环收包, 丢弃 tx_id 不匹配的串扰/迟到响应与**来源不匹配**的伪造包
+        // (P0-08: 校验源 IP:port 必须是某个上游, 双栈 socket 收到的 v4-mapped v6 源先归一),
+        // 直到匹配或本轮超时 (共享同一 deadline, 杂包只消耗不重置计时)。
         // 双栈竞速: 哪个已 bind 的 socket 先就绪先处理。
         let deadline = tokio::time::Instant::now() + DNS_RETRANSMIT_INTERVAL;
         loop {
@@ -548,11 +617,21 @@ async fn udp_query(req: &[u8], upstreams: &[SocketAddr]) -> Option<Vec<u8>> {
             })
             .await;
             match recv {
-                // 合法 DNS 响应: ≥12B 头 + tx_id 与查询一致 + QR=1
-                Ok(Ok((size, buf))) if response_matches(req, &buf[..size]) => {
-                    return Some(buf[..size].to_vec());
+                // 合法 DNS 响应: 源匹配上游 + ≥12B 头 + tx_id 与查询一致 + QR=1 + 问题段一致。
+                Ok(Ok((size, from, buf))) if from_known_upstream(from, upstreams) && response_matches(req, &buf[..size]) => {
+                    let resp = buf[..size].to_vec();
+                    // TC=1 截断: UDP 装不下完整响应 → 回退 TCP 上游重取 (RFC 7766)。
+                    // TCP 也失败才交回原截断响应 (客户端可自行重试/降级)。
+                    if resp[2] & 0x02 != 0 {
+                        for up in upstreams {
+                            if let Some(tcp_resp) = tcp_query_one(req, *up).await {
+                                return Some(tcp_resp);
+                            }
+                        }
+                    }
+                    return Some(resp);
                 }
-                Ok(Ok(_)) => continue, // 不匹配/畸形, 本轮继续等
+                Ok(Ok(_)) => continue, // 来源不匹配/tx_id 不符/畸形: 本轮继续等 (共享 deadline)
                 _ => break,            // 本轮超时或 socket 错 → 下一轮重传
             }
         }
@@ -560,15 +639,34 @@ async fn udp_query(req: &[u8], upstreams: &[SocketAddr]) -> Option<Vec<u8>> {
     None
 }
 
-/// 双栈竞速收包: 该族 socket 存在则 `recv_from`; 不存在 (无该族上游) 时永远 pending,
-/// 不参与竞速。返回收满的 buffer 及收到的长度。
+/// IPv4-mapped IPv6 (`::ffff:a.b.c.d`) → IPv4: 双栈 `[::]:0` socket 上 v4 包的源会以
+/// mapped 形式出现, 与 v4 上游直接比较会永远不匹配 (P0-08 源校验的归一化)。
+fn normalize_source_addr(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), addr.port()),
+            None => addr,
+        },
+        IpAddr::V4(_) => addr,
+    }
+}
+
+/// 响应源是否匹配任一上游 (IP:port, v4-mapped v6 归一后比较)。不匹配 = 伪造/串扰包,
+/// 调用方必须丢弃而不得交给客户端或入缓存。
+fn from_known_upstream(from: SocketAddr, upstreams: &[SocketAddr]) -> bool {
+    let from = normalize_source_addr(from);
+    upstreams.iter().any(|u| normalize_source_addr(*u) == from)
+}
+
+/// 双栈竞速收包: 该族 socket 存在则 `recv_from` (返回源 `SocketAddr` 供上游校验);
+/// 不存在 (无该族上游) 时永远 pending, 不参与竞速。
 async fn recv_family<'a>(
     sock: Option<&'a UdpSocket>,
     buf: &'a mut Vec<u8>,
-) -> std::io::Result<(usize, &'a mut Vec<u8>)> {
+) -> std::io::Result<(usize, SocketAddr, &'a mut Vec<u8>)> {
     match sock {
-        Some(s) => s.recv_from(buf).await.map(|(n, _)| (n, buf)),
-        None => std::future::pending::<std::io::Result<(usize, &'a mut Vec<u8>)>>().await,
+        Some(s) => s.recv_from(buf).await.map(|(n, from)| (n, from, buf)),
+        None => std::future::pending::<std::io::Result<(usize, SocketAddr, &'a mut Vec<u8>)>>().await,
     }
 }
 
@@ -821,7 +919,7 @@ impl EdnsInfo {
 
 /// 答案来自哪条解析路径。同一域名经国内 DNS 与经隧道解析的答案 (含负缓存 / 过期兜底) 不得互相命中。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ResolvePath {
+pub(crate) enum ResolvePath {
     /// 本地 cn/direct 上游 (`direct_query(cn_dns)`)
     Cn,
     /// 经隧道的远端上游 (`dns_over_tunnel_ha`)
@@ -891,17 +989,54 @@ fn skip_rr(data: &[u8], pos: usize) -> Option<usize> {
 }
 
 /// TTL-aware DNS 响应缓存。key=(小写域名, qtype), 只缓存有 answer 的正响应。
-struct DnsCache {
+pub(crate) struct DnsCache {
     map: std::sync::Mutex<std::collections::HashMap<CacheKey, CacheEntry>>,
     max_entries: usize,
 }
 
+/// 存活 DNS 缓存注册表 (每个启用缓存的 DnsForwarder 一个), 供配置热重载时
+/// 全量清空 (见 [`clear_all_dns_caches`])。Weak 引用: forwarder 被 drop 后条目
+/// 自动失效, 下次 clear 时顺带清理。
+static DNS_CACHE_REGISTRY: OnceLock<Arc<std::sync::Mutex<Vec<Weak<DnsCache>>>>> = OnceLock::new();
+
+fn dns_cache_registry() -> Arc<std::sync::Mutex<Vec<Weak<DnsCache>>>> {
+    DNS_CACHE_REGISTRY
+        .get_or_init(|| Arc::new(std::sync::Mutex::new(Vec::new())))
+        .clone()
+}
+
+/// 登记一个存活缓存 (DnsForwarder 构造时调用)。
+fn register_dns_cache(cache: &Arc<DnsCache>) {
+    dns_cache_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Arc::downgrade(cache));
+}
+
+/// 清空所有存活 DnsForwarder 的 DNS 缓存 (lib.rs 配置热重载 hook 调用):
+/// 防止热重载后旧上游/旧规则组合的陈旧答案继续存活。
+pub fn clear_all_dns_caches() {
+    let reg = dns_cache_registry();
+    let mut reg = reg.lock().unwrap_or_else(|e| e.into_inner());
+    reg.retain(|w| w.upgrade().is_some());
+    for w in reg.iter() {
+        if let Some(c) = w.upgrade() {
+            c.clear();
+        }
+    }
+}
+
 impl DnsCache {
-    fn new(max_entries: usize) -> Self {
+    pub(crate) fn new(max_entries: usize) -> Self {
         Self {
             map: std::sync::Mutex::new(std::collections::HashMap::new()),
             max_entries: max_entries.max(1),
         }
+    }
+
+    /// 清空全部缓存条目 (配置热重载时调用, 防旧上游/规则的陈旧答案存活)。
+    pub(crate) fn clear(&self) {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// 同 `get`, 另返回是否需要预刷新。
@@ -954,7 +1089,7 @@ impl DnsCache {
     /// key 含 `(DO, CD, bucket)`；另若条目超出**当前客户端**声明的 UDP 上限 → 视为 miss（让调用方
     /// 现查一次，拿适合该客户端大小的响应）。本服务只监听 UDP，所以不能靠置 `TC=1` 让客户端
     /// 改走 TCP（它会重试 UDP 仍失败）——宁可多一次上游查询。
-    fn get(&self, path: ResolvePath, domain: &str, qtype: u16, query: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn get(&self, path: ResolvePath, domain: &str, qtype: u16, query: &[u8]) -> Option<Vec<u8>> {
         let edns = edns_info(query);
         // 非 IN / 带 EDNS 选项 (Cookie/ECS 的回显按客户端) 的查询不读写缓存, 与单飞同规则。
         if get_qclass(query) != Some(1) || edns.has_options {
@@ -1055,7 +1190,7 @@ impl DnsCache {
     /// - 负响应 (RFC 2308: RCODE=3 NXDOMAIN 或 RCODE=0 ancount=0 NODATA): 且 authority 段含 SOA 记录,
     ///   TTL 为 min(SOA RR TTL, SOA MINIMUM) clamp(1, 300);
     /// - 其它 RCODE (如 SERVFAIL) 或无 SOA 的负响应不缓存; TC=1 截断响应不缓存。
-    fn put(&self, path: ResolvePath, domain: &str, qtype: u16, query: &[u8], response: &[u8]) {
+    pub(crate) fn put(&self, path: ResolvePath, domain: &str, qtype: u16, query: &[u8], response: &[u8]) {
         let edns = edns_info(query);
         if get_qclass(query) != Some(1) || edns.has_options {
             return;
@@ -1147,16 +1282,23 @@ fn response_matches(req: &[u8], resp: &[u8]) -> bool {
         && req[12..q_end].eq_ignore_ascii_case(&resp[12..q_end])
 }
 
-/// 查询是否恰有一个真实问题段。
+/// 查询是否恰有一个完整合法的问题段 (P1-12 严格校验)。
 ///
-/// - QDCOUNT=0: question_end 停在 12, 而 extract_domain 只从 offset 12 起读 (不看 QDCOUNT) 仍可能
-///   返回域名 → get_qtype 把报头的 NSCOUNT 错当 qtype、make_fake_ip_response 生成指向自身的
-///   0xC00C 压缩指针 (自引用环, 畸形响应)。
-/// - QDCOUNT>1: extract_domain 取第一问的名字, get_qtype 却读到最后一问的类型; 缓存/单飞命中时
-///   `patch_for_query` 按两问的长度把请求的问题段拷进单问题响应, 覆盖掉答案段。实际解析器也都
-///   只接受 QDCOUNT=1。
+/// - QR=1 / Opcode≠0: 响应或非标准查询不得进解析路径 (防响应重放注入)。
+/// - QDCOUNT≠1: 见 [`question_end_strict`] (QDCOUNT=0 会让 extract_domain 读到报头字节,
+///   make_fake_ip_response 生成自引用 0xC00C 环; QDCOUNT>1 会让缓存/单飞 key 与答案段错位)。
+/// - 压缩指针/截断/缺根终结符/QTYPE+QCLASS 不完整: [`question_end_strict`] 拒。
 fn is_wellformed_query(req: &[u8]) -> bool {
-    req.len() >= 12 && u16::from_be_bytes([req[4], req[5]]) == 1 && question_end(req) > 12
+    if req.len() < 12 {
+        return false;
+    }
+    if req[2] & 0x80 != 0 {
+        return false; // QR=1: 这是响应, 不是查询
+    }
+    if req[2] & 0x78 != 0 {
+        return false; // Opcode != 0: 只接受标准查询 (QUERY)
+    }
+    question_end_strict(req).is_some()
 }
 
 /// 跳过一个 DNS 域名 (处理压缩指针), 返回其后偏移。
@@ -1291,8 +1433,59 @@ fn negative_ttl(resp: &[u8]) -> Option<u32> {
     None
 }
 
+/// DNS 规则层命中结果 (advanced_dns.rules 首匹配)。
+enum DnsRuleHit {
+    Reject,
+    Host(Vec<std::net::IpAddr>),
+    ResolveCn,
+    ResolveRemote(Arc<WarmPool>),
+    /// `server: remote` 但 default 出站解析出的叶子不是 Mirage 隧道 → fail-closed (P0-08):
+    /// 调用方必须回 SERVFAIL, **绝不**静默降级 ResolveCn (明文 DNS 泄露)。
+    RemoteUnavailable,
+}
+
+/// 编译 DNS 规则层命中 (有序首匹配)。`server: remote` 要求 default 出站是 Mirage 隧道:
+/// 否则返 `RemoteUnavailable` 并 warn! (P0-08 fail-closed, 绝不静默降级 cn)。
+fn dns_rule_hit(st: &crate::config_watcher::CoreState, domain: &str) -> Option<DnsRuleHit> {
+    let adv = st.advanced_dns.as_ref()?;
+    let r = adv.cached_dns_rules.iter().find(|r| r.matcher.matches(domain))?;
+    use crate::config::{DnsRuleAction, DnsServer};
+    Some(match r.action {
+        DnsRuleAction::Reject => DnsRuleHit::Reject,
+        DnsRuleAction::Host => DnsRuleHit::Host(r.host_ips.clone()),
+        DnsRuleAction::Resolve => match r.server {
+            DnsServer::Cn => DnsRuleHit::ResolveCn,
+            // remote: 用 default 出站的 Mirage 池经隧道查; default 非 Mirage 则 fail-closed。
+            DnsServer::Remote => {
+                match st.outbounds.get(st.router.default_outbound()).map(|n| n.resolve_leaf_active()) {
+                    Some(n) => match &*n {
+                        OutboundNode::Mirage { pool, .. } => DnsRuleHit::ResolveRemote(pool.clone()),
+                        other => {
+                            warn!(
+                                "[DNS] rule remote: default outbound `{}` 解析为非 Mirage 叶子 ({}), fail-closed SERVFAIL —— 绝不静默降级 CN DNS (P0-08)",
+                                st.router.default_outbound(),
+                                other.tag()
+                            );
+                            DnsRuleHit::RemoteUnavailable
+                        }
+                    },
+                    None => {
+                        warn!(
+                            "[DNS] rule remote: default outbound `{}` 不存在, fail-closed SERVFAIL —— 绝不静默降级 CN DNS (P0-08)",
+                            st.router.default_outbound()
+                        );
+                        DnsRuleHit::RemoteUnavailable
+                    }
+                }
+            }
+        },
+    })
+}
+
 pub struct DnsForwarder {
-    socket: Arc<UdpSocket>,
+    /// 监听 socket: 仅 `start` 路径 (专用 DNS 入站) 持有; `for_hijack` 路径复用透明代理
+    /// 的收发, **不再绑占位 socket** (P1-12: 占位 bind 既无用途又浪费 fd/端口)。
+    socket: Option<Arc<UdpSocket>>,
     state: Arc<arc_swap::ArcSwap<crate::config_watcher::CoreState>>,
     fake_ip_mapper: Option<Arc<crate::dns::fake_ip::FakeIpMapper>>,
     xdp_engine: Option<Arc<crate::ebpf::XdpEngine>>,
@@ -1305,29 +1498,41 @@ pub struct DnsForwarder {
     inbound_tag: Arc<str>,
 }
 
+/// 主共享 DNS 缓存 (单例): dns 入站 (`start`) 与 DNS 劫持 (`for_hijack`) 两个 forwarder
+/// 共用同一实例 (P1-12) —— 否则同一域名在两条路径各解析/各缓存一份, 上游负载翻倍且
+/// 两份缓存可能给出不一致答案。缓存未启用时返 None。
+static MAIN_DNS_CACHE: OnceLock<Arc<DnsCache>> = OnceLock::new();
+
+fn shared_dns_cache(state: &Arc<arc_swap::ArcSwap<crate::config_watcher::CoreState>>) -> Option<Arc<DnsCache>> {
+    let st = state.load(); // 持 guard 到函数结束 (cfg 借自它)
+    let cfg = st.advanced_dns.as_ref().and_then(|adv| adv.cache.as_ref())?;
+    if !cfg.enabled {
+        return None;
+    }
+    let cache = MAIN_DNS_CACHE.get_or_init(|| {
+        let c = Arc::new(DnsCache::new(cfg.max_entries));
+        register_dns_cache(&c);
+        c
+    });
+    Some(cache.clone())
+}
+
 impl DnsForwarder {
     /// 构造一个**只处理查询、不 serve** 的实例, 供透明代理的 DNS 劫持复用。
     ///
     /// 与 `start` 的区别: 不绑监听 socket、不起收发 loop —— 劫持路径的收发由 transparent_udp
     /// 的透明 socket 负责, 这里只借 `process_query` 的 fake-IP 分配 + 上游解析能力。
-    /// 共用同一个 `fake_ip_mapper`, 所以劫持路径分配的 fake-IP 与 dns 入站完全一致。
-    ///
-    /// socket 字段填一个未绑定的占位 (0.0.0.0:0), 因为 process_query 从不碰它 (只 serve loop 用)。
+    /// 共用同一个 `fake_ip_mapper`, 所以劫持路径分配的 fake-IP 与 dns 入站完全一致;
+    /// 缓存也与 dns 入站共享同一主实例 (P1-12, 见 [`shared_dns_cache`])。
     pub async fn for_hijack(
         state: Arc<arc_swap::ArcSwap<crate::config_watcher::CoreState>>,
         fake_ip_mapper: Option<Arc<crate::dns::fake_ip::FakeIpMapper>>,
         xdp_engine: Option<Arc<crate::ebpf::XdpEngine>>,
     ) -> anyhow::Result<Arc<Self>> {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?); // 占位, 不用于收发
-        let cache = state
-            .load()
-            .advanced_dns
-            .as_ref()
-            .and_then(|adv| adv.cache.as_ref())
-            .filter(|c| c.enabled)
-            .map(|c| Arc::new(DnsCache::new(c.max_entries)));
+        // P1-12: 不再 bind 占位 socket (serve loop 仅由 `start` 启动, 本实例无 socket)。
+        let cache = shared_dns_cache(&state);
         Ok(Arc::new(Self {
-            socket,
+            socket: None,
             state,
             fake_ip_mapper,
             xdp_engine,
@@ -1337,8 +1542,22 @@ impl DnsForwarder {
     }
 
     /// 处理一个 DNS 查询字节, 返回应答字节 (供 DNS 劫持路径调用)。None = 无法应答, 应放行。
+    ///
+    /// P1-12: 与 `run_loop` 共用全局并发闸门 [`DNS_INFLIGHT`] —— 劫持路径不再绕过闸门
+    /// 无界并发向上游放大。满了丢弃 (客户端会重试)。
     pub async fn resolve_query(&self, req: &[u8]) -> Option<Vec<u8>> {
+        let Ok(_permit) = DNS_INFLIGHT.try_acquire() else {
+            return None;
+        };
         self.process_query(req).await
+    }
+
+    /// 清空本 forwarder 的 DNS 缓存 (配置热重载路径直接调用; 全量清空所有存活
+    /// forwarder 见 [`clear_all_dns_caches`])。
+    pub fn clear_cache(&self) {
+        if let Some(cache) = &self.cache {
+            cache.clear();
+        }
     }
 
     /// 返回 fakeip 应答 (auto_classify 判为海外时用): A → fake-IP, AAAA/HTTPS → 空答复。
@@ -1347,6 +1566,9 @@ impl DnsForwarder {
         if let Some(mapper) = &self.fake_ip_mapper {
             if qtype == 1 {
                 let (fake_ip, evicted) = mapper.lookup_or_assign_with_eviction(domain);
+                if fake_ip.is_unspecified() {
+                    return make_servfail(req);
+                }
                 if let Some(engine) = &self.xdp_engine {
                     if let Some(old) = evicted {
                         let _ = engine.remove_dns_cache(&old);
@@ -1359,7 +1581,37 @@ impl DnsForwarder {
                 return make_empty_response(req);
             }
         }
-        make_empty_response(req).or_else(|| Some(make_nxdomain(req)))
+        make_empty_response(req).or_else(|| make_servfail(req))
+    }
+
+    /// fake-IP 合成 (Mirage 与 WG/SS 等代理隧道共用, P0-08): A → Fake-IP,
+    /// AAAA/HTTPS(65) → NODATA 空答复; 其他 qtype 或未配 fake-ip → None (调用方自行处置:
+    /// Mirage 继续隧道解析, 其他隧道 fail-closed SERVFAIL)。
+    ///
+    /// fake-IP 模式下非 A 记录无需真解析: 客户端用 A 的 fake-IP 连接、代理按域名建连。
+    /// 尤其 type 65 (HTTPS RR) 现代浏览器对每个域名都发, 若逐个走隧道 DNS 会各消耗一条
+    /// 预热隧道 → 开页面 20-30 域名瞬间打空 WarmPool。
+    fn fake_ip_synthesis(&self, req: &[u8], domain: &str, qtype: u16) -> Option<Vec<u8>> {
+        let mapper = self.fake_ip_mapper.as_ref()?;
+        if qtype == 1 { // A
+            let (fake_ip, evicted) = mapper.lookup_or_assign_with_eviction(domain);
+            if fake_ip.is_unspecified() {
+                return make_servfail(req);
+            }
+            debug!("[DNS] proxy   [{}] -> fake-IP {} (A)", domain, fake_ip);
+            if let Some(engine) = &self.xdp_engine {
+                if let Some(old) = evicted {
+                    let _ = engine.remove_dns_cache(&old);
+                }
+                let _ = engine.update_dns_cache(domain, fake_ip);
+            }
+            return make_fake_ip_response(req, fake_ip);
+        }
+        if qtype == 28 || qtype == 65 { // AAAA / HTTPS(SVCB, type 65)
+            debug!("[DNS] proxy   [{}] -> qtype {} empty response (fake-IP skips tunnel)", domain, qtype);
+            return make_empty_response(req);
+        }
+        None
     }
 
     /// 上游失败时用过期缓存兜底 (RFC 8767 serve-stale):
@@ -1506,7 +1758,7 @@ impl DnsForwarder {
         cn_dns: &[(SocketAddr, crate::config::DnsProtocol)],
     ) -> Option<Vec<u8>> {
         if ip_strategy_suppresses(ip_strategy, qtype, false, false) {
-            return make_empty_response(req).or_else(|| Some(make_nxdomain(req)));
+            return make_empty_response(req).or_else(|| make_servfail(req));
         }
         let dk = domain.to_lowercase();
         let req_vec = req.to_vec();
@@ -1520,7 +1772,8 @@ impl DnsForwarder {
                 move || async move { direct_query(&req_vec, &cn_dns_vec).await },
             )
             .await;
-        resp.or_else(|| Some(make_nxdomain(req)))
+        // 上游失败 → SERVFAIL (非 NXDOMAIN: "解析不了" ≠ "域名不存在", 后者会被负缓存)。
+        resp.or_else(|| make_servfail(req))
     }
 
     /// 后台 (非阻塞) 交叉校验: 经隧道可信解析 `query` 的域名; 若首个 A 判为**海外** (即国内那次
@@ -1556,14 +1809,9 @@ impl DnsForwarder {
     ) -> anyhow::Result<Arc<Self>> {
         let socket = Arc::new(UdpSocket::bind(listen_addr).await?);
 
-        // 接上 advanced_dns.cache (enabled + max_entries)。启动时读初始配置; 缓存开关不热重载。
-        let cache = state
-            .load()
-            .advanced_dns
-            .as_ref()
-            .and_then(|adv| adv.cache.as_ref())
-            .filter(|c| c.enabled)
-            .map(|c| Arc::new(DnsCache::new(c.max_entries)));
+        // 接上 advanced_dns.cache (enabled + max_entries)。与 DNS 劫持 forwarder
+        // (`for_hijack`) 共享同一主缓存实例 (P1-12, 见 [`shared_dns_cache`])。
+        let cache = shared_dns_cache(&state);
 
         info!(
             "DNS Forwarder listening on {} (dynamic upstream, fake-ip: {}, cache: {})",
@@ -1573,7 +1821,7 @@ impl DnsForwarder {
         );
 
         let forwarder = Arc::new(Self {
-            socket,
+            socket: Some(socket),
             state,
             fake_ip_mapper,
             xdp_engine,
@@ -1591,18 +1839,31 @@ impl DnsForwarder {
     }
 
     async fn run_loop(self: Arc<Self>) {
+        // serve loop 仅由 `start` 启动 (已绑监听 socket); `for_hijack` 实例无 socket (P1-12)。
+        let Some(socket) = self.socket.clone() else {
+            return;
+        };
+        // per-IP 并发上限 (与全局 DNS_INFLIGHT 并存, P1-12): 防单一来源用海量并发查询
+        // 占满全部全局名额。计数语义复用在入连接限流器 (v4-mapped 归一 + /64 分组)。
+        let ip_limiter = crate::InboundConnLimiter::with_limits(DNS_MAX_CONCURRENT, DNS_MAX_PER_IP);
         let mut buf = vec![0u8; DNS_UDP_BUF];
         loop {
-            match self.socket.recv_from(&mut buf).await {
+            match socket.recv_from(&mut buf).await {
                 Ok((size, addr)) => {
                     // 并发封顶: 满了丢本查询 (客户端会重试), 防无界 spawn + 上游放大。
                     let Ok(permit) = DNS_INFLIGHT.try_acquire() else { continue };
+                    // per-IP 封顶: 同一来源并发查询过多时丢弃 (客户端会重试)。
+                    let Some(ip_guard) = ip_limiter.try_acquire(addr.ip()) else {
+                        continue;
+                    };
                     let req = buf[..size].to_vec();
                     let f = self.clone();
+                    let sock = socket.clone();
                     tokio::spawn(async move {
                         let _permit = permit; // 持到查询结束再释放名额
+                        let _ip_guard = ip_guard; // per-IP 名额持到查询结束
                         if let Some(resp) = f.process_query(&req).await {
-                            if let Err(e) = f.socket.send_to(&resp, addr).await {
+                            if let Err(e) = sock.send_to(&resp, addr).await {
                                 warn_sampled(&DNS_REPLY_FAIL, |n| {
                                     format!(
                                         "DNS 回包失败 {addr}: {e} (累计 {n}) —— 客户端会重试; 持续出现请查回程路由/防火墙"
@@ -1665,66 +1926,33 @@ impl DnsForwarder {
 
         // DNS 规则层 (advanced_dns.rules, 有序首匹配, 与 fake-ip 无关): 选路 (cn/remote) / host / reject。
         // 在 static_hosts 之后、fakeip.exclude/routing 之前。命中即返回, 不落入路由。
-        enum DnsRuleHit {
-            Reject,
-            Host(Vec<std::net::IpAddr>),
-            ResolveCn,
-            ResolveRemote(Arc<WarmPool>),
-        }
-        let rule_hit = st.advanced_dns.as_ref().and_then(|adv| {
-            adv.cached_dns_rules.iter().find(|r| r.matcher.matches(&domain)).map(|r| {
-                use crate::config::{DnsRuleAction, DnsServer};
-                match r.action {
-                    DnsRuleAction::Reject => DnsRuleHit::Reject,
-                    DnsRuleAction::Host => DnsRuleHit::Host(r.host_ips.clone()),
-                    DnsRuleAction::Resolve => match r.server {
-                        DnsServer::Cn => DnsRuleHit::ResolveCn,
-                        // remote: 用 default 出站的 Mirage 池经隧道查; default 非 Mirage 则回落 cn。
-                        DnsServer::Remote => st
-                            .outbounds
-                            .get(st.router.default_outbound())
-                            .map(|n| n.resolve_leaf_active())
-                            .and_then(|n| match &*n {
-                                OutboundNode::Mirage { pool, .. } => Some(pool.clone()),
-                                _ => None,
-                            })
-                            .map_or(DnsRuleHit::ResolveCn, DnsRuleHit::ResolveRemote),
-                    },
-                }
-            })
-        });
-        // remote 多 server (failover) + auto_classify (remote geoip 降级 cn, case ②) —— drop(st) 前取出。
+        let rule_hit = dns_rule_hit(&st, &domain);
+        // remote 多 server (failover) 列表 —— drop(st) 前取出。
         let remote_servers = st.advanced_dns.as_ref().map(|a| a.cached_remote_servers.clone()).unwrap_or_default();
-        let auto_classify = st.auto_classify.clone();
         if let Some(hit) = rule_hit {
             drop(st); // 已取出所需 (clone), 释放 guard 再 await
             match hit {
                 DnsRuleHit::Reject => {
                     debug!("[DNS] rule    [{}] -> reject (NODATA)", domain);
-                    return make_empty_response(req).or_else(|| Some(make_nxdomain(req)));
+                    return make_empty_response(req).or_else(|| make_servfail(req));
                 }
                 DnsRuleHit::Host(ips) => {
                     debug!("[DNS] rule    [{}] -> host {:?}", domain, ips);
-                    return static_answer(req, qtype, &ips, ip_strategy).or_else(|| Some(make_nxdomain(req)));
+                    return static_answer(req, qtype, &ips, ip_strategy).or_else(|| make_servfail(req));
                 }
                 DnsRuleHit::ResolveCn => {
                     debug!("[DNS] rule    [{}] -> resolve cn via {:?}", domain, cn_dns);
                     return self.resolve_cn(req, &domain, qtype, ip_strategy, &cn_dns).await;
                 }
                 DnsRuleHit::ResolveRemote(pool) => {
-                    // case ②: 已学习该域名境外解出的是 CN IP → 降级走 cn (免隧道 + 就近)。
-                    if auto_classify.as_ref().is_some_and(|ac| ac.is_cn_learned(&domain)) {
-                        debug!("[DNS] rule    [{}] -> remote but learned as CN, downgraded to cn", domain);
-                        return self.resolve_cn(req, &domain, qtype, ip_strategy, &cn_dns).await;
-                    }
+                    // P0-08: 显式 `server: remote` 规则**不受** cn_learned 降级影响, 解析结果
+                    // 也**不**回填 cn_learned —— 显式规则优先于自动学习。上游失败 → SERVFAIL。
                     let dk = domain.to_lowercase();
                     debug!("[DNS] rule    [{}] -> resolve remote (tunnel failover, {} upstreams)", domain, remote_servers.len().max(1));
                     let req_vec = req.to_vec();
                     let pool = pool.clone();
                     let remote_servers = remote_servers.clone();
                     let remote_dns_host = remote_dns_host.clone();
-                    let auto_classify = auto_classify.clone();
-                    let domain_str = domain.clone();
                     let resp = self
                         .resolve_cached(
                             ResolvePath::Remote,
@@ -1732,22 +1960,15 @@ impl DnsForwarder {
                             qtype,
                             req,
                             move || async move {
-                                let resp = Self::dns_over_tunnel_ha(&req_vec, &pool, &remote_servers, &remote_dns_host, remote_dns_port).await;
-                                // remote geoip 重定向 (简化: 不等第二个): 首个 A 属 CN → 学习, 下次降级 cn。本次仍返 remote 结果。
-                                // 注意只针对上游真实结果学习, 提前返回 stale 或无真实结果时不学习。
-                                if let (Some(ac), Some(r)) = (&auto_classify, &resp) {
-                                    if let Some(ip) = first_a_record(r) {
-                                        if ac.is_cn(ip.into()) {
-                                            debug!("[DNS] rule    [{}] -> remote resolved CN IP {}, learning downgrade to cn (next time)", domain_str, ip);
-                                            ac.mark_cn_learned(&domain_str);
-                                        }
-                                    }
-                                }
-                                resp
+                                Self::dns_over_tunnel_ha(&req_vec, &pool, &remote_servers, &remote_dns_host, remote_dns_port).await
                             },
                         )
                         .await;
-                    return Some(resp.unwrap_or_else(|| make_nxdomain(req)));
+                    return resp.or_else(|| make_servfail(req));
+                }
+                DnsRuleHit::RemoteUnavailable => {
+                    // warn! 已在 dns_rule_hit 记录: fail-closed, 绝不静默降级 cn (明文泄露)。
+                    return make_servfail(req);
                 }
             }
         }
@@ -1827,7 +2048,7 @@ impl DnsForwarder {
                                 cache.put(ResolvePath::Cn, &dk, qtype, req, r);
                             }
                             let probe = self.stale_fallback(ResolvePath::Cn, &dk, qtype, req, probe);
-                            return probe.or_else(|| Some(make_nxdomain(req)));
+                            return probe.or_else(|| make_servfail(req));
                         }
                     }
                 }
@@ -1840,7 +2061,7 @@ impl DnsForwarder {
                 if qtype == 28 || qtype == 65 {
                     return make_empty_response(req);
                 }
-                return direct_query(req, &cn_dns).await.or_else(|| Some(make_nxdomain(req)));
+                return direct_query(req, &cn_dns).await.or_else(|| make_servfail(req));
             }
         }
 
@@ -1860,7 +2081,7 @@ impl DnsForwarder {
                     // has_v4/has_v6 传 false → ip_strategy_suppresses 里 prefer 分支恒不抑制。
                     if ip_strategy_suppresses(ip_strategy, qtype, false, false) {
                         debug!("[DNS] direct  [{}] -> qtype {} suppressed by IP strategy {:?} (NODATA)", domain, qtype, ip_strategy);
-                        return make_empty_response(req).or_else(|| Some(make_nxdomain(req)));
+                        return make_empty_response(req).or_else(|| make_servfail(req));
                     }
                     let dk = domain.to_lowercase();
                     debug!("[DNS] direct  [{}] -> real resolve via {:?}", domain, cn_dns);
@@ -1876,26 +2097,10 @@ impl DnsForwarder {
                     .await
                 }
                 OutboundNode::Mirage { pool, .. } => {
-                    if let Some(mapper) = &self.fake_ip_mapper {
-                        if qtype == 1 { // A
-                            let (fake_ip, evicted) = mapper.lookup_or_assign_with_eviction(&domain);
-                            debug!("[DNS] proxy   [{}] -> fake-IP {} (A)", domain, fake_ip);
-                            if let Some(engine) = &self.xdp_engine {
-                                if let Some(old) = evicted {
-                                    let _ = engine.remove_dns_cache(&old);
-                                }
-                                let _ = engine.update_dns_cache(&domain, fake_ip);
-                            }
-                            return make_fake_ip_response(req, fake_ip);
-                        } else if qtype == 28 || qtype == 65 { // AAAA / HTTPS(SVCB, type 65)
-                            // fake-IP 模式下非 A 记录无需真解析: 客户端用 A 的 fake-IP
-                            // 连接、代理按域名建连。尤其 type 65 (HTTPS RR) 现代浏览器
-                            // 对每个域名都发, 若逐个走 tcp_over_tunnel 会各消耗+销毁一条
-                            // 预热隧道 → 开页面 20-30 域名瞬间打空 WarmPool。返回 NODATA
-                            // 空答复 (同 AAAA), 客户端回落 A 记录 fake-IP 连接, 功能无损。
-                            debug!("[DNS] proxy   [{}] -> qtype {} empty response (fake-IP skips tunnel)", domain, qtype);
-                            return make_empty_response(req);
-                        }
+                    // fake-IP 模式: A → Fake-IP, AAAA/HTTPS → NODATA (无需真解析, 见
+                    // [`fake_ip_synthesis`]); 其余 qtype 或没配 fake-IP → 继续走隧道-DNS。
+                    if let Some(resp) = self.fake_ip_synthesis(req, &domain, qtype) {
+                        return Some(resp);
                     }
                     // 隧道-DNS 是最贵的路径 (每查耗一条 WarmPool 隧道), 缓存收益最大。
                     let dk = domain.to_lowercase();
@@ -1915,17 +2120,25 @@ impl DnsForwarder {
                             },
                         )
                         .await;
-                    Some(resp.unwrap_or_else(|| make_nxdomain(req)))
+                    resp.or_else(|| make_servfail(req))
                 }
                 other => {
+                    // 死掉的出站组必须直接 fail-closed 回 SERVFAIL, 不得发 Fake-IP
                     if other.is_group() {
-                        debug!("[DNS] outbound group `{}` has no available member (all dead), returning NXDOMAIN", other.tag());
+                        debug!("[DNS] outbound group `{}` has no available member (all dead), returning SERVFAIL", other.tag());
+                        return make_servfail(req);
                     }
-                    Some(make_nxdomain(req))
+                    // P0-08: Wireguard/Shadowsocks 等非 Mirage 隧道没有隧道-DNS 能力:
+                    // fake-ip 开启时与 Mirage 同样合成答复 (A → Fake-IP, AAAA/HTTPS → NODATA);
+                    // 否则 fail-closed 回 SERVFAIL。
+                    if let Some(resp) = self.fake_ip_synthesis(req, &domain, qtype) {
+                        return Some(resp);
+                    }
+                    make_servfail(req)
                 }
             }
         } else {
-            Some(make_nxdomain(req))
+            make_servfail(req)
         }
     }
 
@@ -1972,7 +2185,13 @@ impl DnsForwarder {
     async fn dns_over_tunnel_once(req: &[u8], pool: &WarmPool, remote_host: &str, remote_port: u16) -> Option<Vec<u8>> {
         #[cfg(feature = "quic")]
         if pool.is_quic() {
-            let target = format!("{remote_host}:{remote_port}");
+            // P1-12: IPv6 字面量加方括号 (join_host_port); target/query 长度超 u16::MAX
+            // 会在 `as u16` 处静默截断 → 拒绝。
+            let target = crate::net_util::join_host_port(remote_host, remote_port);
+            if target.len() > u16::MAX as usize || req.len() > u16::MAX as usize {
+                tracing::debug!("DNS over QUIC tunnel: target/query too long for u16 length prefix");
+                return None;
+            }
             let mut stream = match pool.open_quic_lean(&target).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -2024,8 +2243,16 @@ impl DnsForwarder {
 
             let mut resp_buf = acc[2..2 + dns_len].to_vec();
 
+            // P0-08: 必须先过 response_matches (tx_id + 问题段一致) 再返回/入缓存 ——
+            // 旧行为无条件用请求 tx_id 覆写 resp_buf[0..2], 等于伪造接受任何隧道对端响应
+            // (缓存投毒面)。校验通过后再覆写 tx_id (此时应为 no-op, 仅防御)。
+            if resp_buf.len() < 12 || !response_matches(req, &resp_buf) {
+                tracing::debug!("DNS over QUIC tunnel: response failed validation (tx_id/question mismatch) for {}, dropped", target);
+                return None;
+            }
+
             // Override tx_id just in case
-            if resp_buf.len() >= 2 && req.len() >= 2 {
+            if req.len() >= 2 {
                 resp_buf[0] = req[0];
                 resp_buf[1] = req[1];
             }
@@ -2041,11 +2268,20 @@ impl DnsForwarder {
             }
         };
 
-        // u16 长度守卫 (对齐 outbound.rs): host:port 超 u16::MAX 会静默截断长度字段。DNS 上游
-        // 主机名远短于此 (≤253), 实际不可达, 仅防配置怪值 + 与主线一致。
-        if remote_host.len() >= u16::MAX as usize { return None; }
-
-        let mut payload = tunnel_target_header(remote_host, remote_port);
+        // u16 长度守卫 (对齐 outbound.rs): target (含 IPv6 方括号) 或 query 长度超 u16::MAX
+        // 会静默截断长度字段。DNS 上游主机名/查询远短于此, 实际不可达, 仅防配置怪值。
+        // P1-12: target 统一经 join_host_port 拼接 (IPv6 加方括号)。
+        let mut payload = match tunnel_target_header(remote_host, remote_port) {
+            Some(p) => p,
+            None => {
+                tracing::debug!("DNS over tunnel: target for {remote_host}:{remote_port} too long for u16 length prefix");
+                return None;
+            }
+        };
+        if req.len() > u16::MAX as usize {
+            tracing::debug!("DNS over tunnel: query ({} bytes) too long for u16 length prefix", req.len());
+            return None;
+        }
         payload.extend_from_slice(&(req.len() as u16).to_be_bytes());
         payload.extend_from_slice(req);
 
@@ -2072,9 +2308,19 @@ impl DnsForwarder {
         };
 
         let mut resp_buf = acc[2..2 + dns_len].to_vec();
-        
+
+        // P0-08: 必须先过 response_matches (tx_id + 问题段一致) 再返回/入缓存 ——
+        // 旧行为无条件用请求 tx_id 覆写 resp_buf[0..2], 等于伪造接受任何隧道对端响应
+        // (缓存投毒面)。校验通过后再覆写 tx_id (此时应为 no-op, 仅防御)。
+        if resp_buf.len() < 12 || !response_matches(req, &resp_buf) {
+            tracing::debug!("DNS over tunnel: response failed validation (tx_id/question mismatch) for {}:{}, dropped", remote_host, remote_port);
+            // 正常结束先发 close_notify: 服务端只在收到它时对上游 FIN, 否则按截断 RST 上游。
+            let _ = tunnel.writer.send_close_notify().await;
+            return None;
+        }
+
         // Override tx_id just in case
-        if resp_buf.len() >= 2 && req.len() >= 2 {
+        if req.len() >= 2 {
             resp_buf[0] = req[0];
             resp_buf[1] = req[1];
         }
@@ -2112,7 +2358,7 @@ mod tests {
             ("8.8.8.8", 53u16, "8.8.8.8:53"),
             ("dns.google", 53, "dns.google:53"),
         ] {
-            let mut hdr = tunnel_target_header(host, port);
+            let mut hdr = tunnel_target_header(host, port).expect("target 长度合法");
             // 追加一段假 piggyback body, 验证服务端 target/payload 切分也对
             hdr.extend_from_slice(&[0xAB, 0xCD]);
             let (target, payload) = parse_tcp_target(&hdr).expect("服务端应能解析客户端目标头");
@@ -2126,7 +2372,9 @@ mod tests {
     #[cfg(feature = "quic")]
     #[tokio::test]
     async fn test_dns_over_quic_tunnel_e2e() {
-        // 1. 本地 TCP DNS 回显桩: 接收 [2B len][q], 原样回复 [2B len][q]
+        // 1. 本地 TCP DNS 回显桩: 接收 [2B len][q], 置 QR=1 后回复 [2B len][q]
+        //    (P0-08 后客户端隧道 DNS 强制 response_matches 校验, 回显桩必须模拟
+        //    合法响应头 —— 真实 DNS 服务器必置 QR=1, 否则被当伪造包丢弃)
         let dns_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dns_addr = dns_listener.local_addr().unwrap();
         let dns_stub = tokio::spawn(async move {
@@ -2142,6 +2390,7 @@ mod tests {
                     if sock.read_exact(&mut q).await.is_err() {
                         return;
                     }
+                    q[2] |= 0x80; // QR=1: 查询 → 响应
                     let _ = sock.write_all(&len_buf).await;
                     let _ = sock.write_all(&q).await;
                 });
@@ -2180,6 +2429,7 @@ mod tests {
                 crate::proxy::quic::QuicCc::Stock,
                 None,
                 Some(&srv_key_path),
+                None, // quic_cert_path: 用默认自签证书
                 true, // 允许回环目标直连 (SSRF 白名单放开本地测试 DNS 桩)
                 None,
             ).await;
@@ -2217,7 +2467,10 @@ mod tests {
         let query = aaaa_query();
         let resp = DnsForwarder::dns_over_tunnel(&query, &pool, "127.0.0.1", dns_addr.port()).await;
         assert!(resp.is_some(), "dns_over_tunnel 经 QUIC 应答不应为 None");
-        assert_eq!(resp.unwrap(), query, "回显应答报文应与查询一致");
+        // 回显应答 = 查询报文 + QR=1 (桩回显, 仅置响应位)
+        let mut want = query.clone();
+        want[2] |= 0x80;
+        assert_eq!(resp.unwrap(), want, "回显应答报文应与查询一致 (仅 QR 位置位)");
 
         srv_handle.abort();
         dns_stub.abort();
@@ -3430,7 +3683,7 @@ mod tests {
         }));
         let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let fwd = DnsForwarder {
-            socket: Arc::new(s),
+            socket: Some(Arc::new(s)),
             state: state.clone(),
             fake_ip_mapper: None,
             xdp_engine: None,
@@ -3494,7 +3747,7 @@ mod tests {
         }));
         let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         Arc::new(DnsForwarder {
-            socket: Arc::new(s),
+            socket: Some(Arc::new(s)),
             state,
             fake_ip_mapper: None,
             xdp_engine: None,
@@ -4070,5 +4323,236 @@ mod tests {
             assert!(!entry.prefetching, "失败后 prefetching 必须复位");
             assert!(entry.failed_at.is_some(), "失败后必须标上 failed_at");
         }
+    }
+
+    // ── P0-08 / P1-12 / P2 回归测试 ────────────────────────────────────────────
+
+    /// 构造带指定 advanced_dns / auto_classify 的 CoreState (default 出站为 direct)。
+    fn mk_dns_state(
+        adv: Option<crate::config::AdvancedDnsConfig>,
+        auto: Option<Arc<AutoClassify>>,
+        default_outbound: &str,
+    ) -> Arc<arc_swap::ArcSwap<crate::config_watcher::CoreState>> {
+        let router = Arc::new(crate::router::RouterEngine::new(
+            vec![],
+            default_outbound.to_string(),
+            "/nonexistent",
+            &std::collections::HashMap::new(),
+        ).unwrap());
+        let cfg: crate::config::Config = serde_json::from_str(&format!(
+            r#"{{"inbounds":[],"outbounds":[{{"type":"direct","tag":"direct"}}],"routing":{{"default_outbound":"{default_outbound}"}}}}"#
+        ))
+        .unwrap();
+        let om = Arc::new(crate::proxy::outbound::OutboundManager::new(&cfg).unwrap());
+        Arc::new(arc_swap::ArcSwap::from_pointee(crate::config_watcher::CoreState {
+            router,
+            outbounds: om,
+            advanced_dns: adv,
+            auto_classify: auto,
+            rate_limiter: Arc::new(crate::proxy::rate_limit::RateLimiter::from_device_profiles(&[])),
+        }))
+    }
+
+    /// 一条 `server: remote` 的 DNS 规则 (匹配 domain_suffix)。
+    fn mk_remote_dns_rule(domain_suffix: &str) -> crate::config::CompiledDnsRule {
+        crate::config::CompiledDnsRule {
+            matcher: crate::dns::domain_match::DomainMatcher::from_ruleset(
+                &crate::config::DomainRuleSet {
+                    domain_suffix: vec![domain_suffix.to_string()],
+                    ..Default::default()
+                },
+            ),
+            action: crate::config::DnsRuleAction::Resolve,
+            server: crate::config::DnsServer::Remote,
+            host_ips: vec![],
+        }
+    }
+
+    fn mk_test_forwarder_for_state(state: Arc<arc_swap::ArcSwap<crate::config_watcher::CoreState>>) -> Arc<DnsForwarder> {
+        Arc::new(DnsForwarder {
+            socket: None,
+            state,
+            fake_ip_mapper: None,
+            xdp_engine: None,
+            cache: None,
+            inbound_tag: "dns".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn resolve_remote_rule_fail_closed_servfail_when_default_not_mirage() {
+        // P0-08: default 出站是 direct (非 Mirage 隧道) → `server: remote` 规则必须
+        // fail-closed 回 SERVFAIL, 绝不静默降级 cn 解析 (明文 DNS 泄露)。
+        let mut adv: crate::config::AdvancedDnsConfig = serde_json::from_str(r#"{"rules":[]}"#).unwrap();
+        adv.cached_dns_rules = vec![mk_remote_dns_rule("remote.test")];
+        let state = mk_dns_state(Some(adv), None, "direct");
+        let fwd = mk_test_forwarder_for_state(state);
+
+        let q = test_a_query("app.remote.test", [7, 7]);
+        let resp = fwd.process_query(&q).await.expect("fail-closed 也必须应答");
+        assert_eq!(resp[2] & 0x80, 0x80, "QR=1");
+        assert_eq!(resp[3] & 0x0F, 2, "必须 SERVFAIL(2), 不得 NXDOMAIN(3)/NOERROR(0)");
+        assert_eq!(resp[3] & 0x80, 0x80, "RA=1");
+    }
+
+    #[tokio::test]
+    async fn cn_learned_does_not_override_explicit_remote_rule() {
+        // P0-08: 域名已被学习为 cn_learned, 但规则显式 `server: remote` → 不得降级
+        // ResolveCn; default 非 Mirage 时仍 fail-closed SERVFAIL。
+        let ac = Arc::new(mk_auto(3_600_000, 100, &["0.0.0.0/0"]));
+        ac.mark_cn_learned("app.remote.test");
+        assert!(ac.is_cn_learned("app.remote.test"), "前置: 域名应在 cn_learned 表中");
+
+        let mut adv: crate::config::AdvancedDnsConfig = serde_json::from_str(r#"{"rules":[]}"#).unwrap();
+        adv.cached_dns_rules = vec![mk_remote_dns_rule("remote.test")];
+        let state = mk_dns_state(Some(adv), Some(ac), "direct");
+        let fwd = mk_test_forwarder_for_state(state);
+
+        let q = test_a_query("app.remote.test", [8, 8]);
+        let resp = fwd.process_query(&q).await.expect("fail-closed 也必须应答");
+        assert_eq!(resp[3] & 0x0F, 2, "显式 remote 规则不得被 cn_learned 降级 (应 SERVFAIL)");
+    }
+
+    #[test]
+    fn extract_domain_rejects_truncated_and_compressed() {
+        // P1-12: 正常查询 → Some
+        let q = test_a_query("example.com", [1, 1]);
+        assert_eq!(extract_domain(&q).as_deref(), Some("example.com"));
+
+        // label 截断 (声称 3 字节只剩 2 字节) → None, 绝不返回截断前缀
+        let mut trunc = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        trunc.push(7);
+        trunc.extend_from_slice(b"example");
+        trunc.push(3);
+        trunc.extend_from_slice(b"co");
+        assert_eq!(extract_domain(&trunc), None, "label 截断必须拒绝");
+
+        // 缺失根终结符 0x00 (label 全完整但无终结) → None
+        let mut no_root = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        no_root.push(7);
+        no_root.extend_from_slice(b"example");
+        no_root.push(3);
+        no_root.extend_from_slice(b"com");
+        assert_eq!(extract_domain(&no_root), None, "缺根终结符必须拒绝");
+
+        // 问题段压缩指针 → None
+        let mut comp = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        comp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        assert_eq!(extract_domain(&comp), None, "压缩指针必须拒绝");
+
+        // 仅根 (空名) → None
+        let mut root_only = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        root_only.push(0);
+        root_only.extend_from_slice(&[0, 1, 0, 1]);
+        assert_eq!(extract_domain(&root_only), None, "空名必须拒绝");
+    }
+
+    #[test]
+    fn wellformed_query_rejects_response_opcode_and_truncated() {
+        // P1-12: QR=1 / Opcode≠0 / 截断 / QDCOUNT≠1 全部拒绝
+        let q = test_a_query("example.com", [1, 1]);
+        assert!(is_wellformed_query(&q), "正常查询应合法");
+
+        let mut resp = q.clone();
+        resp[2] |= 0x80; // QR=1
+        assert!(!is_wellformed_query(&resp), "QR=1 响应不得进解析路径");
+
+        let mut op = q.clone();
+        op[2] |= 0x08; // Opcode=1 (status/非 QUERY)
+        assert!(!is_wellformed_query(&op), "Opcode≠0 必须拒绝");
+
+        let trunc = q[..q.len() - 4].to_vec(); // 切掉 QTYPE+QCLASS
+        assert!(!is_wellformed_query(&trunc), "QTYPE/QCLASS 截断必须拒绝");
+
+        assert!(!is_wellformed_query(&q[..11]), "不足 12B 报头必须拒绝");
+
+        let mut zero = q.clone();
+        zero[4] = 0;
+        zero[5] = 0;
+        assert!(!is_wellformed_query(&zero), "QDCOUNT=0 必须拒绝");
+
+        let mut two = q.clone();
+        two[4] = 0;
+        two[5] = 2;
+        assert!(!is_wellformed_query(&two), "QDCOUNT=2 必须拒绝");
+    }
+
+    #[test]
+    fn tunnel_target_header_brackets_ipv6_and_guards_length() {
+        // P1-12: IPv6 字面量必须加方括号 (join_host_port)
+        let hdr = tunnel_target_header("::1", 53).expect("合法 target");
+        let target = String::from_utf8(hdr[2..].to_vec()).unwrap();
+        assert_eq!(target, "[::1]:53");
+        assert_eq!(u16::from_be_bytes([hdr[0], hdr[1]]) as usize, target.len(), "长度前缀一致");
+
+        let hdr = tunnel_target_header("2606:4700:4700::1111", 53).unwrap();
+        assert_eq!(&hdr[2..], b"[2606:4700:4700::1111]:53");
+
+        // v4/域名原样拼
+        let hdr = tunnel_target_header("dns.google", 53).unwrap();
+        assert_eq!(&hdr[2..], b"dns.google:53");
+        let hdr = tunnel_target_header("203.0.113.53", 53).unwrap();
+        assert_eq!(&hdr[2..], b"203.0.113.53:53");
+
+        // target 超 u16::MAX → None (防静默截断)
+        let long = "a".repeat(u16::MAX as usize);
+        assert!(tunnel_target_header(&long, 53).is_none(), "超 u16::MAX 必须拒绝");
+    }
+
+    #[test]
+    fn synthetic_responses_set_ra_and_clear_aa_tc() {
+        // P2: 合成响应置 RA=1、清 AA/TC (即使查询头带 TC 也清)
+        let q = test_a_query("example.com", [1, 1]);
+        let mut q_tc = q.clone();
+        q_tc[2] |= 0x02;
+        for (name, resp) in [
+            ("nxdomain", make_nxdomain(&q_tc)),
+            ("fake_ip", make_fake_ip_response(&q_tc, [198, 51, 100, 1].into()).unwrap()),
+            ("aaaa", make_aaaa_response(&q_tc, std::net::Ipv6Addr::LOCALHOST).unwrap()),
+            ("empty", make_empty_response(&q_tc).unwrap()),
+            ("servfail", make_servfail(&q_tc).unwrap()),
+        ] {
+            assert_eq!(resp[2] & 0x80, 0x80, "{name}: QR=1");
+            assert_eq!(resp[2] & 0x0C, 0, "{name}: AA/TC 必须清零");
+            assert_eq!(resp[3] & 0x80, 0x80, "{name}: RA=1");
+        }
+        assert_eq!(make_servfail(&q).unwrap()[3] & 0x0F, 2, "SERVFAIL rcode");
+        assert_eq!(make_nxdomain(&q)[3] & 0x0F, 3, "NXDOMAIN rcode (仅 Block)");
+        assert_eq!(make_fake_ip_response(&q, [198, 51, 100, 1].into()).unwrap()[3] & 0x0F, 0, "fake-IP NOERROR");
+        assert!(make_servfail(&q[..11]).is_none(), "畸形查询不回 SERVFAIL");
+    }
+
+    #[test]
+    fn fake_ip_ttl_aligned_to_60s() {
+        // P2: Fake-IP TTL 对齐 60s (ebpf-src/dns_xdp.c 同值, 避免 1s 查询风暴)
+        let q = test_a_query("example.com", [1, 1]);
+        let r = make_fake_ip_response(&q, [198, 51, 100, 1].into()).unwrap();
+        let ans = &r[question_end(&q)..];
+        assert_eq!(&ans[0..2], &[0xC0, 0x0C], "owner = ptr 问题名");
+        assert_eq!(u16::from_be_bytes([ans[2], ans[3]]), 1, "TYPE=A");
+        let ttl = u32::from_be_bytes([ans[6], ans[7], ans[8], ans[9]]);
+        assert_eq!(ttl, 60, "TTL=60s 与 XDP 对齐");
+    }
+
+    #[test]
+    fn response_matches_rejects_txid_mismatch_and_non_response() {
+        // P0-08: response_matches 是隧道/UDP 回包的统一验收门, 锁死其拒绝面
+        let q = test_a_query("example.com", [1, 1]);
+        let r = test_a_response("example.com", [1, 1], 300, [198, 51, 100, 1]);
+        assert!(response_matches(&q, &r), "tx_id + 问题段匹配应接受");
+
+        let mut bad_tx = r.clone();
+        bad_tx[0] ^= 0xFF; // tx_id 不匹配
+        assert!(!response_matches(&q, &bad_tx), "tx_id 不匹配必须拒");
+
+        let mut not_resp = r.clone();
+        not_resp[2] &= 0x7F; // QR=0: 不是响应
+        assert!(!response_matches(&q, &not_resp), "QR=0 必须拒");
+
+        assert!(!response_matches(&q, &r[..11]), "响应不足 12B 必须拒");
+        assert!(!response_matches(&q[..11], &r), "请求不足 12B 必须拒");
+
+        let other = test_a_response("other.test", [1, 1], 300, [198, 51, 100, 1]);
+        assert!(!response_matches(&q, &other), "问题段不一致必须拒");
     }
 }

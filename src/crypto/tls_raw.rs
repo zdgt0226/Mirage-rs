@@ -21,7 +21,11 @@
 //! OkHttp CH (曲线 = 所有 profile 交集), 得 X25519 模板, 对 Chrome/FF/OkHttp 全部一致。
 
 use rand::RngExt;
+use ring::agreement::{self, EphemeralPrivateKey};
+use ring::rand::SystemRandom;
 use std::sync::OnceLock;
+
+use super::tls_parse;
 
 /// 自定义 ClientHello 模板 (捕获的真实浏览器指纹, 见 `mirage tls-capture` / API)。
 /// 启动时若配置 `client_hello_template` 则装入; 之后 [`build_client_hello_with_random`]
@@ -81,9 +85,9 @@ const EC_POINT_FORMATS: &[u8] = &[0x01, 0x00];
 const PSK_MODES: &[u8] = &[0x01, 0x01];
 
 /// X25519MLKEM768 (0x11ec) 混合 key_share 值长度 = ML-KEM-768 ek (1184) + X25519 (32).
-const HYBRID_KEYSHARE_LEN: usize = 1216;
+pub(crate) const HYBRID_KEYSHARE_LEN: usize = 1216;
 /// ML-KEM-768 encapsulation key 长度.
-const MLKEM768_EK_LEN: usize = 1184;
+pub(crate) const MLKEM768_EK_LEN: usize = 1184;
 
 /// 生成一个**结构合法**的 ML-KEM-768 encapsulation key (1184 字节).
 ///
@@ -96,7 +100,7 @@ const MLKEM768_EK_LEN: usize = 1184;
 /// 得到通过模数校验的合法 ek. 因为 Mirage 只借 ServerHello 不做真密钥派生, ek
 /// 无需对应真实私钥 —— 服务器 encapsulate against 它能成功即可. 每连接新生成
 /// (复刻真实 Chrome 每连接新密钥, 避免固定 key 成为指纹).
-fn mlkem768_valid_encap_key() -> [u8; MLKEM768_EK_LEN] {
+pub(crate) fn mlkem768_valid_encap_key() -> [u8; MLKEM768_EK_LEN] {
     const Q: u16 = 3329;
     let mut ek = [0u8; MLKEM768_EK_LEN];
     let mut rng = rand::rng();
@@ -115,6 +119,48 @@ fn mlkem768_valid_encap_key() -> [u8; MLKEM768_EK_LEN] {
     ek
 }
 
+/// 生成一个**合法**的 X25519 公钥 (32B)。用 ring 的真临时密钥对 —— 旧版直接
+/// `rand::fill` 纯随机字节: X25519 u 坐标最高位约 50% 为 1 且不满足曲线约束,
+/// 单包即可被被动 DPI 识破 (P0-03)。
+/// ring 生成实际不会失败; 万一失败退回随机 32B 且 MSB 置 0 (RFC 7748 结构不变量),
+/// 保证构造 ClientHello 永不 panic。
+fn x25519_public_key() -> [u8; 32] {
+    let rng = SystemRandom::new();
+    if let Ok(private) = EphemeralPrivateKey::generate(&agreement::X25519, &rng) {
+        if let Ok(pk) = private.compute_public_key() {
+            if pk.as_ref().len() == 32 {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(pk.as_ref());
+                return out;
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    rand::fill(&mut out);
+    out[31] &= 0x7f;
+    out
+}
+
+/// 生成一个**合法**的 P-256 公钥 (65B 未压缩点 `0x04 || X || Y`, 在曲线上)。
+/// 旧版 `rand::fill` + 前缀 0x04 的点不在曲线上, 被动 DPI 可单包识破 (P0-03)。
+/// 同 [`x25519_public_key`]: ring 生成实际不会失败, 失败退回结构占位保不 panic。
+fn p256_public_key() -> [u8; 65] {
+    let rng = SystemRandom::new();
+    if let Ok(private) = EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng) {
+        if let Ok(pk) = private.compute_public_key() {
+            if pk.as_ref().len() == 65 {
+                let mut out = [0u8; 65];
+                out.copy_from_slice(pk.as_ref());
+                return out;
+            }
+        }
+    }
+    let mut out = [0u8; 65];
+    rand::fill(&mut out);
+    out[0] = 0x04;
+    out
+}
+
 // ── 通用序列化 helper ──────────────────────────────────────────────────────
 
 fn ext(ext_type: u16, data: &[u8]) -> Vec<u8> {
@@ -126,6 +172,9 @@ fn ext(ext_type: u16, data: &[u8]) -> Vec<u8> {
 }
 
 fn sni_ext(sni_bytes: &[u8]) -> Vec<u8> {
+    // RFC 6066: host_name 上限 255 字节。调用方 (build_from_template) 已强制;
+    // 这里再断言一次防新调用方绕过。
+    debug_assert!(sni_bytes.len() <= 255, "SNI host_name must fit in 255 bytes");
     let mut entry = Vec::with_capacity(3 + sni_bytes.len());
     entry.push(0); // name_type = host_name
     entry.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
@@ -175,15 +224,12 @@ fn key_share_ext(grease_val: u16) -> Vec<u8> {
     list.extend_from_slice(&0x11ECu16.to_be_bytes());
     list.extend_from_slice(&(HYBRID_KEYSHARE_LEN as u16).to_be_bytes());
     list.extend_from_slice(&mlkem768_valid_encap_key());
-    let mut x_hybrid = [0u8; 32];
-    rand::fill(&mut x_hybrid);
-    list.extend_from_slice(&x_hybrid);
+    // X25519 尾部: 真临时公钥 (非纯随机字节, 见 x25519_public_key)
+    list.extend_from_slice(&x25519_public_key());
     // 纯 X25519 (0x001d)
-    let mut x25519 = [0u8; 32];
-    rand::fill(&mut x25519);
     list.extend_from_slice(&0x001Du16.to_be_bytes());
     list.extend_from_slice(&32u16.to_be_bytes());
-    list.extend_from_slice(&x25519);
+    list.extend_from_slice(&x25519_public_key());
 
     let mut data = Vec::with_capacity(2 + list.len());
     data.extend_from_slice(&(list.len() as u16).to_be_bytes());
@@ -250,10 +296,11 @@ pub fn build_chromium(sni_bytes: &[u8], session_id: &[u8], client_random: &[u8])
         ciphers.extend_from_slice(&c.to_be_bytes());
     }
 
-    // 各槽独立随机 GREASE 值 (JA3/JA4 排除 GREASE, 值不影响指纹哈希, 只需合法)
+    // 各槽独立随机 GREASE 值 (JA3/JA4 排除 GREASE, 值不影响指纹哈希, 只需合法)。
+    // supported_groups 与 key_share **共用同一 GREASE 值** (真实 Chromium 在这两个
+    // 槽复用同一值; 两处不一致是可识别细节, P0-03)。
     let g_sv = get_grease();
-    let g_groups = get_grease();
-    let g_ks = get_grease();
+    let g_groups_ks = get_grease();
 
     // 16 个中段扩展 (JA4 计 16 个非 GREASE 扩展)
     let mut middle: Vec<Vec<u8>> = vec![
@@ -261,7 +308,7 @@ pub fn build_chromium(sni_bytes: &[u8], session_id: &[u8], client_random: &[u8])
         ech_grease_ext(),
         ext(0x000b, EC_POINT_FORMATS),
         ext(0x0017, b""),                 // extended_master_secret
-        supported_groups_ext(g_groups),
+        supported_groups_ext(g_groups_ks),
         ext(0x002d, PSK_MODES),
         ext(0x0023, b""),                 // session_ticket
         ext(0xff01, b"\x00"),             // renegotiation_info
@@ -271,7 +318,7 @@ pub fn build_chromium(sni_bytes: &[u8], session_id: &[u8], client_random: &[u8])
         sni_ext(sni_bytes),
         ext(0x44cd, ALPS),
         ext(0x000d, SIGALGS),
-        key_share_ext(g_ks),
+        key_share_ext(g_groups_ks),
         ext(0x001b, CERT_COMPRESS),
     ];
 
@@ -343,22 +390,16 @@ fn ff_key_share_ext() -> Vec<u8> {
     list.extend_from_slice(&0x11ECu16.to_be_bytes());
     list.extend_from_slice(&(HYBRID_KEYSHARE_LEN as u16).to_be_bytes());
     list.extend_from_slice(&mlkem768_valid_encap_key());
-    let mut xh = [0u8; 32];
-    rand::fill(&mut xh);
-    list.extend_from_slice(&xh);
-    // ② 纯 X25519 (32 随机)
-    let mut x = [0u8; 32];
-    rand::fill(&mut x);
+    // X25519 尾部: 真临时公钥
+    list.extend_from_slice(&x25519_public_key());
+    // ② 纯 X25519: 真临时公钥
     list.extend_from_slice(&0x001Du16.to_be_bytes());
     list.extend_from_slice(&32u16.to_be_bytes());
-    list.extend_from_slice(&x);
-    // ③ secp256r1 (65): 未压缩点 04||64 随机 (对端选 MLKEM, 不实际用它, 只需结构合法)
-    let mut p = [0u8; 65];
-    rand::fill(&mut p);
-    p[0] = 0x04;
+    list.extend_from_slice(&x25519_public_key());
+    // ③ secp256r1: 真临时公钥 (65B 未压缩点, 在曲线上; 旧版随机字节不在曲线上可被识破)
     list.extend_from_slice(&0x0017u16.to_be_bytes());
     list.extend_from_slice(&65u16.to_be_bytes());
-    list.extend_from_slice(&p);
+    list.extend_from_slice(&p256_public_key());
 
     let mut data = Vec::with_capacity(2 + list.len());
     data.extend_from_slice(&(list.len() as u16).to_be_bytes());
@@ -466,11 +507,9 @@ fn ok_key_share_ext(grease: u16) -> Vec<u8> {
     list.extend_from_slice(&grease.to_be_bytes());
     list.extend_from_slice(&1u16.to_be_bytes());
     list.push(0x00);
-    let mut x = [0u8; 32];
-    rand::fill(&mut x);
     list.extend_from_slice(&0x001Du16.to_be_bytes());
     list.extend_from_slice(&32u16.to_be_bytes());
-    list.extend_from_slice(&x);
+    list.extend_from_slice(&x25519_public_key());
     let mut data = Vec::with_capacity(2 + list.len());
     data.extend_from_slice(&(list.len() as u16).to_be_bytes());
     data.extend_from_slice(&list);
@@ -492,6 +531,8 @@ pub fn build_okhttp(sni_bytes: &[u8], session_id: &[u8], client_random: &[u8]) -
     while g_last == g_first {
         g_last = get_grease();
     }
+    // supported_groups 与 key_share 共用同一 GREASE 值 (与 build_chromium 一致, P0-03)
+    let g_groups_ks = get_grease();
 
     // 固定顺序 16 个扩展 (padding 之外)
     let mut exts_bytes = Vec::new();
@@ -500,14 +541,14 @@ pub fn build_okhttp(sni_bytes: &[u8], session_id: &[u8], client_random: &[u8]) -
         sni_ext(sni_bytes),
         ext(0x0017, b""),
         ext(0xff01, b"\x00"),
-        ok_supported_groups_ext(get_grease()),
+        ok_supported_groups_ext(g_groups_ks),
         ext(0x000b, EC_POINT_FORMATS),
         ext(0x0023, b""),
         ext(0x0010, ALPN),
         ext(0x0005, STATUS_REQUEST),
         ext(0x000d, OKHTTP_SIGALGS),
         ext(0x0012, b""),
-        ok_key_share_ext(get_grease()),
+        ok_key_share_ext(g_groups_ks),
         ext(0x002d, PSK_MODES),
         ok_supported_versions_ext(get_grease()),
         ext(0x001b, CERT_COMPRESS),
@@ -535,15 +576,23 @@ pub enum Profile {
 }
 
 /// 加权随机选一个 profile (贴近真实桌面浏览器份额, 大头仍是 Chrome).
+///
+/// **进程级固定** (首次调用抽取一次, `OnceLock` 缓存): 旧版每连接跨 OS 随机轮换,
+/// 同一节点到同一伪装站的连接会在短时间窗口内混合出现 Chrome→FF→Chrome 的指纹
+/// 跳变 —— 这本身就是主动探测可识别的行为特征 (P0-03)。固定后单进程/节点指纹
+/// 一致, 多样性由跨进程/节点保证 (部署上已足够)。
 fn pick_profile() -> Profile {
-    let r: f64 = rand::rng().random_range(0.0..1.0);
-    if r < 0.60 {
-        Profile::Chromium
-    } else if r < 0.85 {
-        Profile::Firefox
-    } else {
-        Profile::OkHttp
-    }
+    static PINNED: OnceLock<Profile> = OnceLock::new();
+    *PINNED.get_or_init(|| {
+        let r: f64 = rand::rng().random_range(0.0..1.0);
+        if r < 0.60 {
+            Profile::Chromium
+        } else if r < 0.85 {
+            Profile::Firefox
+        } else {
+            Profile::OkHttp
+        }
+    })
 }
 
 /// 生成 ClientHello + client_random. session_id 携带 Mirage 的 Poly1305 认证 token
@@ -576,6 +625,7 @@ pub fn build_client_hello_with_random(
     }
 }
 
+#[cfg(test)]
 fn u16be(b: &[u8], off: usize) -> Option<usize> {
     Some(u16::from_be_bytes([*b.get(off)?, *b.get(off + 1)?]) as usize)
 }
@@ -600,47 +650,60 @@ fn patch_u24(b: &mut [u8], off: usize, delta: isize) {
 /// - session_id (偏移 44, 32B) ← Mirage Poly1305 认证 token (`session_id`)
 /// - SNI ← `server_name` (camouflage_host; 变长 -> 重编 server_name 扩展 + 修 record/handshake/extensions 三层长度)
 ///
-/// 其余字节 (cipher_suites / 扩展顺序 / GREASE / key_share / ECH) 原样保留 -> JA3/JA4 与真实抓包完全一致。
-/// 模板非法 (非 TLS1.3 CH / session_id≠32 / 无 SNI 扩展 / 长度越界) 返 `None`, 调用方落回内置轮换。
+/// 另对模板做**动态字段刷新** (等长替换, 不动任何长度字段): GREASE 槽、key_share
+/// 临时公钥、ECH 密文/payload —— 否则同一模板每连接重放同一份静态 key_share/ECH
+/// = 被动可辨指纹 (P0-03)。
+/// 模板非法 (非 TLS1.3 CH / session_id≠32 / 无 SNI 扩展 / 长度越界 / 含
+/// pre_shared_key 或 early_data / SNI > 255B / record 超 16384B) 返 `None`,
+/// 调用方落回内置轮换。
 pub fn build_from_template(
     tpl: &[u8],
     server_name: &[u8],
     session_id: &[u8; 32],
     client_random: &[u8; 32],
 ) -> Option<Vec<u8>> {
-    // record: 0x16 ... ; handshake: 0x01 ; session_id_len 在偏移 43
-    if tpl.len() < 44 || tpl[0] != 0x16 || tpl[5] != 0x01 {
+    // RFC 6066: host_name 上限 255 字节。
+    if server_name.is_empty() || server_name.len() > 255 {
         return None;
     }
-    if tpl[43] as usize != 32 {
+    // 解析 CH 头: 0x16 record + 0x01 ClientHello + record/hs 边界 +
+    // version/random/session_id/cipher_suites/compression (session_id_len 在偏移 43)。
+    let ch = tls_parse::parse_client_hello(tpl)?;
+    if ch.session_id.len() != 32 {
         return None; // Mirage token 必须占满 32B session_id
     }
-    let mut p = 44 + 32; // 跳过 session_id, 到 cipher_suites
-    let cs_len = u16be(tpl, p)?;
-    p += 2 + cs_len;
-    let comp_len = *tpl.get(p)? as usize;
-    p += 1 + comp_len;
-    let ext_total_off = p;
-    let ext_total = u16be(tpl, p)?;
-    p += 2;
-    let ext_end = p.checked_add(ext_total)?;
+    let ext_total_off = ch.extensions_len_offset?; // 无扩展长度字段 → 无法替换 SNI
+    let ext_end = ch.extensions_end;
     if ext_end > tpl.len() {
         return None;
     }
-    // 走扩展链找 server_name (0x0000)
+    let cs_len = ch.cipher_suites.len();
+    // 走扩展链找 server_name (0x0000); 同时拒绝含 pre_shared_key (0x0029) /
+    // early_data (0x002a) 的模板 —— 重放它们会让真实服务器尝试 PSK/early-data
+    // 恢复, 而 Mirage 没有对应会话状态, 握手必败且可识别 (P0-03)。
     let (mut sni_off, mut sni_total) = (0usize, 0usize);
-    while p + 4 <= ext_end {
-        let etype = u16be(tpl, p)?;
-        let elen = u16be(tpl, p + 2)?;
-        if etype == 0x0000 {
-            sni_off = p;
-            sni_total = 4 + elen;
-            break;
+    let mut rejected = false;
+    // 最后一个完整解析扩展的末尾位置 (区分"扩展链越界"与"尾部残字节", 见下)。
+    let mut exts_stop = ext_total_off + 2;
+    let walk_ok = tls_parse::walk_extensions(tpl, ext_total_off + 2, ext_end, |ext| {
+        exts_stop = ext.data_offset + ext.data.len();
+        match ext.ext_type {
+            0x0029 | 0x002a => rejected = true,
+            0x0000 if sni_total == 0 => {
+                sni_off = ext.offset;
+                sni_total = 4 + ext.data.len();
+            }
+            _ => {}
         }
-        p += 4 + elen;
-    }
-    if sni_total == 0 || sni_off + sni_total > ext_end {
+    });
+    if rejected || sni_total == 0 || sni_off + sni_total > ext_end {
         return None; // 模板无 SNI 或越界, 无法替换
+    }
+    // walk_extensions 返回 false 有两种情形, 与原手写版对齐:
+    // - 某扩展数据越过 ext_end (链越界) → 拒绝;
+    // - 尾部残 1-3 字节 (不足一个扩展头) → 只要已找到 SNI 即容忍 (原版 while 循环同样静默退出)。
+    if !walk_ok && ext_end - exts_stop >= 4 {
+        return None; // 扩展链越界
     }
 
     // 拼接: [..sni_off] + 新 server_name 扩展 + [sni_off+sni_total..]
@@ -655,11 +718,187 @@ pub fn build_from_template(
     out[11..43].copy_from_slice(client_random);
     out[44..76].copy_from_slice(session_id);
 
-    // 修三层长度 (SNI 扩展在三者内部, 各加 delta)
+    // 修三层长度 (SNI 扩展在三者内部, 各加 delta); record 长度不得超 TLS 明文上限,
+    // 且三层长度均不可下溢为负。
+    let new_record_len = u16::from_be_bytes([out[3], out[4]]) as isize + delta;
+    let new_hs_len = u32::from_be_bytes([0, out[6], out[7], out[8]]) as isize + delta;
+    let new_ext_len = u16::from_be_bytes([out[ext_total_off], out[ext_total_off + 1]]) as isize + delta;
+    if !(0..=16384).contains(&new_record_len)
+        || !(0..=16384).contains(&new_hs_len)
+        || !(0..=16384).contains(&new_ext_len)
+    {
+        return None;
+    }
     patch_u16(&mut out, 3, delta); // record length
     patch_u24(&mut out, 6, delta); // handshake body length (uint24)
     patch_u16(&mut out, ext_total_off, delta); // extensions total length
+
+    // 动态字段刷新 (等长替换, 不影响三层长度与 JA4): cipher 首槽 GREASE +
+    // 扩展里的 GREASE 槽 / key_share 临时公钥 / ECH 密文与 payload。
+    let new_ext_total = new_ext_len as usize;
+    let new_ext_start = ext_total_off + 2;
+    let new_ext_end = new_ext_start.checked_add(new_ext_total)?;
+    if new_ext_end > out.len() {
+        return None;
+    }
+    let cipher_grease_off = if cs_len >= 2 { Some(76 + 2) } else { None };
+    refresh_dynamic_fields(&mut out, new_ext_start, new_ext_end, cipher_grease_off);
     Some(out)
+}
+
+/// 就地刷新 ClientHello 模板里的"动态字段" (全部**等长**替换, 不动任何长度字段,
+/// 故不影响 JA3/JA4 与三层长度):
+/// - GREASE 槽: cipher 首槽 / 书挡扩展类型 / supported_versions、supported_groups、
+///   key_share 首条目 —— 旧版原样重放抓包时的静态 GREASE 值 = 可识别细节。
+///   书挡 (扩展类型位 GREASE) 的值互异 (重复扩展类型会被真实服务器拒)。
+/// - key_share (0x0033): 每条目换全新合法临时公钥 (X25519 32B / P-256 65B /
+///   X25519MLKEM768 1216B) —— 旧版重放同一份静态公钥 = 被动指纹。
+/// - ECH (0xfe0d): 随机化 enc + payload (若存在)。
+///
+/// 畸形/截断结构直接停止刷新, 绝不 panic。
+fn refresh_dynamic_fields(
+    out: &mut [u8],
+    ext_start: usize,
+    ext_end: usize,
+    cipher_grease_off: Option<usize>,
+) {
+    // 内容位 GREASE (versions/groups/key_share 首条目) 共用一个刷新值 ——
+    // 与 build_chromium/build_okhttp 的 groups==key_share 约束一致。
+    let g_content = get_grease();
+
+    // cipher 首槽 GREASE (偏移固定, 等长替换)
+    if let Some(off) = cipher_grease_off {
+        if off + 2 <= out.len() && is_grease_val(u16::from_be_bytes([out[off], out[off + 1]])) {
+            out[off..off + 2].copy_from_slice(&g_content.to_be_bytes());
+        }
+    }
+
+    // 先扫一遍收集扩展槽与 GREASE 书挡位置 (避免边遍历边改类型导致重解析错位)
+    #[derive(Clone, Copy)]
+    struct Slot {
+        etype_off: usize,
+        data_off: usize,
+        data_len: usize,
+        etype: u16,
+    }
+    let mut slots: Vec<Slot> = Vec::new();
+    let _ = tls_parse::walk_extensions(out, ext_start, ext_end, |ext| {
+        slots.push(Slot {
+            etype_off: ext.offset,
+            data_off: ext.data_offset,
+            data_len: ext.data.len(),
+            etype: ext.ext_type,
+        });
+    });
+
+    // GREASE 书挡 (扩展类型位): 每槽换新值且互异。
+    let grease_slots: Vec<usize> = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| is_grease_val(s.etype))
+        .map(|(i, _)| i)
+        .collect();
+    for (idx, &si) in grease_slots.iter().enumerate() {
+        let v = if idx > 0 {
+            // 与前一书挡值互异 (书挡只要求彼此不同)
+            let prev = u16::from_be_bytes([
+                out[slots[grease_slots[idx - 1]].etype_off],
+                out[slots[grease_slots[idx - 1]].etype_off + 1],
+            ]);
+            let mut v = get_grease();
+            while v == prev {
+                v = get_grease();
+            }
+            v
+        } else {
+            get_grease()
+        };
+        let off = slots[si].etype_off;
+        out[off..off + 2].copy_from_slice(&v.to_be_bytes());
+    }
+
+    for s in &slots {
+        let d = s.data_off;
+        let l = s.data_len;
+        match s.etype {
+            // key_share: 每条目换全新合法临时公钥 (等长替换)。
+            0x0033 if d + l <= out.len() => {
+                refresh_key_share_list(&mut out[d..d + l], g_content);
+            }
+            // supported_groups: data = [list_len 2][groups...], 首条目 (GREASE)
+            // 在 d+2 —— 与 key_share 共用刷新值。
+            0x000a if l >= 4 && is_grease_val(u16::from_be_bytes([out[d + 2], out[d + 3]])) => {
+                out[d + 2..d + 4].copy_from_slice(&g_content.to_be_bytes());
+            }
+            // supported_versions 首条目 GREASE (data: [len][ver...])。
+            0x002b if l >= 3 && is_grease_val(u16::from_be_bytes([out[d + 1], out[d + 2]])) => {
+                out[d + 1..d + 3].copy_from_slice(&g_content.to_be_bytes());
+            }
+            // ECH: 随机化 enc + payload。
+            0xfe0d if d + l <= out.len() => {
+                refresh_ech_payload(&mut out[d..d + l]);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 把 key_share 扩展 data (list_len + 条目序列) 里的每个条目换成全新合法临时
+/// 公钥 (等长替换)。GREASE 首条目换值; 不支持的 group/长度保持原样。
+fn refresh_key_share_list(data: &mut [u8], grease_shared: u16) {
+    if data.len() < 2 {
+        return;
+    }
+    let list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+    if 2 + list_len > data.len() {
+        return;
+    }
+    let end = 2 + list_len;
+    let mut p = 2;
+    while p + 4 <= end {
+        let group = u16::from_be_bytes([data[p], data[p + 1]]);
+        let klen = u16::from_be_bytes([data[p + 2], data[p + 3]]) as usize;
+        if p + 4 + klen > end {
+            break;
+        }
+        if is_grease_val(group) {
+            data[p..p + 2].copy_from_slice(&grease_shared.to_be_bytes());
+        }
+        let key = &mut data[p + 4..p + 4 + klen];
+        match (group, klen) {
+            (0x001d, 32) => key.copy_from_slice(&x25519_public_key()),
+            (0x0017, 65) => key.copy_from_slice(&p256_public_key()),
+            (0x11ec, HYBRID_KEYSHARE_LEN) => {
+                key[..MLKEM768_EK_LEN].copy_from_slice(&mlkem768_valid_encap_key());
+                key[MLKEM768_EK_LEN..].copy_from_slice(&x25519_public_key());
+            }
+            _ => {}
+        }
+        p += 4 + klen;
+    }
+}
+
+/// 随机化 ECH (0xfe0d) 的 enc + payload (等长)。结构:
+/// `[type 1][kdf 2][aead 2][cid 1][enc_len 2][enc N][payload_len 2][payload M]`
+/// (build_chromium/build_firefox 的 ECH 均此布局)。
+fn refresh_ech_payload(data: &mut [u8]) {
+    // 最小结构: 1+2+2+1+2+2 = 10B (enc_len=0, payload_len=0)
+    if data.len() < 10 {
+        return;
+    }
+    let enc_len = u16::from_be_bytes([data[6], data[7]]) as usize;
+    let enc_start = 8;
+    let payload_len_off = enc_start + enc_len;
+    if payload_len_off + 2 > data.len() {
+        return;
+    }
+    let payload_len = u16::from_be_bytes([data[payload_len_off], data[payload_len_off + 1]]) as usize;
+    let payload_start = payload_len_off + 2;
+    if payload_start + payload_len > data.len() {
+        return;
+    }
+    rand::fill(&mut data[enc_start..payload_len_off]);
+    rand::fill(&mut data[payload_start..payload_start + payload_len]);
 }
 
 /// 指定 profile 构造 (供 dump/测试用, 不轮换)。
@@ -934,5 +1173,256 @@ mod template_tests {
         let malformed = [0xFFu8; 128];
         let fp = ja4(&malformed);
         assert!(fp.starts_with('t'));
+    }
+
+    // ── P0-03: 真临时公钥 / GREASE 对齐 / 模板刷新与拒绝 ────────────────────────
+
+    /// 走扩展链收集全部 key_share (0x0033) 条目: Vec<(group, key 字节)> (保持列表顺序)。
+    fn key_share_entries(ch: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut p = 44 + ch[43] as usize;
+        let cs = u16be(ch, p).expect("cipher len");
+        p += 2 + cs;
+        let comp = ch[p] as usize;
+        p += 1 + comp;
+        let total = u16be(ch, p).expect("ext total");
+        p += 2;
+        let end = p + total;
+        let mut out = Vec::new();
+        while p + 4 <= end {
+            let t = u16be(ch, p).expect("ext type");
+            let l = u16be(ch, p + 2).expect("ext len");
+            let d = p + 4;
+            if d + l > ch.len() {
+                break;
+            }
+            if t == 0x0033 && l >= 2 {
+                // data: list_len(2) + 条目(group 2, klen 2, key klen)
+                let list_len = u16be(ch, d).expect("ks list len");
+                let qend = (d + 2 + list_len).min(d + l);
+                let mut q = d + 2;
+                while q + 4 <= qend {
+                    let g = u16be(ch, q).expect("ks group") as u16;
+                    let kl = u16be(ch, q + 2).expect("ks klen");
+                    if q + 4 + kl > ch.len() {
+                        break;
+                    }
+                    out.push((g, ch[q + 4..q + 4 + kl].to_vec()));
+                    q += 4 + kl;
+                }
+            }
+            p += 4 + l;
+        }
+        out
+    }
+
+    /// supported_groups (0x000a) 首条目的值 (Chromium/OkHttp 首槽为 GREASE)。
+    fn first_group_value(ch: &[u8]) -> Option<u16> {
+        let mut p = 44 + ch[43] as usize;
+        let cs = u16be(ch, p)?;
+        p += 2 + cs;
+        let comp = *ch.get(p)? as usize;
+        p += 1 + comp;
+        let total = u16be(ch, p)?;
+        p += 2;
+        let end = p + total;
+        while p + 4 <= end {
+            let t = u16be(ch, p)?;
+            let l = u16be(ch, p + 2)?;
+            let d = p + 4;
+            if d + l > ch.len() {
+                break;
+            }
+            if t == 0x000a && l >= 4 {
+                // data: list_len(2) + groups; 首条目 = list 首 2B
+                return Some(u16::from_be_bytes([ch[d + 2], ch[d + 3]]));
+            }
+            p += 4 + l;
+        }
+        None
+    }
+
+    /// ECH (0xfe0d) 的 payload 字节 (结构: [type 1][kdf 2][aead 2][cid 1][enc_len 2][enc N][payload_len 2][payload M])。
+    fn ech_payload_of(ch: &[u8]) -> Option<Vec<u8>> {
+        let mut p = 44 + ch[43] as usize;
+        let cs = u16be(ch, p)?;
+        p += 2 + cs;
+        let comp = *ch.get(p)? as usize;
+        p += 1 + comp;
+        let total = u16be(ch, p)?;
+        p += 2;
+        let end = p + total;
+        while p + 4 <= end {
+            let t = u16be(ch, p)?;
+            let l = u16be(ch, p + 2)?;
+            let d = p + 4;
+            if d + l > ch.len() {
+                break;
+            }
+            if t == 0xfe0d {
+                if l < 10 {
+                    return None;
+                }
+                let enc_len = u16be(ch, d + 6)?;
+                let pl_off = d + 8 + enc_len;
+                if pl_off + 2 > d + l {
+                    return None;
+                }
+                let pl_len = u16be(ch, pl_off)?;
+                if pl_off + 2 + pl_len > d + l {
+                    return None;
+                }
+                return Some(ch[pl_off + 2..pl_off + 2 + pl_len].to_vec());
+            }
+            p += 4 + l;
+        }
+        None
+    }
+
+    #[test]
+    fn chromium_key_share_uses_valid_ephemeral_x25519_keys() {
+        let ch = build_chromium(b"example.com", &[0x11u8; 32], &[0x22u8; 32]);
+        let entries = key_share_entries(&ch);
+        // X25519MLKEM768 混合条目 (1216B) + 纯 X25519 (32B)
+        assert!(entries.iter().any(|(g, k)| *g == 0x11ec && k.len() == 1216));
+        let pure = entries.iter().find(|(g, _)| *g == 0x001d).expect("纯 X25519 条目");
+        assert_eq!(pure.1.len(), 32);
+        // 真临时公钥 (ring 生成): X25519 u 坐标最高位恒 0 —— 旧版 rand::fill 纯随机
+        // 字节约 50% 为 1, 单包即可被被动 DPI 识破 (P0-03)。
+        assert_eq!(pure.1[31] & 0x80, 0, "X25519 u 坐标最高位必须为 0");
+        // 混合条目的 X25519 尾部 (偏移 1184) 同样合法。
+        let hyb = entries.iter().find(|(g, _)| *g == 0x11ec).expect("MLKEM 混合条目");
+        assert_eq!(hyb.1[1184 + 31] & 0x80, 0);
+        // 两次构造公钥必须不同 (真临时密钥, 非固定值)
+        let ch2 = build_chromium(b"example.com", &[0x11u8; 32], &[0x22u8; 32]);
+        let pure2 = key_share_entries(&ch2)
+            .into_iter()
+            .find(|(g, _)| *g == 0x001d)
+            .expect("纯 X25519 条目");
+        assert_ne!(pure.1, pure2.1, "key_share 公钥必须每连接不同");
+    }
+
+    #[test]
+    fn firefox_key_share_p256_point_passes_ring_curve_check() {
+        let ch = build_firefox(b"example.com", &[0u8; 32], &[0u8; 32]);
+        let entries = key_share_entries(&ch);
+        let p = entries.iter().find(|(g, _)| *g == 0x0017).expect("P-256 条目");
+        assert_eq!(p.1.len(), 65);
+        assert_eq!(p.1[0], 0x04, "未压缩点前缀");
+        // ring 曲线检查: agree_ephemeral 会校验 peer 公钥在曲线上且非无穷远点;
+        // 旧版 rand::fill + 0x04 前缀的假点不在曲线上, 会被 ring 拒绝。
+        let rng = ring::rand::SystemRandom::new();
+        let priv_key =
+            ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng).unwrap();
+        let unparsed = ring::agreement::UnparsedPublicKey::new(&ring::agreement::ECDH_P256, &p.1);
+        ring::agreement::agree_ephemeral(priv_key, &unparsed, |shared| shared.len())
+            .expect("P-256 公钥必须在曲线上 (ring 检查)");
+        // 负控: 随机 65B + 0x04 前缀 (旧版假点) 必须被 ring 拒绝 —— 证明上面的
+        // 检查确实在做曲线校验而非恒真。
+        let mut bogus = [0u8; 65];
+        rand::fill(&mut bogus);
+        bogus[0] = 0x04;
+        let priv_key =
+            ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng).unwrap();
+        let unparsed = ring::agreement::UnparsedPublicKey::new(&ring::agreement::ECDH_P256, &bogus);
+        assert!(
+            ring::agreement::agree_ephemeral(priv_key, &unparsed, |shared| shared.len()).is_err(),
+            "不在曲线上的点必须被 ring 拒绝"
+        );
+    }
+
+    #[test]
+    fn grease_shared_between_supported_groups_and_key_share() {
+        // Chromium & OkHttp: supported_groups 首条目 GREASE 必须 == key_share 首条目 GREASE
+        // (真实浏览器在这两个槽复用同一值; 不一致是可识别细节, P0-03)。
+        for ch in [
+            build_chromium(b"example.com", &[0u8; 32], &[0u8; 32]),
+            build_okhttp(b"example.com", &[0u8; 32], &[0u8; 32]),
+        ] {
+            let g = first_group_value(&ch).expect("supported_groups");
+            assert!(is_grease_val(g), "首条目必须是 GREASE 值");
+            let ks = key_share_entries(&ch);
+            let ks_first = ks.first().expect("key_share 首条目 (GREASE 占位)");
+            assert_eq!(g, ks_first.0, "supported_groups 与 key_share 必须共用同一 GREASE 值");
+        }
+    }
+
+    /// 在扩展链末尾追加一个扩展并修三层长度字段 (构造测试模板用)。
+    fn append_extension(ch: &[u8], etype: u16, data: &[u8]) -> Vec<u8> {
+        let mut p = 44 + ch[43] as usize;
+        let cs = u16be(ch, p).expect("cipher len");
+        p += 2 + cs;
+        let comp = ch[p] as usize;
+        p += 1 + comp;
+        let ext_total_off = p;
+        let ext_total = u16be(ch, p).expect("ext total");
+        let insert_at = ext_total_off + 2 + ext_total;
+        let delta = (4 + data.len()) as isize;
+        let mut out = ch.to_vec();
+        let mut ext = etype.to_be_bytes().to_vec();
+        ext.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        ext.extend_from_slice(data);
+        out.splice(insert_at..insert_at, ext);
+        patch_u16(&mut out, 3, delta);
+        patch_u24(&mut out, 6, delta);
+        patch_u16(&mut out, ext_total_off, delta);
+        out
+    }
+
+    #[test]
+    fn build_from_template_rejects_psk_and_early_data() {
+        let tpl = build_chromium(b"example.com", &[0x11u8; 32], &[0x22u8; 32]);
+        let sid = [0x11u8; 32];
+        let rnd = [0x22u8; 32];
+        // pre_shared_key (0x0029) / early_data (0x002a): 重放它们会让真实服务器尝试
+        // PSK/early-data 恢复, 而 Mirage 没有对应会话状态 (P0-03)。
+        for etype in [0x0029u16, 0x002au16] {
+            let bad = append_extension(&tpl, etype, &[0u8; 8]);
+            assert!(
+                build_from_template(&bad, b"apple.com", &sid, &rnd).is_none(),
+                "含 0x{etype:04x} 的模板必须被拒"
+            );
+        }
+    }
+
+    #[test]
+    fn build_from_template_refreshes_key_share_grease_and_ech() {
+        let sid0 = [0x11u8; 32];
+        let rnd0 = [0x22u8; 32];
+        let tpl = build_chromium(b"example.com", &sid0, &rnd0);
+        let sid1 = [0xABu8; 32];
+        let rnd1 = [0xCDu8; 32];
+        let out = build_from_template(&tpl, b"apple.com", &sid1, &rnd1).expect("replay");
+
+        // key_share: 条目数/group/长度不变 (等长刷新, 不破坏结构), 但公钥已换血。
+        let orig = key_share_entries(&tpl);
+        let new = key_share_entries(&out);
+        assert_eq!(orig.len(), new.len(), "key_share 条目数不变");
+        for (o, n) in orig.iter().zip(&new) {
+            if is_grease_val(o.0) {
+                // GREASE 占位条目: group 值会被刷新, 但仍是合法 GREASE 值。
+                assert!(is_grease_val(n.0), "GREASE 占位条目刷新后仍是 GREASE");
+            } else {
+                assert_eq!(o.0, n.0, "group 不变");
+            }
+            assert_eq!(o.1.len(), n.1.len(), "key 长度不变");
+        }
+        let x_o = orig.iter().find(|(g, _)| *g == 0x001d).unwrap();
+        let x_n = new.iter().find(|(g, _)| *g == 0x001d).unwrap();
+        assert_ne!(x_o.1, x_n.1, "key_share 公钥必须动态刷新 (不重放模板静态 key)");
+        assert_eq!(x_n.1[31] & 0x80, 0, "刷新后的 X25519 公钥仍须合法 (MSB=0)");
+        // ECH payload 已刷新
+        let ech_o = ech_payload_of(&tpl).expect("tpl ECH");
+        let ech_n = ech_payload_of(&out).expect("out ECH");
+        assert_ne!(ech_o, ech_n, "ECH payload 必须动态刷新");
+        // 刷新后 groups 与 key_share 仍共用同一 GREASE 值
+        let g = first_group_value(&out).expect("supported_groups");
+        assert_eq!(g, new[0].0, "刷新后 groups 与 key_share 仍共用同一 GREASE 值");
+
+        // 长 SNI 拒绝 (RFC 6066: host_name 上限 255B)
+        let long_sni = vec![b'a'; 256];
+        assert!(build_from_template(&tpl, &long_sni, &sid1, &rnd1).is_none());
+        // 255B 边界内仍可用
+        let max_sni = vec![b'a'; 255];
+        assert!(build_from_template(&tpl, &max_sni, &sid1, &rnd1).is_some());
     }
 }

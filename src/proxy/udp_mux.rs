@@ -9,13 +9,14 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
 
 use crate::proxy::pool::WarmPool;
+use crate::proxy::rate_limit::DeviceBuckets;
 
 /// mux 模式 sentinel: 客户端在共享隧道上首个 send_data 发此单字节。
 /// 服务端 control 分派: len==1 && [0]==0x01 → mux relay。
@@ -236,11 +237,36 @@ const MUX_MAX_SIDS_PER_TUNNEL: usize = 512;
 /// 就别死等 IDLE_TIMEOUT(60s) 白占 sid, 尽快释放 → 客户端回落 TCP。收到任一下行后转常规 idle。
 pub const MUX_FIRST_DOWNLINK: Duration = Duration::from_secs(8);
 
+/// MUX per-flow 下行治理注入 (生产路径 transparent_udp 按流提供): 下行 policing 桶 +
+/// 字节计数器 (down_ctr/conn_ctr, 供关闭汇总与 WebUI 登记) + 共享双向活动时钟。
+/// 缺省 [`MuxFlowStats::default`] = 不限速 / 零计数 (测试与无治理路径)。
+#[derive(Clone)]
+pub struct MuxFlowStats {
+    pub down_buckets: Option<Arc<DeviceBuckets>>,
+    pub down_ctr: Arc<AtomicU64>,
+    pub conn_ctr: Option<crate::monitor::ConnCounter>,
+    /// 共享双向活动戳 (ms, 进程启动起 monotonic): 主循环上行 store, demux 下行 store,
+    /// per-flow 上行泵据此算 idle 超时 —— 单向流不被 60s 误杀。
+    pub activity: Arc<AtomicU64>,
+}
+
+impl Default for MuxFlowStats {
+    fn default() -> Self {
+        Self {
+            down_buckets: None,
+            down_ctr: Arc::new(AtomicU64::new(0)),
+            conn_ctr: None,
+            activity: Arc::new(AtomicU64::new(crate::proxy::transparent_udp::now_ms())),
+        }
+    }
+}
+
 struct FlowEntry {
     reply: Arc<UdpSocket>,
     client: SocketAddrV4,
     /// demux 泵路由到该 sid 的首个下行时置 true, 供 per-flow 上行泵判快拆 (见 MUX_FIRST_DOWNLINK)。
     got_downlink: Arc<AtomicBool>,
+    stats: MuxFlowStats,
 }
 
 /// 客户端一条共享 mux 隧道。多条 UDP 流按 sid 复用: 上行经共享 writer 泵合帧发出,
@@ -314,10 +340,32 @@ impl MuxTunnel {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .get(&sid)
-                                .map(|e| (e.reply.clone(), e.client, e.got_downlink.clone()));
-                            if let Some((reply, client, got)) = entry {
+                                .map(|e| {
+                                    (
+                                        e.reply.clone(),
+                                        e.client,
+                                        e.got_downlink.clone(),
+                                        e.stats.clone(),
+                                    )
+                                });
+                            if let Some((reply, client, got, stats)) = entry {
                                 got.store(true, Ordering::Relaxed); // 标记有下行 (含合法零长报文), 解除 per-flow 快拆
-                                let _ = reply.send_to(&payload, SocketAddr::V4(client)).await;
+                                stats.activity.store(
+                                    crate::proxy::transparent_udp::now_ms(),
+                                    Ordering::Relaxed,
+                                );
+                                // 下行限速 (policing): 令牌不足丢本报文; 只计已投递字节。
+                                if stats
+                                    .down_buckets
+                                    .as_ref()
+                                    .is_none_or(|b| b.down.try_consume(payload.len()))
+                                {
+                                    let _ = reply.send_to(&payload, SocketAddr::V4(client)).await;
+                                    stats.down_ctr.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                                    if let Some(c) = stats.conn_ctr {
+                                        c.down(payload.len() as u64);
+                                    }
+                                }
                             }
                         }
                     }
@@ -362,12 +410,32 @@ impl MuxTunnel {
         reply: Arc<UdpSocket>,
         client: SocketAddrV4,
     ) -> Option<(SidGuard, Arc<AtomicBool>)> {
+        self.try_register_with_stats(sid, reply, client, None)
+    }
+
+    /// [`try_register`] + 下行治理注入 (限速桶/字节计数/共享活动时钟)。stats=None 时
+    /// 用缺省 (不限速/零计数), 行为与 [`try_register`] 完全一致。
+    pub fn try_register_with_stats(
+        self: &Arc<Self>,
+        sid: u32,
+        reply: Arc<UdpSocket>,
+        client: SocketAddrV4,
+        stats: Option<MuxFlowStats>,
+    ) -> Option<(SidGuard, Arc<AtomicBool>)> {
         let got_downlink = Arc::new(AtomicBool::new(false));
         let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
         if flows.len() >= MUX_MAX_SIDS_PER_TUNNEL {
             return None;
         }
-        flows.insert(sid, FlowEntry { reply, client, got_downlink: got_downlink.clone() });
+        flows.insert(
+            sid,
+            FlowEntry {
+                reply,
+                client,
+                got_downlink: got_downlink.clone(),
+                stats: stats.unwrap_or_default(),
+            },
+        );
         Some((SidGuard { mtun: self.clone(), sid }, got_downlink))
     }
     /// 共享上行发送端: per-flow 上行泵把封好 sid 的帧推进来, 由 writer 泵合帧发出。

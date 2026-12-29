@@ -124,6 +124,30 @@ port_holder() {
     ss $flag "sport = :$port" 2>/dev/null | head -1
 }
 
+# ── 严格白名单校验 (审计 P0-13 / P1-17: 无效输入一律 fail-closed, 绝不带病继续) ──
+# 网卡名: 仅字母数字与 _ . : @ - (覆盖 eth0 / wlan0 / br-0 / veth0@ifb0 等; ≤15 字符)
+valid_iface_name() { [[ "$1" =~ ^[a-zA-Z0-9_.:@-]{1,15}$ ]]; }
+# 设备备注名 (WG peer 配置会用它做文件名): 仅字母数字与 _ - (≤32 字符, 防路径注入)
+valid_dev_name() { [[ "$1" =~ ^[a-zA-Z0-9_-]{1,32}$ ]]; }
+# 端口: 整数 1..=65535 (10# 前缀防前导 0 被当八进制)
+valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+# 是否为 IP 字面量 (v4 点分十进制 / 任意含 ':' 的 v6 形态): 用于判定服务端地址是不是域名
+is_ip_literal() {
+    local h=$1
+    [[ "$h" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && return 0
+    [[ "$h" == *:* ]] && return 0
+    return 1
+}
+# 反复询问直到端口合法 (无效即重问, 绝不拿非法端口继续 = fail closed)
+ask_numeric_port() { # prompt [default] → stdout 端口
+    local prompt=$1 default=${2:-} p
+    while :; do
+        p=$(ask "$prompt" "$default")
+        if valid_port "$p"; then echo "$p"; return; fi
+        warn "无效端口号: $p (须为 1..=65535 的整数)"
+    done
+}
+
 ask_port() {
     local prompt=$1 default=${2:-} proto=${3:-tcp} p
     while :; do
@@ -167,9 +191,14 @@ ask_gui() {
     local port
     port=$(ask_port "GUI 端口" "$default_port" tcp)
     if [[ "$listen_addr" == "0.0.0.0" ]]; then
-        # url-safe 32 位随机 token; /dev/urandom 不可用或随机源不足时报错退出
-        token=$(tr -dc 'a-zA-Z0-9' </dev/urandom 2>/dev/null | head -c 32)
-        [[ ${#token} -lt 16 ]] && err "生成 API token 失败 (/dev/urandom 不可用或熵不足)"
+        # url-safe 32 位随机 token。优先 openssl (无 SIGPIPE 问题); 回落 tr|head 时
+        # 在子 shell 里关掉 pipefail —— 否则 head 提前退出把 tr 打成 SIGPIPE, 整条
+        # 管线非零, 在 set -euo pipefail 下会把脚本打死 (审计 P1)。
+        token=$(openssl rand -hex 16 2>/dev/null || true)
+        if [[ ! "$token" =~ ^[a-f0-9]{32}$ ]]; then
+            token=$( ( set +o pipefail; tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 32 ) 2>/dev/null || true )
+        fi
+        [[ ${#token} -lt 16 ]] && err "生成 API token 失败 (openssl 与 /dev/urandom 均不可用或熵不足)"
         info "GUI 开放到 0.0.0.0 —— 已自动生成 API token: ${token}"
         info "  浏览器首次访问 http://<本机IP>:${port}/?token=${token} 即种 cookie, 之后免带"
         info "  CLI: curl -H 'Authorization: Bearer ${token}' http://<本机IP>:${port}/api/overview"
@@ -296,7 +325,18 @@ suggest_camouflage_host() {
         finder="$self_dir/tools/find_camouflage.py"
         info "使用本地搜索工具: $finder"
     else
-        local ref="${MIRAGE_TAG:-main}"
+        # 审计 P1-17: 拒绝从可变 main 分支拉脚本默认执行 —— 除非用户明确确认,
+        # 或用 MIRAGE_TAG 钉住 release tag (不可变引用)。
+        local ref="${MIRAGE_TAG:-}"
+        if [[ -z "$ref" ]]; then
+            warn "未用 MIRAGE_TAG 钉住版本: 从可变的 main 分支下载搜索工具存在供应链风险 (内容随时可变, 且无法做哈希校验)。"
+            if ask_yn "仍要从 main 分支下载并执行 tools/find_camouflage.py 吗?" n; then
+                ref="main"
+            else
+                info "已跳过自动搜索 (可设 MIRAGE_TAG=<release-tag> 后重试)"
+                return 1
+            fi
+        fi
         local url="https://raw.githubusercontent.com/zdgt0226/Mirage-rs/${ref}/tools/find_camouflage.py"
         tmp_finder=$(mktemp /tmp/mirage_find_camouflage.XXXXXX.py) || return 1
         if ! curl -fsSL --max-time 20 "$url" -o "$tmp_finder"; then
@@ -304,6 +344,7 @@ suggest_camouflage_host() {
             rm -f "$tmp_finder"; return 1
         fi
         finder="$tmp_finder"
+        warn "即将以 python3 执行下载的工具脚本 (来源: ${ref}${MIRAGE_TAG:+, 已钉住 ${MIRAGE_TAG}}), 下载内容无法做完整性校验; 介意供应链风险请先人工审查该脚本。"
     fi
 
     # 搜索范围。默认只扫 RIPEstat 给出的通告前缀 (通常 /24); 候选太少时可按掩码扩大 ——
@@ -492,8 +533,11 @@ handle_brutal_optional() {
     fi
 
     local script_hash
-    script_hash=$(sha256sum "$script_file" | cut -d' ' -f1)
+    script_hash=$(sha256sum "$script_file" 2>/dev/null | cut -d' ' -f1) || script_hash="(sha256sum 不可用)"
     info "脚本 SHA256: ${script_hash}"
+    # 审计 P1-17: tcp.hy2.sh 是可变地址, 官方未发布钉住的哈希 —— 上面的值只能留档事后
+    # 审计, 不能证明本次下载未被篡改。明确告知, 不假装能校验 (不硬编码易过期的假哈希)。
+    warn "该脚本来自可变地址 https://tcp.hy2.sh/, 无官方钉住哈希可交叉验证; 执行前请自行核实 (如对照官方仓库源码)。"
 
     if [[ ! -t 0 && ! -t 1 ]] || [[ ! -r /dev/tty ]] || [[ -n "${NONINTERACTIVE:-}" ]] || [[ "${DEBIAN_FRONTEND:-}" == "noninteractive" ]]; then
         rm -f "$script_file"
@@ -546,13 +590,18 @@ verify_binary_integrity() {
     local binary_name; binary_name=$(basename "$download_url")
     local expected_sha="" sha_source=""
 
-    if ! command -v sha256sum >/dev/null 2>&1; then
-        warn "sha256sum 不可用 (coreutils 缺失?), 跳过完整性校验"
-        return 0
+    # 审计 P0: 没有任何 SHA256 工具时 fail-closed —— 静默跳过校验等于没校验。
+    local sha_cmd=()
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha_cmd=(sha256sum)
+    elif command -v shasum >/dev/null 2>&1; then
+        sha_cmd=(shasum -a 256)
+    else
+        err "sha256sum 与 shasum 均不可用, 无法校验二进制完整性 (fail-closed)。请安装 coreutils (或 perl) 后重试。"
     fi
 
     local actual_sha
-    actual_sha=$(sha256sum "$binary_path" | cut -d' ' -f1)
+    actual_sha=$("${sha_cmd[@]}" "$binary_path" | cut -d' ' -f1)
 
     # 进阶: GitHub API 双通道 (需 python3 解 JSON)
     if command -v python3 >/dev/null 2>&1; then
@@ -859,6 +908,17 @@ json_escape() {
     s=${s//\"/\\\"}
     s=${s//$'\t'/\\t}
     s=${s//$'\n'/\\n}
+    s=${s//$'\r'/\\r}
+    # 审计 P1: 其余控制字符 (0x01..0x1f, 除 \t \n \r) 一律转 \\u00xx —— 否则生成的
+    # JSON 非法 (服务起不来), 且密码里的控制字符可能干扰日志/解析。0x00 在 bash
+    # 字符串中无法存在, 无需处理。
+    local ch esc ctl
+    for (( ch=1; ch<32; ch++ )); do
+        (( ch == 9 || ch == 10 || ch == 13 )) && continue
+        printf -v ctl "%b" "\\x$(printf '%02x' "$ch")"
+        printf -v esc '\\u%04x' "$ch"
+        s=${s//"$ctl"/"$esc"}
+    done
     printf '%s' "$s"
 }
 
@@ -1127,6 +1187,71 @@ EOM
 EOM
 }
 
+# 按**服务名**控制/查询 (svc_ctl/service_active 按 role 走 svc_name; 更新/卸载需要
+# 跨形态命中 lite-* 与并行迁移的 *-v15 服务)。
+svc_ctl_by_name() { # action svc
+    local action=$1 svc=$2
+    case "$INIT_SYS" in
+        openrc)   rc-service "$svc" "$action" 2>/dev/null || true ;;
+        sysvinit) service "$svc" "$action" 2>/dev/null || "/etc/init.d/$svc" "$action" 2>/dev/null || true ;;
+        systemd)  systemctl "$action" "$svc" 2>/dev/null || true ;;
+        *) : ;;
+    esac
+}
+service_active_by_name() { # svc
+    local svc=$1
+    case "$INIT_SYS" in
+        systemd)  systemctl is-active --quiet "$svc" 2>/dev/null ;;
+        openrc)   rc-service "$svc" status >/dev/null 2>&1 ;;
+        sysvinit) [[ -x "/etc/init.d/$svc" ]] && "/etc/init.d/$svc" status >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
+# 检查目标路径所在文件系统剩余空间 (MB)。
+# 参数: $1=目录 (默认 BIN_PATH 所在目录, 不存在则回退 /); $2=可选测试注入剩余 MB。
+# 阈值: <64MB 返回 1 (硬拦, 防 0 字节写坏配置/二进制); <256MB 打告警并返回 0; >=256MB 静默通过。
+check_disk_space() {
+    local target_dir="${1:-$(dirname "$BIN_PATH")}"
+    local avail_mb="${2:-}"
+    local min_mb=64
+    local warn_mb=256
+
+    if [[ -z "$avail_mb" ]]; then
+        while [[ ! -d "$target_dir" && "$target_dir" != "/" ]]; do
+            target_dir=$(dirname "$target_dir")
+        done
+        if ! command -v df >/dev/null 2>&1; then
+            return 0
+        fi
+        avail_mb=$(df -Pm "$target_dir" 2>/dev/null | awk 'NR==2 {print $4}')
+    fi
+    [[ "$avail_mb" =~ ^[0-9]+$ ]] || return 0
+
+    if (( avail_mb < min_mb )); then
+        warn "磁盘剩余空间严重不足 (${avail_mb}MB < ${min_mb}MB, 路径: ${target_dir})。建议先清理日志 (如 journalctl --vacuum-size=100M 或 /var/log)。"
+        return 1
+    elif (( avail_mb < warn_mb )); then
+        warn "磁盘剩余空间偏低 (${avail_mb}MB < ${warn_mb}MB, 路径: ${target_dir})。小容量 VPS 建议定期清理日志 (如 journalctl --vacuum-size=100M)。"
+    fi
+    return 0
+}
+
+# 检查 systemd journald 是否配置了 SystemMaxUse 上限; 未配置时仅打印一条非侵入建议,
+# 不擅自修改宿主机 /etc/systemd/journald.conf。
+# 参数: $1=可选 systemd 配置根目录 (默认 /etc/systemd, 供单测注入)。
+journald_limit_hint() {
+    local base="${1:-/etc/systemd}"
+    local f
+    for f in "${base}/journald.conf" "${base}/journald.conf.d"/*.conf; do
+        [[ -f "$f" ]] || continue
+        if grep -qE '^[[:space:]]*SystemMaxUse[[:space:]]*=' "$f" 2>/dev/null; then
+            return 0
+        fi
+    done
+    note <<< "  小容量 VPS 建议在 ${base}/journald.conf 中设置 SystemMaxUse=200M 并重启 systemd-journald, 防系统日志打满磁盘。"
+}
+
 # ── 二进制更新: 识别本地版本 → 对比仓库版本 → 校验下载 → 原子替换 → 重启活动服务 ──
 update_binary() {
     title "Mirage-rs 二进制更新"
@@ -1134,6 +1259,9 @@ update_binary() {
         warn "未检测到已安装的二进制 ($BIN_PATH)。请先运行部署 (菜单 1/2/3)。"
         return
     fi
+    check_disk_space "$(dirname "$BIN_PATH")" || {
+        err "磁盘空间不足 (<64MB), 已中止更新以防损坏现有二进制。"
+    }
 
     local lv
     if lv=$(local_version); then
@@ -1209,12 +1337,21 @@ update_binary() {
     local nv; nv=$(local_version 2>/dev/null || true)
     [[ -n "$nv" ]] && ok "当前版本: $nv"
 
-    # 重启当前活动的服务以加载新二进制 (未运行的不动)
-    local restarted=0 role
+    # 重启当前活动的服务以加载新二进制 (未运行的不动)。审计 P2: 必须覆盖**所有形态** ——
+    # 完整版 / 轻量版 (svc_name 随 LITE_MODE 变, 但另一种形态的服务可能也在跑) /
+    # 并行迁移的 mirage-rs-server-v15。去重后逐个重启。
+    local restarted=0 c uniq=()
     for role in server client; do
-        if service_active "$role"; then
-            info "重启 mirage-rs-$role 以加载新二进制 ..."
-            svc_ctl restart "$role"
+        c=$(svc_name "$role")
+        [[ " ${uniq[*]-} " == *" $c "* ]] || uniq+=("$c")
+    done
+    for c in mirage-rs-server mirage-rs-client mirage-rs-lite-server mirage-rs-lite-client mirage-rs-server-v15; do
+        [[ " ${uniq[*]-} " == *" $c "* ]] || uniq+=("$c")
+    done
+    for c in "${uniq[@]}"; do
+        if service_active_by_name "$c"; then
+            info "重启 $c 以加载新二进制 ..."
+            svc_ctl_by_name restart "$c"
             restarted=1
         fi
     done
@@ -1317,29 +1454,44 @@ except Exception:
 }
 
 setup_fhs() {
+    check_disk_space "$(dirname "$BIN_PATH")" || {
+        err "磁盘空间不足 (<64MB), 已中止安装以防损坏配置或二进制。"
+    }
     info "创建 FHS 标准目录..."
     mkdir -p "$ETC_DIR" "$ETC_DIR/geosite" "$STATE_DIR" "$LOG_DIR"
-    chmod 755 "$ETC_DIR" "$ETC_DIR/geosite" "$STATE_DIR" "$LOG_DIR"
+    # 审计 P1: 权限收紧 —— STATE_DIR 内有 fakeip.cache / selector 状态等运行态数据 (700),
+    # LOG_DIR 内有业务日志 (750); ETC_DIR 保持 755 (内含 600 的配置文件)。
+    chmod 755 "$ETC_DIR" "$ETC_DIR/geosite"
+    chmod 700 "$STATE_DIR"
+    chmod 750 "$LOG_DIR"
 
-    info "正在从 Release 下载预编译的 Mirage-rs 核心 (包含 CO-RE eBPF 模块)..."
-    # 这里我们模拟下载预编译好的二进制文件（实际部署时替换为真实 GitHub Release 地址）
-    # 由于底层基于 Aya 框架且开启了 BTF (BPF Type Format)，该二进制实现了真正的 CO-RE（一次编译，到处运行）
-    # 服务端完全不需要安装 clang/llvm 或 cargo。
-    
-    if [ -f "mirage" ]; then
-        info "检测到本地当前目录存在 mirage 可执行文件, 直接拷贝。"
-        cp mirage "$BIN_PATH"
-    elif [ -f "target/release/mirage" ]; then
-        info "检测到本地存在编译产物, 直接拷贝。"
-        cp target/release/mirage "$BIN_PATH"
-    else
-        info "本地未找到可执行文件, 准备从 GitHub 拉取预编译产物..."
-        if ! fetch_release_binary "$BIN_PATH"; then
-            touch "$BIN_PATH" # Placeholder for sandbox/development fallback
+    info "正在部署 Mirage-rs 核心二进制 (包含 CO-RE eBPF 模块)..."
+    # 审计 P0: 只有用户**显式**设置 MIRAGE_LOCAL_BIN 才使用本地产物 —— 绝不再自动
+    # 拷贝 CWD 下的 ./mirage 或 target/release/mirage (恶意目录里的同名文件会被当成
+    # "本地构建" 直接提权安装)。
+    if [[ -n "${MIRAGE_LOCAL_BIN:-}" ]]; then
+        [[ -f "$MIRAGE_LOCAL_BIN" ]] || err "MIRAGE_LOCAL_BIN 指向的文件不存在: $MIRAGE_LOCAL_BIN"
+        local tmp_local; tmp_local=$(mktemp "${BIN_PATH}.new.XXXXXX") || err "创建临时文件失败"
+        if ! cp -f "$MIRAGE_LOCAL_BIN" "$tmp_local"; then
+            rm -f "$tmp_local"; err "拷贝 $MIRAGE_LOCAL_BIN 失败"
         fi
+        chmod 755 "$tmp_local"
+        mv -f "$tmp_local" "$BIN_PATH"
+        ok "已使用用户指定的本地二进制: $MIRAGE_LOCAL_BIN"
+        return
     fi
 
-    chmod 755 "$BIN_PATH"
+    info "从 GitHub Release 下载预编译产物..."
+    # 审计 P0: 先下载到 mktemp 临时文件 → verify_binary_integrity 校验 → 原子 mv 落位。
+    # 下载/校验失败一律 fail-closed (err 退出), **绝不** touch 空占位文件再 chmod 755
+    # —— 那会留下一个 "看似装好" 的空壳二进制。
+    local tmp; tmp=$(mktemp "${BIN_PATH}.new.XXXXXX") || err "创建临时文件失败"
+    if ! fetch_release_binary "$tmp"; then
+        rm -f "$tmp"
+        err "二进制下载或完整性校验失败。请检查网络后重试, 或显式指定 MIRAGE_LOCAL_BIN=/path/to/mirage 使用本地产物。"
+    fi
+    chmod 755 "$tmp"
+    mv -f "$tmp" "$BIN_PATH"
     ok "核心程序部署完毕 (Aya CO-RE eBPF Ready)。"
 }
 
@@ -1585,6 +1737,7 @@ EOF
     systemctl daemon-reload
     systemctl enable "$(svc_name "$role").service" --now
     ok "Systemd 服务已创建并启用: $(svc_name "$role").service"
+    journald_limit_hint
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -2606,9 +2759,9 @@ EOM
     [[ -n "$ss_up" ]] && upstream_line=",
     \"upstream\": ${ss_up}"
 
-    # 前向保密 (PFS): opt-in, 客户端必须同样开启。
+    # 前向保密 (PFS): 安全默认开启 (审计 P1: 服务端应默认安全; 客户端须同样开启)。
     local pfs_line="" pfs_enabled=0
-    if ask_yn "开启前向保密 PFS? (客户端须同样开启)" n; then
+    if ask_yn "开启前向保密 PFS? (客户端须同样开启; 推荐 y)" y; then
         pfs_enabled=1
         pfs_line=",
     \"pfs\": true"
@@ -2616,6 +2769,9 @@ EOM
     fi
 
     mkdir -p "$ETC_DIR"
+    # 审计 P1: 先以 600 建空文件再写内容, 消除 "已写入但仍是默认权限" 的竞态窗口
+    # (密码/SNI 在文件里, 不能先落盘再 chmod)。
+    install -m 600 /dev/null "${ETC_DIR}/lite_server.json"
     cat > "${ETC_DIR}/lite_server.json" <<EOF
 {
     "listen": "0.0.0.0",
@@ -2626,7 +2782,6 @@ EOM
     "log_level": "info"${upstream_line}${pfs_line}
 }
 EOF
-    chmod 600 "${ETC_DIR}/lite_server.json"
     ok "轻量服务端配置已保存至: ${ETC_DIR}/lite_server.json"
 
     setup_service "server"
@@ -2639,8 +2794,8 @@ EOF
     if [[ -n "$pub_host" ]]; then
         local node_uri
         node_uri=$(build_node_uri "$pwd" "$pub_host" "$port" "$sni" "$pfs_enabled")
+        install -m 600 /dev/null "${ETC_DIR}/node-export.txt"
         echo "$node_uri" > "${ETC_DIR}/node-export.txt"
-        chmod 600 "${ETC_DIR}/node-export.txt"
         section "客户端节点导入串"
         echo "  $(_c 32 "$node_uri")" >&2
         echo "  已保存到: ${ETC_DIR}/node-export.txt (chmod 600), 内含密码请妥善保管。" >&2
@@ -2682,7 +2837,7 @@ EOM
     fi
     if [[ -z "${server:-}" ]]; then
         server=$(ask "服务端地址 (域名或 IP)" "")
-        server_port=$(ask "服务端端口 (须与服务端配置一致)" "443")
+        server_port=$(ask_numeric_port "服务端端口 (须与服务端配置一致)" "443")
         pwd=$(ask "认证密码 (须与服务端一致)" "")
         sni=$(ask_camouflage_host "www.apple.com")
     fi
@@ -2713,6 +2868,8 @@ EOM
     fi
 
     mkdir -p "$ETC_DIR"
+    # 审计 P1: 先以 600 建空文件再写内容 (内含认证密码), 消除写后 chmod 的竞态窗口。
+    install -m 600 /dev/null "${ETC_DIR}/lite_client.json"
     cat > "${ETC_DIR}/lite_client.json" <<EOF
 {
     "listen": "${listen}",
@@ -2725,7 +2882,6 @@ EOM
     "log_level": "info"${auth_json}${pfs_line}
 }
 EOF
-    chmod 600 "${ETC_DIR}/lite_client.json"
     ok "轻量客户端配置已保存至: ${ETC_DIR}/lite_client.json"
 
     setup_service "client"
@@ -2884,9 +3040,9 @@ EOM
         [[ -n "$rules" ]] && routing_rules="[ ${rules} ]"
     fi
 
-    # 前向保密 (PFS): opt-in, 两端必须一致。开则握手做一次性 X25519 ECDH, 口令泄露也解不了已录流量。
+    # 前向保密 (PFS): 安全默认开启 (审计 P1; 两端必须一致, 客户端侧会按导入串自动对齐)。
     local pfs_line="" pfs_enabled=0
-    if ask_yn "开启前向保密 PFS? (客户端须同样开启)" n; then
+    if ask_yn "开启前向保密 PFS? (客户端须同样开启; 推荐 y)" y; then
         pfs_enabled=1
         pfs_line=",
             \"pfs\": true"
@@ -2933,10 +3089,12 @@ EOM
         "rules": ${routing_rules}
     },
     "tuning": {
-        "geodata_dir": "${ETC_DIR}/geosite"
+        "geodata_dir": "${ETC_DIR}/geosite",
+        "block_private_targets": true
     }
 }
 EOF
+    # 审计 P1: block_private_targets 默认开 —— 多用户公网服务端防认证客户端借机跳向内网。
     chmod 600 "${ETC_DIR}/config_server.json"
     
     ok "服务端配置文件已保存至: ${ETC_DIR}/config_server.json"
@@ -2959,8 +3117,8 @@ EOF
     else
         local node_uri
         node_uri=$(build_node_uri "$pwd" "$pub_host" "$port" "$sni" "$pfs_enabled")
+        install -m 600 /dev/null "${ETC_DIR}/node-export.txt"
         echo "$node_uri" > "${ETC_DIR}/node-export.txt"
-        chmod 600 "${ETC_DIR}/node-export.txt"
 
         section "客户端节点导入串"
         echo "  $(_c 32 "$node_uri")" >&2
@@ -3092,7 +3250,7 @@ config_client() {
             srv_host=$(ask "服务端 IP 或域名" "")
             [[ -z "$srv_host" ]] && warn "服务端地址不能为空"
         done
-        srv_port=$(ask "服务端端口" "443")
+        srv_port=$(ask_numeric_port "服务端端口" "443")
         pwd=$(ask "认证密码" "")
         sni=$(ask_camouflage_host "www.apple.com")
     fi
@@ -3166,6 +3324,14 @@ config_client() {
         dns_listen=$(ask "DNS 服务监听地址" "0.0.0.0")
         dns_port=$(ask_port "DNS 监听端口 (LAN 设备 DNS 指这里; 标准 53)" "53" udp)
         fakeip_range=$(ask "Fake-IP 网段 (RFC2544 基准段, 一般不改)" "198.18.0.0/15")
+        # 审计 P1: 网关本机流量走代理且服务端地址是**域名**时, 把该域名加入
+        # fakeip.exclude —— 否则域名被分配 fake-IP 后, 连 fake-IP 又需要解析服务端
+        # 域名 → DNS 自环死锁。IP 字面量服务端无此问题 (不排)。
+        local fakeip_exclude_line=""
+        if [[ "$proxy_local" == true ]] && ! is_ip_literal "$srv_host"; then
+            fakeip_exclude_line=', "exclude": { "domain_suffix": ["'"$(json_escape "$srv_host")"'"] }'
+            info "proxy_local=true: 服务端域名 $srv_host 已加入 fakeip.exclude (防 DNS 自环)"
+        fi
         # v0.4.5: 国内域名走真实上游解析, 支持多上游并行 + 重传。配两个上游 (主+备)
         # 后, DNS 服务会向两者并行发查询、取最快回的, 且丢包自动重传 —— 单上游偶发
         # 丢一个 UDP 包不再放大成客户端 ~11s 卡顿。备用留空则只用主用 (仍有重传)。
@@ -3204,7 +3370,7 @@ config_client() {
 '"$direct_resolvers"',
             { "tag": "remote", "address": "'"$remote_dns"'", "via": "proxy" }
         ],
-        "fakeip": { "enabled": true, "inet4_range": "'"$fakeip_range"'", "persist_path": "/var/lib/mirage-rs/fakeip.cache" },
+        "fakeip": { "enabled": true, "inet4_range": "'"$fakeip_range"'", "persist_path": "/var/lib/mirage-rs/fakeip.cache"'$fakeip_exclude_line' },
         "auto_classify": { "enabled": true },
         "cache": { "enabled": true, "max_entries": 10000 }
     },'
@@ -3343,6 +3509,8 @@ config_client() {
     [[ "$client_gui_token" != "-" && -n "$client_gui_token" ]] && client_gui_token_line=",
         \"token\": \"${client_gui_token}\""
 
+    # 审计 P1: 先以 600 建空文件再写内容 (内含密码/认证), 消除写后 chmod 的竞态窗口。
+    install -m 600 /dev/null "${ETC_DIR}/config_client.json"
     cat > "${ETC_DIR}/config_client.json" <<EOF
 {
     "schema_version": 1,
@@ -3398,7 +3566,6 @@ config_client() {
     }
 }
 EOF
-    chmod 600 "${ETC_DIR}/config_client.json"
 
     ok "客户端配置文件已保存至: ${ETC_DIR}/config_client.json"
 
@@ -3459,6 +3626,8 @@ detect_wan_iface() {
 # 生成幂等的 NAT 应用脚本 (当下 + 开机都跑它)。nft 优先, iptables 兜底。
 write_gw_nat_script() {
     local wan=$1
+    # 审计 P0-13: 网卡名直接拼进 nft/iptables 规则与生成脚本 —— 严格白名单, 非法即拒。
+    valid_iface_name "$wan" || err "非法 WAN 网卡名: '$wan' (仅允许字母数字与 _ . : @ -, 最长 15 字符)"
     {
         echo '#!/usr/bin/env bash'
         echo '# Mirage-rs 透明网关 NAT (install.sh 自动生成, 幂等)。卸载用 install.sh。'
@@ -3611,11 +3780,12 @@ EOM
     ask_yn "确认卸载?" n || { info "已取消。"; return 0; }
 
     # 兼容两种命名: 新 (mirage-rs-*) + 旧 (mirage-*, alpha.8 之前的旧机器)
-    # 必须涵盖**所有历史与当前**的服务名: 完整版 / 轻量版 / 更早的 mirage-* 旧名。
+    # 必须涵盖**所有历史与当前**的服务名: 完整版 / 轻量版 / 并行迁移 v15 / 更早的 mirage-* 旧名。
     # 漏掉任何一个都会留下开机自启的残留服务。
     local services=(
         mirage-rs-server      mirage-rs-client
         mirage-rs-lite-server mirage-rs-lite-client
+        mirage-rs-server-v15
         mirage-server         mirage-client
     )
 
@@ -3729,7 +3899,16 @@ EOM
 # wg0 收到 peer 发来的、目的是 fake-IP 的包会本地投递并命中 sk_lookup (挂 netns 不绑网卡),
 # 与 LAN 流量一样自动走透明代理→Mirage。命门: peer 的 DNS 必须指向网关 wg0 IP, 海外域名才
 # 解成 fake-IP。直连腿 (国内/未命中) 走标准 ip_forward + NAT。真机已端到端验证。
+# 入口包一层子 shell: umask 077 只在该子 shell 内生效 (WG 私钥/peer 配置全部 600),
+# 不会泄漏到主流程后续步骤 (审计 P1)。
 config_wg_server() {
+    (
+        umask 077
+        _config_wg_server_impl
+    )
+}
+
+_config_wg_server_impl() {
     title "家庭 WireGuard 服务端 (干净设备接入)"
 
     # 前置: 透明网关. 没有透明入站 + fakeip, WG 进来的流量无处可代理.
@@ -3754,13 +3933,16 @@ config_wg_server() {
     command -v wg >/dev/null 2>&1 || { err "wireguard-tools 安装失败, 请手动安装 (wg / wg-quick)"; return; }
     modprobe wireguard 2>/dev/null || warn "加载 wireguard 内核模块失败 (旧内核?), 若 wg-quick up 报错请检查内核 ≥ 5.6 或装 wireguard-dkms"
 
-    umask 077; mkdir -p /etc/wireguard
+    mkdir -p /etc/wireguard
     local wg_port wg_subnet wg_srv_ip endpoint egress
-    wg_port=$(ask "WireGuard 监听端口 (UDP)" "51820")
+    # 审计 P0-13: 端口直接拼进 wg0.conf 的 ListenPort —— 严格校验 1..=65535, 非法重问。
+    wg_port=$(ask_numeric_port "WireGuard 监听端口 (UDP)" "51820")
     wg_subnet="10.7.0"
     wg_srv_ip="${wg_subnet}.1"
     egress=$(ip route show default 2>/dev/null | awk '/default/{print $5; exit}')
     [[ -z "$egress" ]] && egress=$(ask "出网网卡名 (NAT 用)" "eth0")
+    # 审计 P0-13: egress 拼进 PostUp/PostDown 的 iptables 规则 —— 严格白名单, 非法即拒。
+    valid_iface_name "$egress" || err "非法出网网卡名: '$egress' (仅允许字母数字与 _ . : @ -, 最长 15 字符)"
     info "正在探测本机公网 IP (作为设备连接的 Endpoint)..."
     local pub; pub=$(detect_public_ip || true)
     endpoint=$(ask "设备连接用的网关地址 (公网 IP 或 DDNS 域名)" "${pub:-你的公网IP}")
@@ -3772,14 +3954,29 @@ config_wg_server() {
 
     # 生成一台设备的 peer 密钥
     local dev_name; dev_name=$(ask "设备名 (仅备注用, 如 phone)" "device1")
-    local peer_priv peer_pub peer_ip peer_idx
+    # 审计 P0-13: dev_name 会拼进配置文件名 (peer-<dev_name>.conf) 与 wg0.conf 注释 ——
+    # 严格白名单, 非法即拒 (防路径注入/配置污染)。
+    valid_dev_name "$dev_name" || err "非法设备名: '$dev_name' (仅允许字母数字与 _ -, 最长 32 字符)"
+    local peer_priv peer_pub peer_ip
     peer_priv=$(wg genkey); peer_pub=$(echo "$peer_priv" | wg pubkey)
-    # 分配 peer IP: 数一下现有 [Peer] 数, +2 (.1 是服务端)
-    peer_idx=2
+    # 分配 peer IP (审计 P2): 扫描 wg0.conf 现有 AllowedIPs, 取 2..=254 中第一个未占用
+    # 八位组 —— 旧的 grep -c +2 在手工增删过 peer 后会撞号 (wg-quick 拒起/设备黑洞)。
+    local used_octets=" " wg_sub_esc="${wg_subnet//./\\.}" line oct
     if [[ -f /etc/wireguard/wg0.conf ]]; then
-        peer_idx=$(( $(grep -c '^\[Peer\]' /etc/wireguard/wg0.conf) + 2 ))
+        while IFS= read -r line; do
+            if [[ "$line" =~ AllowedIPs.*=[[:space:]]*${wg_sub_esc}\.([0-9]+) ]]; then
+                used_octets+="${BASH_REMATCH[1]} "
+            fi
+        done < /etc/wireguard/wg0.conf
     fi
-    peer_ip="${wg_subnet}.${peer_idx}"
+    peer_ip=""
+    for (( oct=2; oct<=254; oct++ )); do
+        if [[ "$used_octets" != *" ${oct} "* ]]; then
+            peer_ip="${wg_subnet}.${oct}"
+            break
+        fi
+    done
+    [[ -n "$peer_ip" ]] || err "${wg_subnet}.0/24 内已无空闲 peer IP (2..=254 全被占用), 请先清理旧 peer 再重试"
 
     # 服务端 config: 首次建头, 之后追加 [Peer]
     if [[ ! -f /etc/wireguard/wg0.conf ]]; then

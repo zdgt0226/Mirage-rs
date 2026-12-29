@@ -10,12 +10,19 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tracing::{debug, error};
 
+use crate::proxy::IdleOutcome;
+
 /// UDP 会话双向 idle 上限。任一方向静默超此值即拆流, 防客户端弱网断连(无 FIN)
 /// 导致 task/UdpSocket/64KB buf 僵尸泄露 (对齐 tcp_relay 的 1800s 兜底思路; UDP
 /// 流更短, 且客户端透明 UDP 自身 60s idle 即拆, 300s 只作服务端兜底不误杀活跃流)。
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// 非 mux UDP: WG 上游出口建立失败后的重试冷却。
 const WG_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// P1-06 写超时: 单次 AEAD 写 (含互斥锁等待) 超过该时长未完成即判路径异常。
+/// 超时即断连, 且**不得**再发 close_notify (流可能已半截帧, 见 tunnel_downlink / writer_pump)。
+/// 与客户端侧 src/proxy/udp_relay.rs 的 WRITE_TIMEOUT 对齐。
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 白名单最大目标数 (防无限膨胀)
 pub(crate) const MAX_SENT_TARGETS: usize = 1024;
@@ -166,6 +173,22 @@ pub(crate) fn record_sent_target(
     targets.insert(target, now);
 }
 
+/// P2: 游标式取帧 —— `cursor` 处有完整 `[2B Len][frame]` 时返回帧切片并推进 cursor;
+/// 未收全时返回 None 且不推进。调用方在帧循环结束后单次 `buffer.drain(0..cursor)`,
+/// 替代旧实现循环内逐帧 `drain(0..k)` (每次 O(n) memmove, 高包率下是热点)。
+pub(crate) fn take_frame<'a>(buf: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
+    if buf.len() - *cursor < 2 {
+        return None;
+    }
+    let frame_len = u16::from_be_bytes([buf[*cursor], buf[*cursor + 1]]) as usize;
+    if buf.len() < *cursor + 2 + frame_len {
+        return None;
+    }
+    let frame = &buf[*cursor + 2..*cursor + 2 + frame_len];
+    *cursor += 2 + frame_len;
+    Some(frame)
+}
+
 /// 下行回包帧体: `[1B ATYP][ADDR][2B PORT][PAYLOAD]` (外层再加 2B 长度)。
 /// `from` 须已经过 normalize_addr (IPv4-mapped 还原为 IPv4), 否则双栈 socket 上的 IPv4 回包会被编码成 IPv6。
 pub(crate) fn encode_reply_frame(from: SocketAddr, payload: &[u8]) -> Vec<u8> {
@@ -246,7 +269,9 @@ struct WgEgress {
 
 type SentTargets = Arc<std::sync::Mutex<std::collections::HashMap<SocketAddr, std::time::Instant>>>;
 
-/// 回包准入: 来源须在本出口白名单内, 并过限速与配额。None = 丢本包; Some(true) = 越额/吊销, 停会话。
+/// 回包准入: 来源须在本出口白名单内**且未过期** (最后一次向该目标发送须在
+/// UDP_IDLE_TIMEOUT 内, 防陈旧条目无限滞留、允许过期来源注入回包), 并过限速与配额。
+/// None = 丢本包; Some(true) = 越额/吊销, 停会话。
 fn admit_reply(
     sent: &SentTargets,
     from: SocketAddr,
@@ -254,10 +279,15 @@ fn admit_reply(
     buckets: &Option<Arc<crate::proxy::rate_limit::DeviceBuckets>>,
     auth: &super::SessionAuth,
 ) -> Option<bool> {
-    // 校验回包来源: 丢弃未知来源的包 (不计费、不回送)。
+    // 校验回包来源: 丢弃未知来源或白名单条目已过期的包 (不计费、不回送)。
     // 注意: 这会收紧 full-cone UDP (如某些 STUN/P2P 游戏) 语义为 restricted-cone。
-    if !sent.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&from) {
-        return None;
+    let now = std::time::Instant::now();
+    {
+        let sent = sent.lock().unwrap_or_else(|e| e.into_inner());
+        match sent.get(&from) {
+            Some(last_sent) if now.saturating_duration_since(*last_sent) <= UDP_IDLE_TIMEOUT => {}
+            _ => return None,
+        }
     }
     // 下行限速 (policing): 令牌不足丢本报文 (按 payload 字节计), 两桶都扣 (取更严)
     if !crate::proxy::rate_limit::try_consume_two(
@@ -270,8 +300,10 @@ fn admit_reply(
     Some(auth.record_bytes(size))
 }
 
-/// 回包封帧送入下行通道。false = 通道已关 (会话在收尾)。
-async fn forward_reply(tx: &tokio::sync::mpsc::Sender<Vec<u8>>, from: SocketAddr, data: &[u8]) -> bool {
+/// 回包封帧送入下行通道 (非阻塞)。false = 通道已关 (会话在收尾)。
+/// P1-06: try_send —— 通道满 (慢客户端) 时丢本报文, 避免回压阻塞全部下行泵;
+/// 仅通道 Closed 时返回 false。
+fn forward_reply(tx: &tokio::sync::mpsc::Sender<Vec<u8>>, from: SocketAddr, data: &[u8]) -> bool {
     // Frame format: [2B Len N][1B ATYP][ADDR][2B PORT][PAYLOAD]
     // 用归一化后的来源地址封帧: 双栈 socket 上 IPv4 目标的回包来源是 ::ffff:a.b.c.d,
     // 原样编码会成 ATYP=4 + 16B, 客户端按 IPv6 回给应用 → IPv4 UDP 回包全丢。
@@ -286,7 +318,12 @@ async fn forward_reply(tx: &tokio::sync::mpsc::Sender<Vec<u8>>, from: SocketAddr
     let mut packet = Vec::with_capacity(2 + frame.len());
     packet.extend_from_slice(&(frame.len() as u16).to_be_bytes());
     packet.extend_from_slice(&frame);
-    tx.send(packet).await.is_ok()
+    match tx.try_send(packet) {
+        Ok(()) => true,
+        // 通道满: 慢客户端, 丢本报文 (policing 语义), 不阻塞泵
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,6 +365,28 @@ pub(super) async fn handle_udp_relay(
     };
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+
+    // P2: WebUI 服务端连接登记 (Connections 视图可见) + monitor 取消支持。
+    // UDP 为多目标会话: 无单一目标/出站标签, 以 "*" / "udp" 占位。
+    let _conn = crate::monitor::register(
+        "*".to_string(),
+        client_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "client".into()),
+        "udp".to_string(),
+        "udp",
+        None,
+        client_ip.map(|ip| ip.to_string()),
+        Some(user.clone()),
+    );
+    let mut cancel_rx_up = _conn.cancel_rx();
+
+    // P1-06: AEAD 写超时标记 —— 写超时时流可能已失步 (半截帧), 外层须跳过
+    // close_notify 直接断连 (再写一帧到损坏流上 → 客户端 bad record mac)。
+    let aead_write_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    // P1-06: 跟踪 spawn 的 WG 出口泵 (AbortOnDrop) —— 会话结束统一 abort,
+    // 防泵阻塞在 recv_from (无独立超时) 时滞留。
+    let wg_pump_guards: Arc<tokio::sync::Mutex<Vec<AbortOnDrop>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
 
     // 修 bug: cancel-safety. 旧版用 tokio::select!(uplink, downlink), 一方完成
     // 时 select! 暴力 drop 另一方, 若 downlink 正在 writer.send_data 半截
@@ -378,10 +437,10 @@ pub(super) async fn handle_udp_relay(
             let res = tokio::select! {
                 biased;
                 _ = dn_stop.changed() => break,
-                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, dn_socket.recv_from(&mut buf)) => r,
+                r = crate::proxy::idle_read_timeout(UDP_IDLE_TIMEOUT, dn_socket.recv_from(&mut buf)) => r,
             };
             match res {
-                Ok(Ok((size, addr))) => {
+                IdleOutcome::Value(Ok((size, addr))) => {
                     // 自动处理 IPv4-mapped IPv6 (::ffff:a.b.c.d)。
                     let norm = normalize_addr(addr);
                     match admit_reply(&dn_sent, norm, size, &dn_buckets, &dn_auth) {
@@ -390,12 +449,12 @@ pub(super) async fn handle_udp_relay(
                         Some(false) => {}
                     }
                     dn_last_rx.store(session_start.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
-                    if !forward_reply(&dn_tx, norm, &buf[..size]).await {
+                    if !forward_reply(&dn_tx, norm, &buf[..size]) {
                         break;
                     }
                 }
-                Ok(Err(_)) => break, // socket 错误 → 拆流
-                Err(_) => {
+                IdleOutcome::Value(Err(_)) => break, // socket 错误 → 拆流
+                IdleOutcome::Idle => {
                     // 直连静默超时: 其它出口 (WG) 期间收过回包则会话仍活跃, 继续等
                     let idle_ms = (session_start.elapsed().as_millis() as u64)
                         .saturating_sub(dn_last_rx.load(std::sync::atomic::Ordering::Relaxed));
@@ -410,7 +469,12 @@ pub(super) async fn handle_udp_relay(
     });
 
     let dn_auth_tunnel = session_auth.clone();
+    let dn_write_failed = aead_write_failed.clone();
     let tunnel_downlink = async move {
+        // P1-06: 定时唤醒检查吊销/配额 —— 否则下行完全空闲时, 吊销要等到下一个
+        // 包到来 (最长 300s) 才能被感知。rx.recv() 是 cancel-safe, 加 tick 安全。
+        let mut revoke_tick = tokio::time::interval(super::REVOKE_CHECK_INTERVAL);
+        revoke_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             if dn_auth_tunnel.should_stop() {
                 break;
@@ -418,13 +482,31 @@ pub(super) async fn handle_udp_relay(
             let packet = tokio::select! {
                 biased;
                 _ = stop_rx_down.changed() => break,
+                _ = revoke_tick.tick() => {
+                    if dn_auth_tunnel.should_stop() {
+                        break;
+                    }
+                    continue;
+                }
                 p = rx.recv() => match p {
                     Some(p) => p,
                     None => break,
                 }
             };
-            // AEAD 写在 select! 外, 不会被中途取消
-            if writer_clone.lock().await.send_data(&packet).await.is_err() {
+            // AEAD 写在 select! 外, 不会被中途取消。
+            // P1-06 写超时 (锁等待 + 写共享同一 dur 预算): 慢客户端 (内核缓冲满) 可无限期阻塞
+            // send_data。超时置标记退出 —— AEAD 流此时可能已半截帧, 外层**不得**
+            // 再发 close_notify (会往损坏流上再写一帧 → 客户端 bad record mac),
+            // 只能直接断连。
+            let write_failed = crate::proxy::lock_write_timeout(
+                WRITE_TIMEOUT,
+                &writer_clone,
+                |g| Box::pin(async move { g.send_data(&packet).await }),
+            )
+            .await
+            .is_err();
+            if write_failed {
+                dn_write_failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 break;
             }
         }
@@ -437,6 +519,8 @@ pub(super) async fn handle_udp_relay(
     let upstream_up = upstream.clone();
     let tx_wg = tx;
     let wg_stop_tx = stop_tx.clone();
+    let last_rx_up = last_rx.clone();
+    let up_pump_guards = wg_pump_guards.clone();
     let tunnel_uplink = async move {
         let mut buffer = Vec::new();
         // 选路结果按目标缓存 (本会话内): UDP 逐包走一遍规则匹配 (含 geosite、可能的解析) 太贵。
@@ -455,23 +539,23 @@ pub(super) async fn handle_udp_relay(
             let chunk = tokio::select! {
                 biased;
                 _ = stop_rx_up.changed() => break,
-                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, reader.recv_data()) => match r {
-                    Ok(Ok(c)) => c,
-                    _ => break, // 隧道静默超 UDP_IDLE_TIMEOUT (客户端弱网断连无 FIN) 或读错误
+                _ = cancel_rx_up.wait_for(|&v| v) => break, // P2: monitor 取消 → 拆会话
+                r = crate::proxy::idle_read_timeout(UDP_IDLE_TIMEOUT, reader.recv_data()) => match r {
+                    IdleOutcome::Value(Ok(c)) => c,
+                    IdleOutcome::Value(Err(_)) | IdleOutcome::Idle => break, // 隧道静默超 UDP_IDLE_TIMEOUT (客户端弱网断连无 FIN) 或读错误
                 }
             };
 
             buffer.extend_from_slice(&chunk);
+            // P1-06: 上行也刷新双向活跃时间戳 —— 单向上行流 (客户端持续发送、
+            // 下行无回包) 不会被下行泵的空闲判定误拆。
+            last_rx_up.store(session_start.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
 
-            // 处理多包: 一次 recv 可能拿到多个 UDP 包帧
-            while buffer.len() >= 2 {
-                let frame_len = u16::from_be_bytes([buffer[0], buffer[1]]) as usize;
-                if buffer.len() < 2 + frame_len {
-                    break;
-                }
-
-                let frame = buffer[2..2+frame_len].to_vec();
-                buffer.drain(0..2+frame_len);
+            // 处理多包: 一次 recv 可能拿到多个 UDP 包帧。
+            // P2: 游标取帧, 循环结束后单次 drain (旧实现循环内逐帧 drain(0..k) 是 O(n) memmove)。
+            let mut cursor = 0usize;
+            while let Some(frame) = take_frame(&buffer, &mut cursor) {
+                let frame = frame.to_vec();
 
                 if frame.is_empty() { continue; }
 
@@ -570,18 +654,25 @@ pub(super) async fn handle_udp_relay(
                 }
 
                 let Some((wg, outlet_id)) = wg_outlet else {
-                    // 直连: v0.4.5-alpha.16 起走 resolver::resolve_first_filtered (60s 缓存 + IPv4 优先 +
-                    // 并发限流 + 出站 SSRF 白名单过滤), 不再每 UDP 包裸调 lookup_host 打满阻塞池.
-                    // send_to 不是 AEAD 写, cancel 也无害 (UDP 本来就尽力而为).
-                    let socket_addr = match crate::proxy::resolver::resolve_first_filtered(&target_addr_str, port, |ip| {
-                        crate::net_util::egress_allowed(ip, allow_local_targets)
-                    }).await {
-                        Ok(a) => a,
-                        Err(e) => {
-                            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                                super::warn_egress_blocked("Mirage Server UDP", &user, &target_str);
-                            }
+                    // 直连: 若 NeedIp 路由已解析出 IP, 直接钉死该 IP 防 DNS TOCTOU (仍走 egress_allowed);
+                    // 否则走 resolver::resolve_first_filtered (60s 缓存 + IPv4 优先 + 并发限流 + SSRF 白名单)。
+                    let socket_addr = if let Some(ip) = decision.resolved_ip {
+                        if !crate::net_util::egress_allowed(ip, allow_local_targets) {
+                            super::warn_egress_blocked("Mirage Server UDP", &user, &target_str);
                             continue;
+                        }
+                        SocketAddr::new(ip, port)
+                    } else {
+                        match crate::proxy::resolver::resolve_first_filtered(&target_addr_str, port, |ip| {
+                            crate::net_util::egress_allowed(ip, allow_local_targets)
+                        }).await {
+                            Ok(a) => a,
+                            Err(e) => {
+                                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                    super::warn_egress_blocked("Mirage Server UDP", &user, &target_str);
+                                }
+                                continue;
+                            }
                         }
                     };
                     let Some(send_addr) = prepare_target_addr(socket_addr, is_dual_stack) else {
@@ -656,7 +747,7 @@ pub(super) async fn handle_udp_relay(
                         let pump_last_rx = last_rx.clone();
                         let pump_stop_tx = wg_stop_tx.clone();
                         let mut pump_stop = wg_stop_tx.subscribe();
-                        tokio::spawn(async move {
+                        let pump = tokio::spawn(async move {
                             // subscribe() 把当前值标为已读: 会话恰在此前已发出停止信号时, changed()
                             // 不会再返回, 泵会永远挂在 recv 上 —— 先查一次当前值。
                             if *pump_stop.borrow() {
@@ -683,12 +774,17 @@ pub(super) async fn handle_udp_relay(
                                     Some(false) => {}
                                 }
                                 pump_last_rx.store(session_start.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
-                                if !forward_reply(&pump_tx, norm, &buf[..size]).await {
+                                if !forward_reply(&pump_tx, norm, &buf[..size]) {
                                     return;
                                 }
                             }
                             let _ = pump_stop_tx.send(true);
                         });
+                        // P1-06: AbortOnDrop 跟踪 —— 会话结束时统一 abort (泵可能
+                        // 阻塞在 recv_from, 无独立超时)。push 前清理已退出任务防增长。
+                        let mut guards = up_pump_guards.lock().await;
+                        guards.retain(|g| !g.0.is_finished());
+                        guards.push(AbortOnDrop(pump));
                         eg
                     }
                 };
@@ -725,6 +821,7 @@ pub(super) async fn handle_udp_relay(
                     debug!("UDP: via WG upstream `{}` sending to {} failed: {e}", decision.tag, socket_addr);
                 }
             }
+            buffer.drain(0..cursor);
         }
         let _ = stop_tx_up.send(true);
     };
@@ -732,9 +829,17 @@ pub(super) async fn handle_udp_relay(
     // 用 join 而不是 select: 两 task 通过 stop_tx/rx 协作退出, 不被中途 drop.
     tokio::join!(tunnel_uplink, tunnel_downlink);
 
-    // 此时两 task 都已干净退出, 没有任何 in-flight AEAD 写. close_notify 安全.
-    let _ = writer.lock().await.send_close_notify().await;
+    if aead_write_failed.load(std::sync::atomic::Ordering::Relaxed) {
+        // P1-06: AEAD 写超时 → 流可能已失步 (半截帧写出), close_notify 会再写一帧到
+        // 损坏流上 (客户端 bad record mac) → 跳过, 直接丢弃连接。
+        debug!("Mirage Server UDP: AEAD write timeout, aborting connection without close_notify");
+    } else {
+        // 此时两 task 都已干净退出, 没有任何 in-flight AEAD 写. close_notify 安全.
+        let _ = writer.lock().await.send_close_notify().await;
+    }
     downlink.abort();
+    // P1-06: WG 出口泵统一 abort (可能阻塞在 recv_from, 无独立超时)。
+    wg_pump_guards.lock().await.clear();
 }
 
 // ── UDP mux relay (session-id 多路复用) ──────────────────────────────────────
@@ -761,6 +866,88 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// P1-06: 活跃 MUX 隧道数上限。一条 MUX 隧道 = 1 连接、上行任务、writer 泵
+/// 及至多 MAX_MUX_SIDS 个 sid (每 sid ≈ 1 socket FD + 1 task + 64KB buf)。
+/// 无上限时单客户端可开无限 MUX 隧道耗尽服务端资源。
+const MAX_MUX_TUNNELS: usize = 256;
+
+/// P1-06: 单用户活跃 MUX 隧道数上限 (防单用户占满全局配额)。
+const MAX_MUX_TUNNELS_PER_USER: usize = 64;
+
+/// 活跃 MUX 隧道计数注册表 (全局 + per-user, 同锁保护无 TOCTOU)。
+/// 单元测试可用独立实例, 避免与全局静态上的真实会话竞态。
+#[derive(Default)]
+struct MuxTunnelState {
+    active: usize,
+    per_user: std::collections::HashMap<String, usize>,
+}
+
+#[derive(Default)]
+struct MuxTunnelRegistry {
+    state: std::sync::Mutex<MuxTunnelState>,
+}
+
+impl MuxTunnelRegistry {
+    /// 尝试占位: 全局或 per-user 到顶时返回 None (原子检查并递增, 无 TOCTOU)。
+    fn acquire(self: &Arc<Self>, user: &str) -> Option<MuxTunnelGuard> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active >= MAX_MUX_TUNNELS {
+            return None;
+        }
+        let count = st.per_user.get(user).copied().unwrap_or(0);
+        if count >= MAX_MUX_TUNNELS_PER_USER {
+            return None;
+        }
+        st.active += 1;
+        st.per_user.insert(user.to_string(), count + 1);
+        Some(MuxTunnelGuard { registry: self.clone(), user: user.to_string() })
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).active
+    }
+
+    #[cfg(test)]
+    fn user_count(&self, user: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .per_user
+            .get(user)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// 活跃 MUX 隧道数 guard: Drop 时释放全局 + per-user 计数。
+struct MuxTunnelGuard {
+    registry: Arc<MuxTunnelRegistry>,
+    user: String,
+}
+
+impl Drop for MuxTunnelGuard {
+    fn drop(&mut self) {
+        let mut st = self.registry.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active = st.active.saturating_sub(1);
+        if let Some(c) = st.per_user.get_mut(&self.user) {
+            if *c <= 1 {
+                st.per_user.remove(&self.user);
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+}
+
+static MUX_TUNNEL_REGISTRY: std::sync::LazyLock<Arc<MuxTunnelRegistry>> =
+    std::sync::LazyLock::new(|| Arc::new(MuxTunnelRegistry::default()));
+
+/// 从全局注册表占一个 MUX 隧道名额 (会话建立时调用, 返回 None = 拒绝会话)。
+fn try_acquire_mux_tunnel(user: &str) -> Option<MuxTunnelGuard> {
+    MUX_TUNNEL_REGISTRY.acquire(user)
 }
 
 /// 单个 sid 的出口: Direct=连接式 UDP socket; Wireguard=隧道内 socket + 目标地址。
@@ -795,6 +982,9 @@ impl SidEgress {
 
 struct SidSession {
     egress: Arc<SidEgress>,
+    /// P1-06: per-sid 双向活跃时间戳 (距会话开始的毫秒数)。上行发送与下行接收
+    /// 都刷新 —— 单向上行流 (只发不收) 不会被 idle 超时误拆。
+    last_activity: Arc<std::sync::atomic::AtomicU64>,
     _pump: AbortOnDrop,
 }
 
@@ -830,7 +1020,7 @@ pub(crate) async fn handle_udp_mux_relay(
 
 pub(crate) async fn handle_udp_mux_relay_inner(
     mut reader: crate::crypto::aead::CryptoReader<crate::proxy::tunnel::TunnelRead>,
-    writer: crate::crypto::aead::CryptoWriter<crate::proxy::tunnel::TunnelWrite>,
+    mut writer: crate::crypto::aead::CryptoWriter<crate::proxy::tunnel::TunnelWrite>,
     upstream: Option<Arc<crate::proxy::upstream::UpstreamOutlet>>,
     client_ip: Option<std::net::IpAddr>,
     user: String,
@@ -840,6 +1030,32 @@ pub(crate) async fn handle_udp_mux_relay_inner(
     inbound_tag: Option<Arc<str>>,
 ) {
     debug!("Mirage Server: Started UDP MUX relay session");
+
+    // P1-06: 全局/per-user 活跃 MUX 隧道数上限 —— guard 在函数返回时自动释放 (Drop),
+    // 防单用户开无限 MUX 隧道耗尽服务端资源。
+    let Some(_mux_guard) = try_acquire_mux_tunnel(&user) else {
+        tracing::warn!(
+            "UDP mux: active tunnel cap reached (global {MAX_MUX_TUNNELS}, per-user {MAX_MUX_TUNNELS_PER_USER}), refusing session"
+        );
+        let _ = writer.send_close_notify().await;
+        return;
+    };
+
+    // P2: WebUI 服务端连接登记 (Connections 视图可见) + monitor 取消支持。
+    // MUX 为多目标会话: 无单一目标/出站标签, 以 "*" / "udp-mux" 占位。
+    let _conn = crate::monitor::register(
+        "*".to_string(),
+        client_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "client".into()),
+        "udp-mux".to_string(),
+        "udp-mux",
+        None,
+        client_ip.map(|ip| ip.to_string()),
+        Some(user.clone()),
+    );
+    let mut cancel_rx_mux = _conn.cancel_rx();
+
+    // P1-06: per-sid 双向活跃时间戳基准 (距会话开始的毫秒数), 上行与下行泵共享。
+    let session_start = std::time::Instant::now();
 
     // 服务端按客户端 IP 限速 (device_profiles): mux 复用一条隧道多 sid, 但都同一客户端 IP →
     // 共享同一对桶, policing (令牌不足丢包)。同 handle_udp_relay。
@@ -867,6 +1083,15 @@ pub(crate) async fn handle_udp_mux_relay_inner(
     let upstream_mux = upstream.clone();
     let uplink = async move {
         let mut buffer: Vec<u8> = Vec::new();
+        // P1-06: 路由决策缓存 (本会话内, 同非 mux) —— 避免每个新 sid 都串行 .await
+        // server_route (geosite 匹配等) 阻塞单任务上行 (队头阻塞)。
+        let mut route_cache: std::collections::HashMap<String, super::server_router::ServerRouteDecision> =
+            std::collections::HashMap::new();
+        // P1-06: WG 隧道建立失败冷却 + 隧道内解析缓存 (同非 mux) —— 失败等冷却期再试,
+        // 解析结果缓存 60s, 防 DNS/WG 握手卡死拖住所有新 sid。
+        let mut wg_failed: std::collections::HashMap<String, std::time::Instant> =
+            std::collections::HashMap::new();
+        let mut wg_resolve_cache = WgResolveCache::default();
         'outer: loop {
             if up_auth.should_stop() {
                 break;
@@ -874,16 +1099,19 @@ pub(crate) async fn handle_udp_mux_relay_inner(
             let chunk = tokio::select! {
                 biased;
                 _ = stop_rx_up.changed() => break,
-                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, reader.recv_data()) => match r {
-                    Ok(Ok(c)) => c,
-                    _ => break,
+                _ = cancel_rx_mux.wait_for(|&v| v) => break, // P2: monitor 取消 → 拆会话
+                r = crate::proxy::idle_read_timeout(UDP_IDLE_TIMEOUT, reader.recv_data()) => match r {
+                    IdleOutcome::Value(Ok(c)) => c,
+                    IdleOutcome::Value(Err(_)) | IdleOutcome::Idle => break,
                 }
             };
             buffer.extend_from_slice(&chunk);
+            // P2: 游标取帧, 循环结束后单次 drain (旧实现循环内逐帧 drain(0..k) 是 O(n) memmove)。
+            let mut cursor = 0usize;
             while let Some((consumed, frame_opt)) =
-                crate::proxy::udp_mux::parse_mux_uplink(&buffer)
+                crate::proxy::udp_mux::parse_mux_uplink(&buffer[cursor..])
             {
-                buffer.drain(0..consumed);
+                cursor += consumed;
                 let Some(uf) = frame_opt else { continue }; // 畸形帧, 跳过重同步
 
                 // 上行限速 (policing): 令牌不足丢本报文 (choke point, 覆盖已有/新 sid 两路), 两桶都扣 (取更严)
@@ -899,8 +1127,16 @@ pub(crate) async fn handle_udp_mux_relay_inner(
                 }
 
                 // 已有 sid → 直接发 (锁内只取 egress Arc, await 在锁外, 避免 guard 跨 await)。
-                let existing = lock_mux(&up_sessions).get(&uf.sid).map(|s| s.egress.clone());
-                if let Some(egress) = existing {
+                let existing = lock_mux(&up_sessions)
+                    .get(&uf.sid)
+                    .map(|s| (s.egress.clone(), s.last_activity.clone()));
+                if let Some((egress, last_activity)) = existing {
+                    // P1-06: 上行也刷新 per-sid 双向活跃时间戳 —— 单向上行流 (只发
+                    // 不收) 不会被 per-sid idle 超时误拆。
+                    last_activity.store(
+                        session_start.elapsed().as_millis() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     let _ = egress.send(&uf.payload).await;
                     continue;
                 }
@@ -918,33 +1154,71 @@ pub(crate) async fn handle_udp_mux_relay_inner(
                     continue;
                 }
                 let target_str = crate::net_util::join_host_port(&uf.target, uf.port);
-                let decision = super::server_router::server_route(
-                    inbound_tag_mux.as_deref(),
-                    &target_str,
-                    "udp",
-                    client_ip,
-                    &user_mux,
-                    upstream_mux.as_ref(),
-                )
-                .await;
+                // P1-06: 路由决策按目标缓存 (同非 mux) —— 命中缓存的新 sid 不再串行等规则匹配。
+                let decision = match route_cache.get(&target_str) {
+                    Some(d) => d.clone(),
+                    None => {
+                        let d = super::server_router::server_route(
+                            inbound_tag_mux.as_deref(),
+                            &target_str,
+                            "udp",
+                            client_ip,
+                            &user_mux,
+                            upstream_mux.as_ref(),
+                        )
+                        .await;
+                        if route_cache.len() >= MAX_SENT_TARGETS {
+                            route_cache.clear();
+                        }
+                        route_cache.insert(target_str.clone(), d.clone());
+                        d
+                    }
+                };
+
+                let resolve_mux_direct = |resolved_ip: Option<std::net::IpAddr>,
+                                          host: String,
+                                          port: u16,
+                                          user_name: String,
+                                          tgt_str: String| async move {
+                    if let Some(ip) = resolved_ip {
+                        if !crate::net_util::egress_allowed(ip, allow_local_targets) {
+                            super::warn_egress_blocked("Mirage Server UDP mux", &user_name, &tgt_str);
+                            return None;
+                        }
+                        return Some(SocketAddr::new(ip, port));
+                    }
+                    match crate::proxy::resolver::resolve_first_filtered(&host, port, |ip| {
+                        crate::net_util::egress_allowed(ip, allow_local_targets)
+                    })
+                    .await
+                    {
+                        Ok(sa) => Some(sa),
+                        Err(e) => {
+                            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                super::warn_egress_blocked(
+                                    "Mirage Server UDP mux",
+                                    &user_name,
+                                    &tgt_str,
+                                );
+                            }
+                            None
+                        }
+                    }
+                };
 
                 let (egress, target_sa) = match &decision.target {
                     super::server_router::ServerOutboundTarget::Reject => continue,
                     super::server_router::ServerOutboundTarget::Direct => {
-                        let target_sa = match crate::proxy::resolver::resolve_first_filtered(&uf.target, uf.port, |ip| {
-                            crate::net_util::egress_allowed(ip, allow_local_targets)
-                        }).await {
-                            Ok(sa) => sa,
-                            Err(e) => {
-                                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                                    super::warn_egress_blocked(
-                                        "Mirage Server UDP mux",
-                                        &user_mux,
-                                        &target_str,
-                                    );
-                                }
-                                continue;
-                            }
+                        let Some(target_sa) = resolve_mux_direct(
+                            decision.resolved_ip,
+                            uf.target.clone(),
+                            uf.port,
+                            user_mux.clone(),
+                            target_str.clone(),
+                        )
+                        .await
+                        else {
+                            continue;
                         };
                         let bind_addr = match target_sa {
                             SocketAddr::V4(_) => "0.0.0.0:0",
@@ -964,20 +1238,16 @@ pub(crate) async fn handle_udp_mux_relay_inner(
                                 debug!("UDP mux: sid {} matched SS upstream {} but SS udp policy is block, dropping", uf.sid, decision.tag);
                                 continue;
                             } else {
-                                let target_sa = match crate::proxy::resolver::resolve_first_filtered(&uf.target, uf.port, |ip| {
-                                    crate::net_util::egress_allowed(ip, allow_local_targets)
-                                }).await {
-                                    Ok(sa) => sa,
-                                    Err(e) => {
-                                        if e.kind() == std::io::ErrorKind::PermissionDenied {
-                                            super::warn_egress_blocked(
-                                                "Mirage Server UDP mux",
-                                                &user_mux,
-                                                &target_str,
-                                            );
-                                        }
-                                        continue;
-                                    }
+                                let Some(target_sa) = resolve_mux_direct(
+                                    decision.resolved_ip,
+                                    uf.target.clone(),
+                                    uf.port,
+                                    user_mux.clone(),
+                                    target_str.clone(),
+                                )
+                                .await
+                                else {
+                                    continue;
                                 };
                                 let bind_addr = match target_sa {
                                     SocketAddr::V4(_) => "0.0.0.0:0",
@@ -998,20 +1268,16 @@ pub(crate) async fn handle_udp_mux_relay_inner(
                                 continue;
                             }
                             crate::config::UdpPolicy::Direct => {
-                                let target_sa = match crate::proxy::resolver::resolve_first_filtered(&uf.target, uf.port, |ip| {
-                                    crate::net_util::egress_allowed(ip, allow_local_targets)
-                                }).await {
-                                    Ok(sa) => sa,
-                                    Err(e) => {
-                                        if e.kind() == std::io::ErrorKind::PermissionDenied {
-                                            super::warn_egress_blocked(
-                                                "Mirage Server UDP mux",
-                                                &user_mux,
-                                                &target_str,
-                                            );
-                                        }
-                                        continue;
-                                    }
+                                let Some(target_sa) = resolve_mux_direct(
+                                    decision.resolved_ip,
+                                    uf.target.clone(),
+                                    uf.port,
+                                    user_mux.clone(),
+                                    target_str.clone(),
+                                )
+                                .await
+                                else {
+                                    continue;
                                 };
                                 let bind_addr = match target_sa {
                                     SocketAddr::V4(_) => "0.0.0.0:0",
@@ -1026,17 +1292,35 @@ pub(crate) async fn handle_udp_mux_relay_inner(
                                 }
                             }
                             crate::config::UdpPolicy::Tunnel => {
+                                // P1-06: WG 建立失败冷却 (同非 mux) —— 失败要等握手/解析
+                                // 超时, 每个新 sid 都串行重试会拖住整个上行 (队头阻塞)。
+                                let wg_key = format!("{}#{:x}", decision.tag, Arc::as_ptr(outlet) as usize);
+                                if wg_failed.get(&wg_key).is_some_and(|t: &std::time::Instant| t.elapsed() < WG_RETRY_COOLDOWN) {
+                                    continue;
+                                }
                                 let tunnel = match wg.tunnel().await {
                                     Ok(t) => t,
                                     Err(e) => {
+                                        if wg_failed.len() >= 256 {
+                                            wg_failed.clear();
+                                        }
+                                        wg_failed.insert(wg_key.clone(), std::time::Instant::now());
                                         error!("UDP mux: failed to establish WG upstream tunnel: {}", e);
                                         continue;
                                     }
                                 };
-                                let target_sa = match crate::proxy::wg::resolve_target(&tunnel, &uf.target, uf.port).await {
-                                    Ok(sa) => sa,
-                                    Err(e) => {
-                                        debug!("UDP mux: failed to resolve target {} within WG: {}", target_str, e);
+                                // P1-06: 隧道内解析缓存 (成功 60s / 失败 10s 负缓存),
+                                // 防 DNS 不通串行卡死所有新 sid。
+                                let target_sa = match wg_resolve_cache.resolve_with(
+                                    &format!("{}@{}", wg_key, target_str),
+                                    &uf.target,
+                                    uf.port,
+                                    std::time::Instant::now(),
+                                    || async { crate::proxy::wg::resolve_target(&tunnel, &uf.target, uf.port).await },
+                                ).await {
+                                    Some(sa) => sa,
+                                    None => {
+                                        debug!("UDP mux: failed to resolve target {} within WG (or in negative cache cooldown)", target_str);
                                         continue;
                                     }
                                 };
@@ -1052,12 +1336,18 @@ pub(crate) async fn handle_udp_mux_relay_inner(
                     },
                 };
                 let egress = Arc::new(egress);
+                // P1-06: per-sid 双向活跃时间戳 (与上行共享) —— 上行发送与下行接收
+                // 都刷新, 单向上行流 (只发不收) 不会被 idle 超时误拆。
+                let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(
+                    session_start.elapsed().as_millis() as u64,
+                ));
                 // spawn 下行泵: egress.recv → frame_mux_addr(sid) → tx。
                 let pump_egress = egress.clone();
                 let pump_tx = up_tx.clone();
                 let pump_sessions = up_sessions.clone();
                 let pump_buckets = dev_buckets.clone();
                 let pump_auth = up_auth.clone();
+                let pump_last_act = last_activity.clone();
                 let sid = uf.sid;
                 let pump_target_sa = target_sa;
                 let pump = tokio::spawn(async move {
@@ -1066,10 +1356,22 @@ pub(crate) async fn handle_udp_mux_relay_inner(
                         if pump_auth.should_stop() {
                             break;
                         }
-                        match tokio::time::timeout(MUX_SID_IDLE_TIMEOUT, pump_egress.recv(&mut buf))
-                            .await
-                        {
-                            Ok(Ok(n)) => {
+                        // P1-06: idle deadline 由双向活跃时间 (last_activity) 动态推后,
+                        // 替代自泵启动起的固定超时。
+                        let idle_ms = (session_start.elapsed().as_millis() as u64)
+                            .saturating_sub(pump_last_act.load(std::sync::atomic::Ordering::Relaxed));
+                        if idle_ms >= MUX_SID_IDLE_TIMEOUT.as_millis() as u64 {
+                            break;
+                        }
+                        let remain = std::time::Duration::from_millis(
+                            MUX_SID_IDLE_TIMEOUT.as_millis() as u64 - idle_ms,
+                        );
+                        match crate::proxy::idle_read_timeout(remain, pump_egress.recv(&mut buf)).await {
+                            IdleOutcome::Value(Ok(n)) => {
+                                pump_last_act.store(
+                                    session_start.elapsed().as_millis() as u64,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
                                 // 下行限速 (policing): 令牌不足丢本报文, 两桶都扣 (取更严)
                                 if !crate::proxy::rate_limit::try_consume_two(
                                     pump_buckets.as_ref().map(|b| &b.down),
@@ -1086,22 +1388,28 @@ pub(crate) async fn handle_udp_mux_relay_inner(
                                     pump_target_sa,
                                     &buf[..n],
                                 ) {
-                                    if pump_tx.send(f).await.is_err() {
-                                        break;
+                                    // P1-06: try_send —— 通道满 (慢客户端) 丢本报文,
+                                    // 不阻塞本泵与其它 sid; 仅通道关闭时拆此 sid。
+                                    match pump_tx.try_send(f) {
+                                        Ok(()) => {}
+                                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => continue,
+                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                                     }
                                 }
                             }
-                            _ => break, // idle / 错误 → 拆此 sid
+                            IdleOutcome::Value(Err(_)) => break, // socket 错误 → 拆此 sid
+                            IdleOutcome::Idle => continue,       // 回到循环顶部重新检查上行是否刷新了 last_activity
                         }
                     }
                     lock_mux(&pump_sessions).remove(&sid);
                 });
                 lock_mux(&up_sessions).insert(
                     sid,
-                    SidSession { egress: egress.clone(), _pump: AbortOnDrop(pump) },
+                    SidSession { egress: egress.clone(), last_activity, _pump: AbortOnDrop(pump) },
                 );
                 let _ = egress.send(&uf.payload).await;
             }
+            buffer.drain(0..cursor);
             if buffer.len() > 65536 * 2 {
                 break; // 防异常累积
             }
@@ -1118,8 +1426,11 @@ pub(crate) async fn handle_udp_mux_relay_inner(
     // 发现 should_stop 后通过 stop watch 通道通知 uplink，uplink 随之 break 终止会话。
     drop(tx); // 只留 up_tx (uplink 持有) 与各泵 clone; uplink 退出后全部释放
     let writer_auth = session_auth.clone();
+    // P1-06: AEAD 写超时标记 —— 写超时时流可能已失步, 外层跳过 close_notify 直接断连。
+    let mux_write_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer_pump = {
         let writer = writer.clone();
+        let write_failed = mux_write_failed.clone();
         async move {
             let mut revoke_tick = tokio::time::interval(revoke_check_interval);
             revoke_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1141,7 +1452,18 @@ pub(crate) async fn handle_udp_mux_relay_inner(
                 if writer_auth.should_stop() {
                     break;
                 }
-                if writer.lock().await.send_data(&pkt).await.is_err() {
+                // P1-06 写超时 (锁等待 + 写共享同一 dur 预算): 慢客户端 (内核缓冲满) 可无限期阻塞
+                // send_data。超时置标记退出 —— AEAD 流可能已半截帧, 外层**不得**再发
+                // close_notify (会写坏流 → 客户端 bad record mac), 只能直接断连。
+                let failed = crate::proxy::lock_write_timeout(
+                    WRITE_TIMEOUT,
+                    &writer,
+                    |g| Box::pin(async move { g.send_data(&pkt).await }),
+                )
+                .await
+                .is_err();
+                if failed {
+                    write_failed.store(true, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
             }
@@ -1151,7 +1473,12 @@ pub(crate) async fn handle_udp_mux_relay_inner(
 
     tokio::join!(uplink, writer_pump);
 
-    let _ = writer.lock().await.send_close_notify().await;
+    // P1-06: AEAD 写超时 → 流可能已失步, close_notify 会进一步损坏流 → 跳过, 直接断连。
+    if mux_write_failed.load(std::sync::atomic::Ordering::Relaxed) {
+        debug!("Mirage Server UDP MUX: AEAD write timeout, aborting connection without close_notify");
+    } else {
+        let _ = writer.lock().await.send_close_notify().await;
+    }
 }
 
 #[cfg(test)]
@@ -1557,5 +1884,106 @@ mod mux_tests {
         assert_eq!(r, Some("192.0.2.99:53".parse().unwrap()));
         assert_eq!(call_count.load(Ordering::SeqCst), 0, "IP 字面量不得调用解析函数");
         assert_eq!(cache.len(), 0, "IP 字面量不进入缓存");
+    }
+
+    /// P1-06/P2: admit_reply 必须拒绝超过 UDP_IDLE_TIMEOUT 未刷新的白名单条目
+    /// (陈旧来源不得无限期允许注入回包), 新近记录的目标照常放行。
+    #[test]
+    fn admit_reply_rejects_expired_entries() {
+        let sent: SentTargets = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let from: SocketAddr = "192.0.2.55:40000".parse().unwrap();
+        let auth = crate::proxy::mirage_server::SessionAuth::unlimited();
+
+        // 未知来源 → 拒绝
+        assert_eq!(admit_reply(&sent, from, 100, &None, &auth), None);
+
+        // 新近发送过的目标 → 放行 (unlimited auth → Some(false))
+        record_sent_target(
+            &mut sent.lock().unwrap_or_else(|e| e.into_inner()),
+            from,
+            std::time::Instant::now(),
+            UDP_IDLE_TIMEOUT,
+            MAX_SENT_TARGETS,
+        );
+        assert_eq!(admit_reply(&sent, from, 100, &None, &auth), Some(false));
+
+        // 陈旧条目 (距最后发送 > UDP_IDLE_TIMEOUT) → 拒绝
+        sent.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(from, std::time::Instant::now() - UDP_IDLE_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(admit_reply(&sent, from, 100, &None, &auth), None, "过期白名单条目必须拒绝");
+    }
+
+    /// P1-06: MUX 隧道数 guard —— Drop 即释放全局/per-user 计数; per-user 与全局
+    /// 到顶后拒绝再占用。用独立注册表实例, 与全局静态上的真实会话无竞态。
+    #[test]
+    fn mux_tunnel_guard_releases_on_drop() {
+        let reg = Arc::new(MuxTunnelRegistry::default());
+
+        // 正常占用: 全局 +1, per-user +1
+        let g1 = reg.acquire("alice").expect("under caps");
+        assert_eq!(reg.active(), 1);
+        assert_eq!(reg.user_count("alice"), 1);
+        let g2 = reg.acquire("alice").expect("under caps");
+        assert_eq!(reg.active(), 2);
+        assert_eq!(reg.user_count("alice"), 2);
+
+        // Drop 一个 → 释放对应计数
+        drop(g2);
+        assert_eq!(reg.active(), 1);
+        assert_eq!(reg.user_count("alice"), 1);
+        drop(g1);
+        assert_eq!(reg.active(), 0, "guard drop 必须释放全局计数");
+        assert_eq!(reg.user_count("alice"), 0, "guard drop 必须释放 per-user 计数");
+
+        // per-user 上限: 到顶后同用户再占用必须失败, 且不消耗全局名额
+        let mut guards = Vec::new();
+        for _ in 0..MAX_MUX_TUNNELS_PER_USER {
+            guards.push(reg.acquire("bob").expect("under per-user cap"));
+        }
+        assert_eq!(reg.user_count("bob"), MAX_MUX_TUNNELS_PER_USER);
+        assert!(reg.acquire("bob").is_none(), "per-user cap 必须拒绝");
+        assert_eq!(reg.active(), MAX_MUX_TUNNELS_PER_USER, "被拒的占用不得消耗全局名额");
+        drop(guards);
+        assert_eq!(reg.user_count("bob"), 0);
+        assert_eq!(reg.active(), 0);
+
+        // 全局上限: 到顶后任意用户再占用必须失败
+        let reg2 = Arc::new(MuxTunnelRegistry::default());
+        let mut gvec = Vec::new();
+        for i in 0..MAX_MUX_TUNNELS {
+            gvec.push(reg2.acquire(&format!("user-{i}")).expect("under global cap"));
+        }
+        assert_eq!(reg2.active(), MAX_MUX_TUNNELS);
+        assert!(reg2.acquire("user-extra").is_none(), "global cap 必须拒绝");
+        drop(gvec);
+        assert_eq!(reg2.active(), 0);
+    }
+
+    /// P2: 游标式取帧 —— 多个完整帧 + 尾部不完整帧: take_frame 按序返回帧并推进
+    /// cursor, 未收全时返回 None 且不推进; 调用方随后单次 drain(0..cursor),
+    /// 语义与旧版逐帧 drain 等价。
+    #[test]
+    fn take_frame_cursor_parsing() {
+        let mut buf = Vec::new();
+        // 帧1: len=3 "abc"
+        buf.extend_from_slice(&3u16.to_be_bytes());
+        buf.extend_from_slice(b"abc");
+        // 帧2: 空帧 len=0
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        // 尾部不完整帧: 声明 len=5, 实际只剩 3 字节
+        buf.extend_from_slice(&[0x00, 0x05, 0x01, 0x02, 0x03]);
+
+        let mut cursor = 0usize;
+        let f1 = take_frame(&buf, &mut cursor).expect("frame 1 complete");
+        assert_eq!(f1, b"abc".as_slice());
+        let f2 = take_frame(&buf, &mut cursor).expect("frame 2 complete (empty)");
+        assert!(f2.is_empty());
+        assert!(take_frame(&buf, &mut cursor).is_none(), "不完整帧必须返回 None");
+        assert_eq!(cursor, 2 + 3 + 2, "cursor 只应推进过完整帧");
+
+        // 调用方单次 drain: 只消费完整帧, 保留不完整字节供下一轮
+        buf.drain(0..cursor);
+        assert_eq!(buf, &[0x00, 0x05, 0x01, 0x02, 0x03]);
     }
 }

@@ -38,8 +38,8 @@ use super::control;
 use super::CamouflageRtt;
 use super::{IpSlotGuard, GLOBAL_UNAUTH, UNAUTH_CONNS};
 
-const TLS_RECORD_HEADER_LEN: usize = 5;
-const TLS_RECORD_MAX_BODY: usize = 16384; // 2^14, RFC 8446 §5.1
+pub(super) const TLS_RECORD_HEADER_LEN: usize = 5;
+pub(super) const TLS_RECORD_MAX_BODY: usize = 16384; // 2^14, RFC 8446 §5.1
 
 /// UNAUTH 限流 key: IPv6 归一到 /64 前缀 (清零低 64 位), 防攻击者用一个 /64
 /// 段造 2^64 个"独立 IP" 逃逸限流. IPv4 原样返回 (单地址已是最细粒度).
@@ -61,15 +61,20 @@ pub(crate) fn rate_limit_key(ip: std::net::IpAddr) -> std::net::IpAddr {
 
 // 反射 flood 速率守卫: 已有并发上限 (UNAUTH_CONNS 100/IP + GLOBAL_UNAUTH 5000) 只挡"同时挂着"
 // 的反射, 挡不住"快速开-失败-关"的高频反射 (每条短命 → 并发低但反复砸 camouflage_host, 让本机
-// IP 惹 abuse)。按源 IP(/64) 补窗口速率上限: 阈值远超 GFW 低频主动探测 (探测一次一两条), 只掐
-// flood 滥用。超限直接 drop (与并发超限的 return None 行为一致)。
+// IP 惹 abuse)。按源 IP(/64) 补窗口速率上限: 阈值提至 300/10s —— GFW 低频主动探测一次一两条,
+// 多连接失败的重度用户也远达不到, 只掐 flood 滥用。
+// 超限 → **不再 0 字节秒 drop**: "秒断"本身就是限流时序 oracle (探针可借此区分正常反射);
+// 改为施加有界 `UNAUTH_RATE_PACE` 节奏延迟后继续反射 (优雅降级), 并发守卫兜底、无界排队不存在。
 const UNAUTH_RATE_WINDOW: Duration = Duration::from_secs(10);
-const UNAUTH_RATE_MAX: u32 = 30; // 每源 IP(/64) 每窗口最多反射次数
+const UNAUTH_RATE_MAX: u32 = 300; // 每源 IP(/64) 每窗口最多反射次数
 const UNAUTH_RATE_MAP_CAP: usize = 8192; // 表上限, 满淘汰窗口最旧的一条 (有界)
+/// 超限反射的有界节奏延迟 (固定时长, 不等令牌桶 → 无无界排队)。
+const UNAUTH_RATE_PACE: Duration = Duration::from_millis(250);
 static UNAUTH_RATE: LazyLock<Mutex<HashMap<IpAddr, (Instant, u32)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 认证失败反射的按源 IP 窗口速率: 超 `UNAUTH_RATE_MAX`/`UNAUTH_RATE_WINDOW` 返 true (该丢)。
+/// 认证失败反射的按源 IP 窗口速率: 超 `UNAUTH_RATE_MAX`/`UNAUTH_RATE_WINDOW` 返 true
+/// (调用方 pace 后继续反射, 不立即 drop —— 避免形成"秒断 = 被限流"的时序 oracle)。
 fn unauth_reflect_rate_exceeded(ip: IpAddr) -> bool {
     let now = Instant::now();
     let mut m = match UNAUTH_RATE.lock() {
@@ -90,6 +95,21 @@ fn unauth_reflect_rate_exceeded(ip: IpAddr) -> bool {
     e.1 > UNAUTH_RATE_MAX
 }
 
+/// 只读 peek 源 IP 是否已超当前窗口的反射速率上限 (**不递增计数**)。供预连决策:
+/// 已被限速的 IP 反射会被 pace, 为其 arm 预连只会白占 `PRECONNECT_INFLIGHT` 名额与上游连接;
+/// 反射计数只在真正反射时 (`unauth_reflect_rate_exceeded`) 递增, auth 前不得消耗。
+fn unauth_rate_peek_exceeded(ip: IpAddr) -> bool {
+    let now = Instant::now();
+    let m = match UNAUTH_RATE.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    match m.get(&ip) {
+        Some((t, n)) => now.duration_since(*t) <= UNAUTH_RATE_WINDOW && *n > UNAUTH_RATE_MAX,
+        None => false,
+    }
+}
+
 /// 校验 token 是否匹配有效 (且未超额) 凭据。
 /// 超额用户按认证失败处理 (None), 走与 token 校验失败完全相同的伪装站转发路径。
 pub(crate) fn verify_creds_and_quota<F>(
@@ -103,7 +123,14 @@ where
     F: Fn(&str) -> bool,
 {
     let idx = creds.iter().position(|entry| {
-        crate::crypto::hello_auth::verify_session_token(&entry.password, token, client_random, auth_ts_tolerance_secs)
+        // 审计 P1-02: 用凭据绑定的重放缓存 (随凭据快照 ArcSwap 释放), 不再查全局表。
+        crate::crypto::hello_auth::verify_session_token_with_cache(
+            &entry.password,
+            token,
+            client_random,
+            auth_ts_tolerance_secs,
+            &entry.replay_cache,
+        )
     })?;
     let username = &creds[idx].name;
     if is_exhausted(username) {
@@ -552,6 +579,10 @@ fn log_ch_guard(
 const PRECONNECT_MAX_INFLIGHT: usize = 128;
 /// 判定时等待“已 armed 的预连”就绪的上限。
 const PRECONNECT_TAKE_WAIT: Duration = Duration::from_millis(800);
+/// auth-fail 路径等待“建连中”预连 socket 的上限: `fire_us() > 0` (已开始建连) 时最多等
+/// 这么久拿在途 socket (不再用 `try_recv()` 直接丢弃); `fire_us() == 0` (仍在 sleep 延时)
+/// → 不等、立即返回。
+const PRECONNECT_READY_WAIT: Duration = Duration::from_millis(50);
 
 static PRECONNECT_INFLIGHT: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(PRECONNECT_MAX_INFLIGHT)));
@@ -639,6 +670,16 @@ impl Preconnect {
         });
         Self { handle: Some(handle), rx: Some(rx), has_connected, fire_us, ready_us }
     }
+    /// 不 arm (如源 IP 已超反射速率限): 一切 take 方法返回 None, Drop 无副作用。
+    fn not_armed() -> Self {
+        Self {
+            handle: None,
+            rx: None,
+            has_connected: Arc::new(AtomicBool::new(false)),
+            fire_us: Arc::new(AtomicU64::new(0)),
+            ready_us: Arc::new(AtomicU64::new(0)),
+        }
+    }
     /// 判定为异常时取用预连连接: 已 armed 则等它就绪 (有界), 否则 None (调用方按需建连)。
     async fn take_socket(&mut self) -> Option<TcpStream> {
         let rx = self.rx.take()?;
@@ -647,16 +688,20 @@ impl Preconnect {
             _ => None,
         }
     }
-    /// 非阻塞尝试取用已就绪的预连连接 (CH 秒到时预连仍在 delay 中 → 立即返回 None 以便即时建连并精确采样 F)
-    fn take_ready_socket(&mut self) -> Option<TcpStream> {
-        let mut rx = self.rx.take()?;
-        match rx.try_recv() {
-            Ok(sock) => sock,
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                self.rx = Some(rx);
-                None
-            }
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => None,
+    /// auth-fail (CH 已到但鉴权失败) 时取用预连连接:
+    /// - `fire_us() == 0` (预连仍在 sleep 延时): 立即返回 None —— 不白等, 调用方 drop →
+    ///   abort 定时器任务 (上游零损耗, 按需建连并精确采样 F);
+    /// - `fire_us() > 0` (建连已启动): 最多等 `PRECONNECT_READY_WAIT` (50ms) 拿在途 socket,
+    ///   不再用 `try_recv()` 把即将就绪的连接直接丢掉 (旧版"在建连 → 立即 None → drop"
+    ///   会浪费在途连接)。
+    async fn take_ready_socket(&mut self) -> Option<TcpStream> {
+        if self.fire_us() == 0 {
+            return None;
+        }
+        let rx = self.rx.take()?;
+        match tokio::time::timeout(PRECONNECT_READY_WAIT, rx).await {
+            Ok(Ok(sock)) => sock,
+            _ => None,
         }
     }
 }
@@ -720,7 +765,11 @@ fn tcp_info_rtt(_stream: &TcpStream) -> Option<Duration> {
 
 /// 将客户端连接与已接收字节反射给伪装站 (camouflage_host:443) 并双向透传。
 /// 认证失败与各种读取异常回落共用此 helper, 统一受并发门禁 (GLOBAL_UNAUTH 5000)、
-/// 源 IP 速率守卫 (UNAUTH_RATE) 及每 IP 并发限制 (UNAUTH_CONNS 100) 保护。
+/// 源 IP 速率守卫 (UNAUTH_RATE, 超限 → pace 后继续反射而非秒 drop) 及每 IP 并发限制
+/// (UNAUTH_CONNS 100) 保护。
+/// `sample_fail_latency`: 仅完整 ClientHello 的 auth-fail 为 `true` —— Fallback (HTTP/畸形/
+/// 半截) 探针的时延不代表真站对完整 CH 的首包时延, 采样会毒化自校准
+/// (`cam_rtt.observe_fail_forward` → auth-succ 注入)。
 async fn reflect_to_camouflage<S>(
     stream: S,
     peer_addr: SocketAddr,
@@ -728,6 +777,7 @@ async fn reflect_to_camouflage<S>(
     camouflage_host: &str,
     cam_rtt: &Arc<CamouflageRtt>,
     preconnected: Option<TcpStream>,
+    sample_fail_latency: bool,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -741,13 +791,8 @@ async fn reflect_to_camouflage<S>(
     // 2^64 独立 IPv6 地址逃逸限流. IPv4 保持单地址 (已是最细粒度).
     let ip = rate_limit_key(peer_addr.ip());
 
-    // 反射速率守卫 (补并发上限盲区: 快速开-失败-关的高频反射)。超限直接 drop, 不再反射砸
-    // camouflage_host —— GFW 低频探测远达不到阈值, 只掐滥用 flood。
-    if unauth_reflect_rate_exceeded(ip) {
-        GLOBAL_UNAUTH.fetch_sub(1, Ordering::SeqCst);
-        return;
-    }
-
+    // 先占每 IP 并发槽并构造 IpSlotGuard (Drop 自动归还 GLOBAL_UNAUTH 与 UNAUTH_CONNS),
+    // 再执行 pace sleep: 否则单 IP 超限可在 sleep 期间占满 5000 全局名额, 且 task cancel 会泄漏 GLOBAL_UNAUTH。
     let _slot_guard = {
         // 锁中毒容忍 (into_inner), 不 unwrap panic —— 跟 IpSlotGuard::drop 同锁
         // 同原则. HashMap 数据没被破坏 (临界区无 panic 源).
@@ -764,8 +809,20 @@ async fn reflect_to_camouflage<S>(
         IpSlotGuard(ip)
     };
 
-    camouflage::run_camouflage_forward(stream, bytes, camouflage_host, cam_rtt, preconnected).await;
+    // 反射速率守卫 (补并发上限盲区: 快速开-失败-关的高频反射)。超限 → 施加有界 pace
+    // 延迟后继续反射: "0 字节秒断"会形成限流时序 oracle (探针可区分), 改为优雅降级;
+    // 并发守卫 (GLOBAL_UNAUTH / UNAUTH_CONNS) 已在上方受 IpSlotGuard 保护, 无无界排队或泄漏。
+    if unauth_reflect_rate_exceeded(ip) {
+        tokio::time::sleep(UNAUTH_RATE_PACE).await;
+    }
+
+    camouflage::run_camouflage_forward(stream, bytes, camouflage_host, cam_rtt, preconnected, sample_fail_latency).await;
 }
+
+/// 认证通过后读取客户端假 Finished tail 的超时 (8s):
+/// 此阶段位于 Poly1305 凭据验签通过之后 (零未认证 DoS 风险), 相比旧版 5s 为移动网
+/// 4G/5G 切换与 TCP 重传留出余量, 且不超过客户端 `TIME_SYNC` 等待下界 (8s)。
+pub(crate) const FAKE_CLIENT_TAIL_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 结构化消费 Fake Client Finished Tail:
 /// 1. 6B 必须是 CCS `14 03 03 00 01 01`
@@ -823,7 +880,13 @@ where
     // ① 推测性预连 (对齐): accept 后延迟 `preconnect_delay` 仍未见完整 ClientHello 就后台连一条
     //    伪装站连接备用。合法快客户端在此之前就读完 → 任务被 abort → **零**预连。
     //    预算不足 (PRECONNECT_MAX_INFLIGHT / 速率) 自动退化为不预连, 只损失对齐。
-    let mut pre = Preconnect::arm(preconnect_delay_for(client_rtt), camouflage_host, cam_rtt);
+    //    已超反射速率限的源 IP 不 arm (只读 peek、不递增计数): 其反射会被 pace, arm 预连
+    //    只会白占 PRECONNECT_INFLIGHT 名额与上游连接。
+    let mut pre = if unauth_rate_peek_exceeded(rate_limit_key(peer_addr.ip())) {
+        Preconnect::not_armed()
+    } else {
+        Preconnect::arm(preconnect_delay_for(client_rtt), camouflage_host, cam_rtt)
+    };
     let judge = judge_silence();
 
     // ② 读取: 判定依据是"最后一次数据后的静默 >= judge", 而不再是旧的 `2×RTT` 窗口 ——
@@ -856,7 +919,8 @@ where
                 fire_us,
                 ready_us,
             );
-            reflect_to_camouflage(stream, peer_addr, &bytes, camouflage_host, cam_rtt, sock).await;
+            // Fallback (HTTP/畸形/半截) 探针 → 不采样 F, 防污染自校准 (P1-01)。
+            reflect_to_camouflage(stream, peer_addr, &bytes, camouflage_host, cam_rtt, sock, false).await;
             return None;
         }
         ClientHelloReadResult::Close => {
@@ -882,9 +946,6 @@ where
         }
     };
 
-    let content_type = client_hello[0];
-    let body = &client_hello[TLS_RECORD_HEADER_LEN..];
-
     // 3. Authenticate by searching for the token in session_id field.
     //
     // ClientHello body layout (RFC 8446 §4.1.2):
@@ -896,14 +957,17 @@ where
     //   body[39..]     legacy_session_id (32 bytes for Mirage) ← token here
     // 多用户: token 对每个凭据试, 命中即认出是哪个用户 (matched_idx)。非匹配在 tag 比对处即返回
     // false 不碰 replay, 故 replay 对同一 token 仍单插 (见 hello_auth::identify_session_token)。
+    // 只走 `tls_parse::parse_client_hello_header` 提取 (random, session_id): 仅校验
+    // 0x16 记录 + 0x01 ClientHello + 合法 random/session_id, 不解析 extensions ——
+    // 不因真实浏览器扩展里的细微差异拒绝认证 (与原手写偏移版语义完全一致)。
     let mut matched_idx: Option<usize> = None;
     let mut client_random = [0u8; 32];
 
-    if content_type == 0x16 && body.len() >= 39 && body[0] == 0x01 {
-        let sid_len = body[38] as usize;
-        if sid_len == 32 && body.len() >= 39 + sid_len {
-            client_random.copy_from_slice(&body[6..38]);
-            let session_id = &body[39..39 + sid_len];
+    if let Some((random, session_id)) =
+        crate::crypto::tls_parse::parse_client_hello_header(&client_hello)
+    {
+        if session_id.len() == 32 {
+            client_random.copy_from_slice(&random);
             let mut sid_array = [0u8; 32];
             sid_array.copy_from_slice(session_id);
             matched_idx = verify_creds_and_quota(
@@ -919,9 +983,10 @@ where
 
     if !authenticated {
         warn!("Mirage Server auth failed from {}", peer_addr);
-        // 完整 CH 但认证失败: 若预连已经连好则直接用; 若仍在延时中则不白等 (即时建连 preconnect=0, 采样 F 并消除人为附加延迟)
+        // 完整 CH 但认证失败: 若预连已经连好则直接用; 建连已启动 (fire_us>0) 则最多等 50ms
+        // 拿在途 socket (不再 try_recv 丢弃); 仍在延时中则不白等 (即时建连 preconnect=0, 采样 F 并消除人为附加延迟)
         let fire_us = pre.fire_us();
-        let sock = pre.take_ready_socket();
+        let sock = pre.take_ready_socket().await;
         let used = sock.is_some();
         let connected = pre.was_connected();
         let ready_us = if connected { pre.ready_us() } else { 0 };
@@ -941,7 +1006,8 @@ where
             fire_us,
             ready_us,
         );
-        reflect_to_camouflage(stream, peer_addr, &client_hello, camouflage_host, cam_rtt, sock).await;
+        // 完整 CH auth-fail → 采样 F (唯一能代表真站对完整 CH 首包时延的路径, P1-01)。
+        reflect_to_camouflage(stream, peer_addr, &client_hello, camouflage_host, cam_rtt, sock, true).await;
         return None;
     }
 
@@ -1021,7 +1087,7 @@ where
     }
 
     // 2.7 Consume Fake Client Tail (按结构读取: 6B CCS + 5B record header + 53B/69B body)
-    match tokio::time::timeout(Duration::from_secs(5), consume_fake_client_tail(&mut stream)).await {
+    match tokio::time::timeout(FAKE_CLIENT_TAIL_TIMEOUT, consume_fake_client_tail(&mut stream)).await {
         Ok(Err(e)) => {
             tracing::debug!("Mirage Server: consume tail failed: {}", e);
             return None;
@@ -1111,6 +1177,7 @@ pub(super) async fn handle_connection(
 mod tests {
     use super::*;
     use crate::proxy::mirage_server::CredEntry;
+    use tokio::net::TcpListener;
 
     #[test]
     fn unauth_reflect_rate_trips_after_max() {
@@ -1694,5 +1761,126 @@ mod tests {
         assert_eq!(implicit.preconnect_max_ms, explicit.preconnect_max_ms);
         assert_eq!(implicit.auth_succ_offset_ms, explicit.auth_succ_offset_ms);
         assert_eq!(implicit.auto_calibrate, explicit.auto_calibrate);
+    }
+
+    /// P1-01: 速率限流**只读 peek** —— `unauth_rate_peek_exceeded` 不递增计数 (预连决策
+    /// 不得在 auth 前消耗反射额度), 且与实际反射计数一致。
+    #[test]
+    fn unauth_rate_peek_is_read_only() {
+        let ip: IpAddr = "203.0.113.88".parse().unwrap();
+        // 只读 peek: 反复调用不递增、不触发超限。
+        for _ in 0..(UNAUTH_RATE_MAX + 5) {
+            assert!(!unauth_rate_peek_exceeded(ip));
+        }
+        // 只有真实反射才递增: MAX 次内 peek 始终与反射计数一致。
+        for i in 1..=UNAUTH_RATE_MAX {
+            assert!(!unauth_reflect_rate_exceeded(ip), "第 {i} 次不该超限");
+            assert!(!unauth_rate_peek_exceeded(ip), "peek 不得自行多计 (第 {i} 次)");
+        }
+        assert!(unauth_reflect_rate_exceeded(ip), "超过 MAX 应触发");
+        assert!(unauth_rate_peek_exceeded(ip));
+    }
+
+    /// P1-01: 超限反射是"pace"而非"立即 0 字节 drop" —— 秒断会形成限流时序 oracle
+    /// (探针可区分正常反射)。pace 之后反射照常继续 (并发守卫仍适用)。
+    #[tokio::test]
+    async fn unauth_rate_exceeded_is_paced_not_dropped() {
+        let ip: IpAddr = "198.51.100.77".parse().unwrap();
+        for _ in 1..=UNAUTH_RATE_MAX {
+            assert!(!unauth_reflect_rate_exceeded(ip));
+        }
+        assert!(unauth_reflect_rate_exceeded(ip), "超过 MAX 应触发");
+
+        let (mut peer, stream) = tokio::io::duplex(4096);
+        // 结构完整的 0x16 记录 (头齐全、record_len != 0、体收齐)。
+        let ch: Vec<u8> = {
+            let mut v = vec![0x16, 0x03, 0x01, 0x00, 0x04];
+            v.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+            v
+        };
+        let cam_rtt = CamouflageRtt::new();
+        let peer_addr: SocketAddr = format!("{ip}:1234").parse().unwrap();
+        // 上游不可达 (127.0.0.1:1 无监听, 立即拒连) → 落合成模板门禁。
+        let start = Instant::now();
+        reflect_to_camouflage(stream, peer_addr, &ch, "127.0.0.1:1", &cam_rtt, None, true).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= UNAUTH_RATE_PACE,
+            "超限反射应被 pace (>= {:?}), 实际 {elapsed:?}",
+            UNAUTH_RATE_PACE
+        );
+        // pace 后反射继续 (不是 0 字节 drop): 上游不可达 + 完整 CH → 合成模板写回探针。
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(5), peer.read(&mut buf))
+            .await
+            .expect("超时: 超限反射被 drop 了 (0 字节 oracle)")
+            .expect("read failed");
+        assert!(n > 0, "pace 后应继续反射 (写回合成模板)");
+    }
+
+    /// P1-01: `take_ready_socket` 语义 ——
+    /// - `fire_us() == 0` (预连仍在 sleep 延时): 立即返回 None 不白等 (调用方 drop →
+    ///   abort 定时器任务, 上游零损耗);
+    /// - `fire_us() > 0` (建连已启动): 最多等 50ms 等在途 socket, 不再用 `try_recv()`
+    ///   直接丢弃。
+    #[tokio::test]
+    async fn take_ready_socket_waits_only_for_inflight_connect() {
+        // 1) 仍在延时中 (fire_us == 0) → 立即返回 None。
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<TcpStream>>();
+        let mut pre = Preconnect {
+            handle: None,
+            rx: Some(rx),
+            has_connected: Arc::new(AtomicBool::new(false)),
+            fire_us: Arc::new(AtomicU64::new(0)),
+            ready_us: Arc::new(AtomicU64::new(0)),
+        };
+        let t0 = Instant::now();
+        assert!(pre.take_ready_socket().await.is_none());
+        assert!(
+            t0.elapsed() < Duration::from_millis(40),
+            "仍在延时中应立即返回, 实际 {:?}",
+            t0.elapsed()
+        );
+        drop(tx);
+
+        // 2) 建连中 (fire_us > 0) 但未就绪 → 等满 ~50ms 才返回 None (不提前丢、不无限等)。
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<TcpStream>>();
+        let mut pre = Preconnect {
+            handle: None,
+            rx: Some(rx),
+            has_connected: Arc::new(AtomicBool::new(false)),
+            fire_us: Arc::new(AtomicU64::new(1)),
+            ready_us: Arc::new(AtomicU64::new(0)),
+        };
+        let t0 = Instant::now();
+        assert!(pre.take_ready_socket().await.is_none());
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40) && elapsed < Duration::from_secs(1),
+            "建连中应等 ~50ms 再放弃, 实际 {elapsed:?}"
+        );
+        drop(tx);
+
+        // 3) 建连中且 50ms 内就绪 (20ms) → 应等到并拿到 (旧版 try_recv 会在此丢弃)。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sock = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<TcpStream>>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(Some(sock));
+        });
+        let mut pre = Preconnect {
+            handle: None,
+            rx: Some(rx),
+            has_connected: Arc::new(AtomicBool::new(false)),
+            fire_us: Arc::new(AtomicU64::new(1)),
+            ready_us: Arc::new(AtomicU64::new(0)),
+        };
+        let t0 = Instant::now();
+        let got = pre.take_ready_socket().await;
+        assert!(got.is_some(), "50ms 内就绪的在途建连应被等到并拿到");
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        drop(got);
+        drop(listener);
     }
 }

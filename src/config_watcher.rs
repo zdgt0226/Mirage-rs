@@ -7,7 +7,6 @@ use arc_swap::ArcSwap;
 use notify::{Event, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use ipnet::IpNet;
 use tracing::{error, info, warn};
 
 pub struct CoreState {
@@ -37,9 +36,28 @@ impl CoreState {
 /// 建好后用 set_reload_hook 注入; watcher 线程每次热重载后调用。
 type ReloadHook = Box<dyn Fn(&CoreState) + Send + Sync>;
 
+/// watcher 事件循环消息: notify 事件与 shutdown 信号共用同一 channel,
+/// 循环单次 `recv_timeout` 即可被立刻唤醒 (shutdown 不必等 30s 超时)。
+enum WatcherMsg {
+    Notify(notify::Result<Event>),
+    Shutdown,
+}
+
+/// 热重载触发来源: 决定是否重新应用用户凭据 (`extract_updater_state` 与
+/// `apply_user_config_from_file` 都只跟配置文件本身有关, `.dat` 变化不应触碰)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReloadTrigger {
+    /// 配置文件变化 (含软链接改指向): 完整重载 (含用户凭据)。
+    ConfigFile,
+    /// 仅 geodata `.dat` 变化: 只重建路由/geo 表, 跳过 apply_user_config_from_file。
+    GeoDataOnly,
+}
+
 pub struct ConfigWatcher {
     pub state: Arc<ArcSwap<CoreState>>,
     reload_hook: Arc<std::sync::Mutex<Option<ReloadHook>>>,
+    /// 关停信号: watcher 线程收到 [`WatcherMsg::Shutdown`] 后干净退出循环 (释放 inotify watch)。
+    shutdown_tx: std::sync::mpsc::Sender<WatcherMsg>,
 }
 
 impl ConfigWatcher {
@@ -47,15 +65,31 @@ impl ConfigWatcher {
         let state = Self::build_state(config_path, geodata_dir, None)?;
         let arc_state = Arc::new(ArcSwap::from_pointee(state));
         let reload_hook: Arc<std::sync::Mutex<Option<ReloadHook>>> = Arc::new(std::sync::Mutex::new(None));
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let shutdown_tx = msg_tx.clone();
 
         let watcher = Self {
             state: arc_state.clone(),
             reload_hook: reload_hook.clone(),
+            shutdown_tx,
         };
 
-        Self::spawn_watcher(config_path.to_string(), geodata_dir.to_string(), arc_state, updater_handle, reload_hook);
+        Self::spawn_watcher(
+            config_path.to_string(),
+            geodata_dir.to_string(),
+            arc_state,
+            updater_handle,
+            reload_hook,
+            msg_tx,
+            msg_rx,
+        );
 
         Ok(watcher)
+    }
+
+    /// 请求 watcher 线程干净退出 (幂等; 线程退出后 inotify watch 随资源释放)。
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(WatcherMsg::Shutdown);
     }
 
     /// 注入 reload 回调 (链式追加)。lib.rs 在 tc_divert/xdp 引擎建好后调用, 使热重载
@@ -93,6 +127,22 @@ impl ConfigWatcher {
             Some(tuning) => (tuning.geo_sources, tuning.geo_update_days.unwrap_or(7)),
             None => (Vec::new(), 7),
         };
+        // geo_source_name_ok 门禁 (P1-16): name 会拼进下载/落盘路径, 含路径分隔符或
+        // `..` 的非法名字直接过滤 (防路径穿越把 .dat 写出 geodata_dir 之外)。
+        let sources: Vec<_> = sources
+            .into_iter()
+            .filter(|s| {
+                if crate::config::geo_source_name_ok(&s.name) {
+                    true
+                } else {
+                    warn!(
+                        "geo_sources: dropped source `{}` (invalid name: must not contain path separators or `..`)",
+                        s.name
+                    );
+                    false
+                }
+            })
+            .collect();
         // Clamp: 用户误输 0 或负 clamp 到 1 天, 避免 tight loop.
         // (u32 无负值, 但 0 也是致命 — Duration::from_secs(0) 让 select! 立刻 fire.)
         let update_days = update_days_raw.max(MIN_UPDATE_DAYS);
@@ -112,7 +162,23 @@ impl ConfigWatcher {
         })
     }
 
-    pub(crate) fn build_state(config_path: &str, geodata_dir: &str, old_outbounds: Option<Arc<OutboundManager>>) -> Result<CoreState> {
+    /// 冷启动 / 测试入口: 配置文件触发的完整重载 (含用户凭据)。
+    pub(crate) fn build_state(
+        config_path: &str,
+        geodata_dir: &str,
+        old_outbounds: Option<Arc<OutboundManager>>,
+    ) -> Result<CoreState> {
+        Self::build_state_with_trigger(config_path, geodata_dir, old_outbounds, ReloadTrigger::ConfigFile)
+    }
+
+    /// 配置快照构建核心。`trigger` 决定热重载时是否重新应用用户凭据
+    /// (仅 `.dat` 变化跳过)。
+    pub(crate) fn build_state_with_trigger(
+        config_path: &str,
+        geodata_dir: &str,
+        old_outbounds: Option<Arc<OutboundManager>>,
+        trigger: ReloadTrigger,
+    ) -> Result<CoreState> {
         info!("Loading configuration from {}", config_path);
         let content = std::fs::read_to_string(config_path)
             .map_err(|e| anyhow::anyhow!("failed to read config file: {config_path}: {e}"))?;
@@ -126,8 +192,31 @@ impl ConfigWatcher {
                 warn!("configuration validation: {}", issue.en);
             }
         }
-        
+
         let is_hot_reload = old_outbounds.is_some();
+
+        // fail closed (P0-11): 用户凭据存在硬错误 (空名/重名/空口令/重复口令) 或
+        // mirage_server 主口令为空 → 拒绝本次启动/重载。热重载时外层保留旧状态
+        // (旧凭据继续生效); 冷启动报错退出。纯客户端配置 (无 MirageServer 入站)
+        // 不会产生错误, 不受影响。
+        let cred_errs = user_credential_hard_errors(&config);
+        if !cred_errs.is_empty() {
+            anyhow::bail!(
+                "invalid user credentials, refusing to start/reload (fail closed): {}",
+                cred_errs.join("; ")
+            );
+        }
+
+        // startup-only 入站安全字段 (listen/port/auth/pfs/transport/allow_local_targets)
+        // 无法热生效: 冷启动记快照, 热重载比对漂移则 warn (需重启才生效)。
+        let snap = inbound_security_snapshot(&config);
+        if is_hot_reload {
+            if let Some(old) = STARTUP_INBOUND_SECURITY.get() {
+                warn_if_security_fields_changed(old, &snap);
+            }
+        } else {
+            let _ = STARTUP_INBOUND_SECURITY.set(snap);
+        }
 
         // 服务端出站表与路由 (只有服务端配置才建)。先建好, 整个 build_state 成功后再原子替换;
         // 构建失败 (引用未定义出站等) 冷启动报错退出、热重载拒绝并保留旧状态。配置未变的上游
@@ -163,6 +252,21 @@ impl ConfigWatcher {
         // —— 否则同一份 geosite / geoip 被两份引擎各加载一次, 内存翻倍。
         let pure_server = crate::proxy::mirage_server::server_router::is_pure_server(&config);
         for dp in config.routing.device_profiles.iter().filter(|_| !pure_server) {
+            // fail closed (P0-11): 空/非法 source_ip_cidr 会把该设备的规则静默退化成
+            // 全局规则 (命中所有源 IP 且前插在全局规则之前), 破坏"不同设备不同规则"
+            // 语义 → 拒绝整次重载, 不静默降级。
+            if dp.source_ip_cidr.is_empty() {
+                anyhow::bail!(
+                    "routing.device_profiles: profile `{}` has empty source_ip_cidr (would degrade its rules into a global match), reload rejected",
+                    dp.profile
+                );
+            }
+            if let Err(bad) = crate::router::parse_ip_nets(&dp.source_ip_cidr) {
+                anyhow::bail!(
+                    "routing.device_profiles: profile `{}` source_ip_cidr contains invalid entry `{bad}` (must be CIDR or IP), reload rejected",
+                    dp.profile
+                );
+            }
             if let Some(profile_rules) = config.routing.profiles.get(&dp.profile) {
                 for pr in profile_rules {
                     let mut rc = pr.clone();
@@ -175,24 +279,23 @@ impl ConfigWatcher {
             all_rule_cfgs.extend(config.routing.rules); // 全局规则在设备规则之后
         }
         for (i, r) in all_rule_cfgs.into_iter().enumerate() {
-            let mut ip_cidr = Vec::new();
-            for cidr_str in r.ip_cidr {
-                if let Ok(net) = cidr_str.parse::<IpNet>() {
-                    ip_cidr.push(net);
-                } else if let Ok(ip) = cidr_str.parse::<std::net::IpAddr>() {
-                    // 裸 IP 按 /32 (/128) 处理, 与 source_ip_cidr 一致; 此前会被静默丢弃。
-                    ip_cidr.push(IpNet::from(ip));
-                }
-            }
-            
-            let mut src_cidrs = Vec::new();
-            for src_ip_str in &r.source_ip_cidr {
-                if let Ok(net) = src_ip_str.parse::<IpNet>() {
-                    src_cidrs.push(net);
-                } else if let Ok(ip) = src_ip_str.parse::<std::net::IpAddr>() {
-                    src_cidrs.push(IpNet::new(ip, if ip.is_ipv4() { 32 } else { 128 }).unwrap());
-                }
-            }
+            // fail closed (P0-11): 非法 CIDR 项拒绝整次重载 (热重载保留旧状态),
+            // 绝不静默丢弃 —— 丢弃会让只剩其它条件的规则匹配所有流量。
+            // parse_ip_nets 同时接受裸 IP (自动补 /32 //128)。
+            let ip_cidr = match crate::router::parse_ip_nets(&r.ip_cidr) {
+                Ok(nets) => nets,
+                Err(bad) => anyhow::bail!(
+                    "rule[{i}] (outbound `{}`): invalid ip_cidr entry `{bad}` (must be CIDR or IP), reload rejected",
+                    r.outbound
+                ),
+            };
+            let src_cidrs = match crate::router::parse_ip_nets(&r.source_ip_cidr) {
+                Ok(nets) => nets,
+                Err(bad) => anyhow::bail!(
+                    "rule[{i}] (outbound `{}`): invalid source_ip_cidr entry `{bad}` (must be CIDR or IP), reload rejected",
+                    r.outbound
+                ),
+            };
 
             rules.push(Rule {
                 id: i,
@@ -252,7 +355,21 @@ impl ConfigWatcher {
             let mut cn_dns: Vec<(std::net::SocketAddr, crate::config::DnsProtocol)> = Vec::new();
             let mut remote_servers: Vec<(String, u16)> = Vec::new();
             for r in &adv.resolvers {
-                if adv.default.as_ref() == Some(&r.tag) || r.tag == "remote" || r.tag == "proxy" {
+                // 先判 direct/cn (P0-11): `default: "direct"`/`"cn"` 时这些 tag 的 resolver
+                // 不得经 default 匹配被收进 remote_servers —— 否则本地 DNS 查询会被送进
+                // 隧道, 污染判断基准且泄漏查询。
+                if r.tag == "direct" || r.tag == "cn" {
+                    // 收集全部 cn/direct 上游 (多上游兜底), 带协议; 地址无端口默认 53; 去重。
+                    // 同样剥 tcp://|udp:// 前缀; 前缀指定的协议优先于 protocol 字段。
+                    let (raw, proto_override) = crate::config::strip_dns_scheme(&r.address);
+                    match crate::config::parse_dns_upstream(raw) {
+                        Some(addr) => {
+                            let entry = (addr, proto_override.unwrap_or(r.protocol));
+                            if !cn_dns.contains(&entry) { cn_dns.push(entry); }
+                        }
+                        None => tracing::warn!("advanced_dns.resolvers: direct upstream address `{}` is invalid (expects ip / ip:port, optional tcp://|udp:// prefix), skipped", r.address),
+                    }
+                } else if adv.default.as_ref() == Some(&r.tag) || r.tag == "remote" || r.tag == "proxy" {
                     // 剥可选 tcp://|udp:// 前缀 (模板就是这么写的; 旧代码把 "tcp://8.8.8.8:53" 按
                     // split(':') 拆成 host="tcp" 致隧道 DNS 查错目标)。剥后优先按 IP/[v6]:port 精确解析,
                     // 解析不出 (域名) 再退回 host:port 粗拆, IPv6 域名场景极罕见。多个 remote 全收集, failover。
@@ -266,17 +383,6 @@ impl ConfigWatcher {
                     };
                     if !remote_servers.iter().any(|(rh, rp)| rh == &h && *rp == p) {
                         remote_servers.push((h, p));
-                    }
-                } else if r.tag == "direct" || r.tag == "cn" {
-                    // 收集全部 cn/direct 上游 (多上游兜底), 带协议; 地址无端口默认 53; 去重。
-                    // 同样剥 tcp://|udp:// 前缀; 前缀指定的协议优先于 protocol 字段。
-                    let (raw, proto_override) = crate::config::strip_dns_scheme(&r.address);
-                    match crate::config::parse_dns_upstream(raw) {
-                        Some(addr) => {
-                            let entry = (addr, proto_override.unwrap_or(r.protocol));
-                            if !cn_dns.contains(&entry) { cn_dns.push(entry); }
-                        }
-                        None => tracing::warn!("advanced_dns.resolvers: direct upstream address `{}` is invalid (expects ip / ip:port, optional tcp://|udp:// prefix), skipped", r.address),
                     }
                 }
             }
@@ -340,6 +446,28 @@ impl ConfigWatcher {
         // 服务端 IP 限速器随热重载更新
         crate::proxy::rate_limit::set_server_limiter(rate_limiter.clone());
 
+        // 热重载 tuning 全局开关 (P1-16; 冷启动由 startup.rs 的 scan_runtime_config 应用,
+        // 此处同口径: 非法 tls_padding_scheme 回落默认 + WARN)。tuning 整段被删时保持
+        // 现值不动 (与 inbounds 等 startup-only 语义一致, 避免误重置)。
+        if is_hot_reload {
+            if let Some(tuning) = config.tuning.as_ref() {
+                crate::net_util::set_block_private_targets(tuning.block_private_targets);
+                match tuning.tls_padding_scheme.as_deref() {
+                    Some(s) => match crate::crypto::cipher::parse_padding_scheme(s) {
+                        Some(scheme) => {
+                            info!("hot reload: applied custom tls_padding_scheme ({} record(s))", scheme.len());
+                            crate::crypto::cipher::set_padding_scheme(scheme);
+                        }
+                        None => {
+                            warn!("hot reload: invalid tls_padding_scheme `{s}` (format `lo-hi;lo-hi;...`, 1<=lo<=hi<=16384), falling back to default scheme");
+                            crate::crypto::cipher::set_padding_scheme(crate::crypto::cipher::DEFAULT_PAD_SCHEME.to_vec());
+                        }
+                    },
+                    None => crate::crypto::cipher::set_padding_scheme(crate::crypto::cipher::DEFAULT_PAD_SCHEME.to_vec()),
+                }
+            }
+        }
+
         // 多用户凭据与限速/配额热重载 (仅在热重载时应用; 冷启动由 lib.rs 的 init_user_limits + register_creds 负责)
         // watcher 路径在锁内重新读取并解析磁盘文件, 避免并发覆盖 API 的更新。
         //
@@ -350,7 +478,9 @@ impl ConfigWatcher {
         // 来自不同版本。但该窄窗口内的外部写入必然会产生新的文件系统事件（或在 30 秒兜底轮询
         // 中比对 mtime/len 时被发现），从而排队触发下一轮 execute_reload / build_state 重载，
         // 最终达到完全一致与收敛。
-        if is_hot_reload {
+        // 用户凭据只在配置文件本身触发的重载时重新应用; 仅 `.dat` 变化不触碰凭据
+        // (P2: 也避免与 API 写入竞态的二次读盘)。
+        if is_hot_reload && trigger == ReloadTrigger::ConfigFile {
             apply_user_config_from_file(config_path);
         }
 
@@ -367,11 +497,19 @@ impl ConfigWatcher {
         })
     }
 
-    fn spawn_watcher(config_path: String, geodata_dir: String, state: Arc<ArcSwap<CoreState>>, updater_handle: UpdaterHandle, reload_hook: Arc<std::sync::Mutex<Option<ReloadHook>>>) {
+    fn spawn_watcher(
+        config_path: String,
+        geodata_dir: String,
+        state: Arc<ArcSwap<CoreState>>,
+        updater_handle: UpdaterHandle,
+        reload_hook: Arc<std::sync::Mutex<Option<ReloadHook>>>,
+        notify_tx: std::sync::mpsc::Sender<WatcherMsg>,
+        rx: std::sync::mpsc::Receiver<WatcherMsg>,
+    ) {
         std::thread::spawn(move || {
-            let (tx, rx) = std::sync::mpsc::channel();
-
-            let mut watcher = match notify::recommended_watcher(tx) {
+            let mut watcher = match notify::recommended_watcher(move |res: notify::Result<Event>| {
+                let _ = notify_tx.send(WatcherMsg::Notify(res));
+            }) {
                 Ok(w) => w,
                 Err(e) => {
                     error!("Failed to initialize config file watcher: {}", e);
@@ -465,24 +603,50 @@ impl ConfigWatcher {
             // 3. Event loop — 过滤事件路径, 只对 config 文件本身 (含软链接真实目标) 或 .dat 文件触发
             // (避免 .tmp 写入 + 其他无关文件抖动). create/modify/rename 都算变更.
             // 采用 30s 兜底轮询: 事件驱动覆盖一层链接与 K8s ConfigMap, 更深的链接链由 30s 轮询兜底.
+            // debounce 保留下来的事件 (与本轮触发类型不同的独立变更), 下一轮优先处理。
+            let mut carry: Option<Event> = None;
             loop {
-                let event = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-                    Ok(Ok(event)) => Some(event),
-                    Ok(Err(e)) => {
-                        error!("Watch error: {:?}", e);
-                        continue;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                let event: Option<Event> = match carry.take() {
+                    Some(ev) => Some(ev),
+                    None => match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                        Ok(WatcherMsg::Notify(Ok(event))) => Some(event),
+                        Ok(WatcherMsg::Notify(Err(e))) => {
+                            error!("Watch error: {:?}", e);
+                            continue;
+                        }
+                        Ok(WatcherMsg::Shutdown) => {
+                            info!("Config watcher shutdown requested, exiting watch loop.");
+                            break;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    },
                 };
 
-                let execute_reload = |trigger_path: &Path, symlink_changed: bool, real_target: Option<(&Path, &std::ffi::OsStr)>| {
+                let execute_reload = |trigger_path: &Path,
+                                      symlink_changed: bool,
+                                      real_target: Option<(&Path, &std::ffi::OsStr)>,
+                                      trigger: ReloadTrigger| -> ReloadOutcome {
                     info!("Watched path {} changed. Attempting hot-reload...", trigger_path.display());
-                    // Give the writer a moment to finish flushing the file
+                    // Give the writer a moment to finish flushing the file; 随后排空 debounce
+                    // 窗口内排队的重复事件 (突发写入 tmp+rename+modify… 只触发一次 reload)。
                     std::thread::sleep(std::time::Duration::from_millis(100));
+                    let (drained, carried, shutdown) = drain_debounced_events(
+                        &rx,
+                        trigger,
+                        &config_dir_canon,
+                        &config_file_name,
+                        real_target,
+                    );
+                    if drained > 0 {
+                        info!("debounce: coalesced {drained} duplicate queued event(s) into this reload");
+                    }
+                    if shutdown {
+                        return ReloadOutcome::Shutdown;
+                    }
 
                     let current_outbounds = state.load().outbounds.clone();
-                    match Self::build_state(&config_path, &geodata_dir, Some(current_outbounds)) {
+                    match Self::build_state_with_trigger(&config_path, &geodata_dir, Some(current_outbounds), trigger) {
                         Ok(new_state) => {
                             state.store(Arc::new(new_state));
                             info!("Hot-reload successful! New rules applied; outbounds preserved (restart to apply outbound changes); existing connections kept; sessions of removed/re-keyed users are revoked.");
@@ -518,6 +682,11 @@ impl ConfigWatcher {
                             );
                             updater_handle.update(new_updater);
                         }
+                    }
+
+                    match carried {
+                        Some(ev) => ReloadOutcome::Carry(ev),
+                        None => ReloadOutcome::Done,
                     }
                 };
 
@@ -593,7 +762,25 @@ impl ConfigWatcher {
                             None => continue, // 无路径命中 trigger, skip
                         };
 
-                        execute_reload(trigger_path, symlink_changed, real_target);
+                        // 配置文件变化 (或软链接改指向) → 完整重载; 仅 .dat 变化 → 跳过用户凭据应用。
+                        let trigger = if symlink_changed
+                            || paths
+                                .iter()
+                                .any(|p| is_config_event(p, &config_dir_canon, &config_file_name, real_target))
+                        {
+                            ReloadTrigger::ConfigFile
+                        } else {
+                            ReloadTrigger::GeoDataOnly
+                        };
+
+                        match execute_reload(trigger_path, symlink_changed, real_target, trigger) {
+                            ReloadOutcome::Shutdown => {
+                                info!("Config watcher shutdown requested, exiting watch loop.");
+                                break;
+                            }
+                            ReloadOutcome::Carry(ev) => carry = Some(ev),
+                            ReloadOutcome::Done => {}
+                        }
                         last_record = inspect_config(&config_pathbuf);
                     }
                     None => {
@@ -635,13 +822,166 @@ impl ConfigWatcher {
                                 (Some(rd), Some(rf)) => Some((rd.as_path(), rf.as_os_str())),
                                 _ => None,
                             };
-                            execute_reload(&config_pathbuf, symlink_changed, real_target);
+                            match execute_reload(
+                                &config_pathbuf,
+                                symlink_changed,
+                                real_target,
+                                ReloadTrigger::ConfigFile,
+                            ) {
+                                ReloadOutcome::Shutdown => {
+                                    info!("Config watcher shutdown requested, exiting watch loop.");
+                                    break;
+                                }
+                                ReloadOutcome::Carry(ev) => carry = Some(ev),
+                                ReloadOutcome::Done => {}
+                            }
                             last_record = current_record;
                         }
                     }
                 }
             }
         });
+    }
+}
+
+/// `execute_reload` 的返回: 是否有 debounce 保留事件待下轮处理 / 是否收到关停信号。
+enum ReloadOutcome {
+    Done,
+    Carry(Event),
+    Shutdown,
+}
+
+/// 排空 debounce 窗口内排队的重复事件 (P2: 突发写入只触发一次 reload)。
+///
+/// - 触发为 ConfigFile: build_state 会从磁盘重读全部 .dat, 窗口内的 .dat 事件
+///   已被本轮覆盖; 其余事件要么是同一写入 burst 的重复, 要么本就会被
+///   trigger_path 过滤 → 全部排空。
+/// - 触发为 GeoDataOnly: 只排空 .dat / 无关事件 (同一下载 burst 的重复);
+///   **配置文件事件保留并返回** —— 它们是独立变更, 若直接排空, 重载后
+///   last_record 会被更新成新状态, 30s 兜底轮询也检测不到差异, 配置变更
+///   将永久丢失。
+///
+/// 返回 (排空数, 保留事件, 是否遇到 Shutdown)。
+fn drain_debounced_events(
+    rx: &std::sync::mpsc::Receiver<WatcherMsg>,
+    trigger: ReloadTrigger,
+    config_dir_canon: &Path,
+    config_file_name: &std::ffi::OsStr,
+    real_target: Option<(&Path, &std::ffi::OsStr)>,
+) -> (usize, Option<Event>, bool) {
+    let mut drained = 0usize;
+    let mut carried: Option<Event> = None;
+    let mut shutdown = false;
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            WatcherMsg::Notify(res) => {
+                let dup = match &res {
+                    Ok(ev) => match trigger {
+                        ReloadTrigger::ConfigFile => true,
+                        ReloadTrigger::GeoDataOnly => !ev
+                            .paths
+                            .iter()
+                            .any(|p| is_config_event(p, config_dir_canon, config_file_name, real_target)),
+                    },
+                    // watch 错误事件: 无重试价值, 丢弃 (后续轮询/事件会重新评估)
+                    Err(_) => true,
+                };
+                if dup {
+                    drained += 1;
+                } else if carried.is_none() {
+                    // 只保留一个 (最新状态即可: build_state 重读磁盘)
+                    if let Ok(ev) = res {
+                        carried = Some(ev);
+                    }
+                }
+            }
+            WatcherMsg::Shutdown => shutdown = true,
+        }
+    }
+    (drained, carried, shutdown)
+}
+
+/// 初始启动配置 (首次冷启动 build_state 时设置) 的入站安全字段快照。
+/// 热重载时比对漂移: listen/port/auth/pfs/transport/allow_local_targets 等
+/// startup-only 字段变了也无法热生效, 只能 warn 提示重启。
+static STARTUP_INBOUND_SECURITY: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+/// 用户凭据硬错误 (fail-closed 判定依据, P0-11):
+/// - [`Config::user_hard_errors`]: 空名/重名/撞保留名 default、空口令、重复口令
+/// - mirage_server 主 `password` 为空
+///
+/// 非空 = 必须拒绝应用 (热重载保留旧凭据, 冷启动拒绝启动)。
+fn user_credential_hard_errors(config: &Config) -> Vec<String> {
+    let mut errs: Vec<String> = config.user_hard_errors().into_iter().map(|i| i.en).collect();
+    for ib in &config.inbounds {
+        if let crate::config::InboundConfig::MirageServer { tag, password, .. } = ib {
+            if password.is_empty() {
+                errs.push(format!("mirage_server inbound `{tag}` has empty main password"));
+            }
+        }
+    }
+    errs
+}
+
+/// startup-only 入站安全字段快照: (tag, 字段摘要)。auth 只记 Debug 摘要
+/// (InboundAuth 的 Debug 实现已脱敏 password), 绝不在日志里出现凭据明文。
+fn inbound_security_snapshot(config: &Config) -> Vec<(String, String)> {
+    use crate::config::InboundConfig as IB;
+    config
+        .inbounds
+        .iter()
+        .map(|ib| match ib {
+            IB::Socks { tag, listen, port, auth } => (
+                tag.clone(),
+                format!("socks listen={listen} port={port} auth={auth:?}"),
+            ),
+            IB::Mixed { tag, listen, port, auth } => (
+                tag.clone(),
+                format!("mixed listen={listen} port={port} auth={auth:?}"),
+            ),
+            IB::Shadowsocks { tag, listen, port, .. } => (
+                tag.clone(),
+                format!("shadowsocks listen={listen} port={port}"),
+            ),
+            IB::Dns { tag, listen, port } => (tag.clone(), format!("dns listen={listen} port={port}")),
+            IB::Transparent { tag, listen, port, .. } => (
+                tag.clone(),
+                format!("transparent listen={listen} port={port}"),
+            ),
+            IB::MirageServer {
+                tag, listen, port, pfs, transport, allow_local_targets, ..
+            } => (
+                tag.clone(),
+                format!(
+                    "mirage_server listen={listen} port={port} pfs={pfs} transport={transport:?} allow_local_targets={allow_local_targets}"
+                ),
+            ),
+        })
+        .collect()
+}
+
+/// 热重载与启动快照比对: 字段漂移时 warn (这些字段只能重启生效)。
+fn warn_if_security_fields_changed(old: &[(String, String)], new: &[(String, String)]) {
+    let mut diffs = Vec::new();
+    for (tag, details) in new {
+        match old.iter().find(|(t, _)| t == tag) {
+            Some((_, old_details)) if old_details != details => diffs.push(format!(
+                "`{tag}`: startup [{old_details}] -> config now [{details}]"
+            )),
+            None => diffs.push(format!("`{tag}`: added after startup")),
+            Some(_) => {}
+        }
+    }
+    for (tag, _) in old {
+        if !new.iter().any(|(t, _)| t == tag) {
+            diffs.push(format!("`{tag}`: removed after startup"));
+        }
+    }
+    if !diffs.is_empty() {
+        warn!(
+            "startup-only inbound security fields changed but cannot be applied by hot reload (restart required to take effect): {}",
+            diffs.join("; ")
+        );
     }
 }
 
@@ -709,6 +1049,16 @@ pub fn apply_user_config_from_file(config_path: &str) {
             return;
         }
     };
+    // fail closed (P0-11): 凭据存在硬错误 (空名/重名/空口令/重复口令) 或 mirage_server
+    // 主口令为空 → 拒绝本次应用, 保持当前生效的凭据不动 (坏凭据绝不上线)。
+    let cred_errs = user_credential_hard_errors(&config);
+    if !cred_errs.is_empty() {
+        error!(
+            "apply_user_config_from_file: refusing to apply invalid user credentials (keeping current credentials): {}",
+            cred_errs.join("; ")
+        );
+        return;
+    }
     apply_user_config_locked(&config.inbounds);
 }
 
@@ -1620,3 +1970,408 @@ mod watcher_event_tests {
     }
 }
 
+
+#[cfg(test)]
+mod audit_fix_tests {
+    //! Job 1C 审计修复回归测试 (P0-11 fail-closed / P1-16 热重载钩子 / P2 watcher 行为)。
+    //! 一律使用 RFC 5737/3849 文档保留地址与 .example/.test 保留域名。
+    use super::*;
+    use crate::config::DomainRuleSet;
+    use crate::dns::fake_ip::FakeIpMapper;
+    use crate::dns::server::{DnsCache, ResolvePath};
+
+    /// 唯一临时目录 (并行安全)。
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mirage_audit_{tag}_{}_{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("geo")).unwrap();
+        dir
+    }
+
+    /// 手搓 DNS 查询: [tx][flags RD][QD=1] + name + qtype + QCLASS(IN)。
+    fn dns_query(domain: &str, qtype: u16) -> Vec<u8> {
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in domain.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&qtype.to_be_bytes());
+        q.extend_from_slice(&[0x00, 0x01]);
+        q
+    }
+
+    /// 最小正 A 应答: header(QR|RD, 无 AA, rcode=0, ancount=1) + question + 压缩指针名 A 记录。
+    fn a_record_response(domain: &str, ip: &str, ttl: u32) -> Vec<u8> {
+        let mut r = Vec::new();
+        r.extend_from_slice(&[0x12, 0x34]); // id
+        r.extend_from_slice(&[0x81, 0x80]); // flags: QR|RD, AA=0 (put 拒 AA), rcode=0
+        r.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0]); // qd=1 an=1 ns=0 ar=0
+        for label in domain.split('.') {
+            r.push(label.len() as u8);
+            r.extend_from_slice(label.as_bytes());
+        }
+        r.push(0);
+        r.extend_from_slice(&[0, 1, 0, 1]); // qtype A, qclass IN
+        r.extend_from_slice(&[0xC0, 0x0C]); // answer name: 压缩指针 → question 段
+        r.extend_from_slice(&[0, 1, 0, 1]); // type A, class IN
+        r.extend_from_slice(&ttl.to_be_bytes());
+        r.extend_from_slice(&[0, 4]); // rdlen 4
+        r.extend_from_slice(&ip.parse::<std::net::Ipv4Addr>().unwrap().octets());
+        r
+    }
+
+    /// P0-11: 规则 ip_cidr / source_ip_cidr 非法项必须拒绝整次构建 (fail closed),
+    /// 不再静默丢弃; 裸 IP 仍按 /32//128 接受 (parse_ip_nets 语义)。
+    #[test]
+    fn invalid_cidr_in_rules_rejected_fail_closed() {
+        let dir = temp_dir("cidr");
+        let cfg = dir.join("config.json");
+        let geo = dir.join("geo");
+        let write = |rules: &str| {
+            std::fs::write(
+                &cfg,
+                format!(r#"{{
+                    "inbounds": [{{ "type": "mixed", "tag": "m", "listen": "127.0.0.1", "port": 28501 }}],
+                    "outbounds": [{{ "type": "direct", "tag": "direct" }}, {{ "type": "block", "tag": "block" }}],
+                    "routing": {{ "default_outbound": "direct", "rules": [{rules}] }}
+                }}"#),
+            )
+            .unwrap();
+        };
+        let build = |old: Option<Arc<OutboundManager>>| {
+            ConfigWatcher::build_state(cfg.to_str().unwrap(), geo.to_str().unwrap(), old)
+        };
+
+        // 非法 ip_cidr → 整体拒绝, 错误信息带上非法项
+        write(r#"{ "outbound": "block", "ip_cidr": ["192.0.2.0/24", "not-a-cidr"] }"#);
+        let err = build(None).err().expect("非法 ip_cidr 必须拒绝构建");
+        assert!(err.to_string().contains("not-a-cidr"), "{err}");
+
+        // 非法 source_ip_cidr → 整体拒绝
+        write(r#"{ "outbound": "block", "source_ip_cidr": ["300.1.2.3"] }"#);
+        let err = build(None).err().expect("非法 source_ip_cidr 必须拒绝构建");
+        assert!(err.to_string().contains("300.1.2.3"), "{err}");
+
+        // 热重载路径同样拒绝 (保留旧状态的前提)
+        let base = {
+            write(r#"{ "outbound": "block", "domain_suffix": ["ok.test"] }"#);
+            build(None).unwrap()
+        };
+        write(r#"{ "outbound": "block", "ip_cidr": ["bad-cidr"] }"#);
+        let err = build(Some(base.outbounds.clone()))
+            .err()
+            .expect("热重载遇到非法 CIDR 必须拒绝");
+        assert!(err.to_string().contains("bad-cidr"), "{err}");
+
+        // 裸 IP 仍合法 (自动补 /32 //128)
+        write(r#"{ "outbound": "block", "ip_cidr": ["192.0.2.5"], "source_ip_cidr": ["198.51.100.7"] }"#);
+        assert!(build(None).is_ok(), "裸 IP 应被 parse_ip_nets 接受");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P0-11: device_profiles 的空/非法 source_ip_cidr 必须拒绝 —— 否则该设备的
+    /// 规则会静默退化成全局规则 (前插在全局规则之前, 命中所有源 IP)。
+    #[test]
+    fn device_profile_bad_source_cidr_rejected() {
+        let dir = temp_dir("devprof");
+        let cfg = dir.join("config.json");
+        let geo = dir.join("geo");
+        let write = |dp: &str| {
+            std::fs::write(
+                &cfg,
+                format!(r#"{{
+                    "inbounds": [{{ "type": "mixed", "tag": "m", "listen": "127.0.0.1", "port": 28502 }}],
+                    "outbounds": [{{ "type": "direct", "tag": "direct" }}, {{ "type": "block", "tag": "block" }}],
+                    "routing": {{
+                        "default_outbound": "direct",
+                        "profiles": {{ "dev": [ {{ "outbound": "block", "domain_suffix": ["blocked.test"] }} ] }},
+                        "device_profiles": [ {dp} ]
+                    }}
+                }}"#),
+            )
+            .unwrap();
+        };
+        let build = || ConfigWatcher::build_state(cfg.to_str().unwrap(), geo.to_str().unwrap(), None);
+
+        // 空 source_ip_cidr → 拒绝
+        write(r#"{ "profile": "dev", "source_ip_cidr": [] }"#);
+        let err = build().err().expect("空 source_ip_cidr 必须拒绝");
+        assert!(err.to_string().contains("empty source_ip_cidr"), "{err}");
+
+        // 非法 source_ip_cidr → 拒绝
+        write(r#"{ "profile": "dev", "source_ip_cidr": ["999.9.9.9"] }"#);
+        assert!(build().is_err(), "非法 source_ip_cidr 必须拒绝");
+
+        // 合法 → 通过, 且设备规则被注入源作用域 (1 条设备规则)
+        write(r#"{ "profile": "dev", "source_ip_cidr": ["192.0.2.0/24"] }"#);
+        let st = build().expect("合法 device_profiles 应正常构建");
+        assert_eq!(st.router.rules_count(), 1, "设备规则应被展开注入");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P0-11: 热重载遇到用户凭据硬错误 (空主口令 / user_hard_errors) 必须拒绝;
+    /// apply_user_config_from_file 拒绝应用坏凭据并保留当前生效凭据。
+    #[test]
+    fn broken_user_credentials_rejected_fail_closed() {
+        let _lock = crate::proxy::user_limits::REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("creds");
+        let cfg = dir.join("config.json");
+        let geo = dir.join("geo");
+        let tag = format!("srv_audit_{}", fastrand::u64(..));
+        let write = |password: &str, users: &str| {
+            std::fs::write(
+                &cfg,
+                format!(r#"{{
+                    "inbounds": [{{ "type": "mirage_server", "tag": "{tag}", "listen": "127.0.0.1", "port": 14431, "password": "{password}", "users": {users} }}],
+                    "outbounds": [{{ "type": "direct", "tag": "direct" }}, {{ "type": "block", "tag": "block" }}],
+                    "routing": {{ "default_outbound": "direct" }}
+                }}"#),
+            )
+            .unwrap();
+        };
+        let hot = |old: Arc<OutboundManager>| {
+            ConfigWatcher::build_state_with_trigger(
+                cfg.to_str().unwrap(),
+                geo.to_str().unwrap(),
+                Some(old),
+                ReloadTrigger::ConfigFile,
+            )
+        };
+
+        // 基础: 合法服务端配置 (冷构建成功, 取出站表供热重载)
+        write("initial-pw-0123456789ab", "[]");
+        let st = ConfigWatcher::build_state(cfg.to_str().unwrap(), geo.to_str().unwrap(), None)
+            .expect("合法凭据应正常构建");
+
+        // 热重载: 空主口令 → 拒绝
+        write("", "[]");
+        let err = hot(st.outbounds.clone())
+            .err()
+            .expect("空主口令必须拒绝热重载");
+        assert!(err.to_string().contains("empty main password"), "{err}");
+
+        // 热重载: 重复 user 口令 (user_hard_errors) → 拒绝
+        write(
+            "initial-pw-0123456789ab",
+            r#"[{"name": "alice", "password": "shared-pw-0123456789"}, {"name": "bob", "password": "shared-pw-0123456789"}]"#,
+        );
+        assert!(hot(st.outbounds.clone()).is_err(), "重复 user 口令必须拒绝热重载");
+
+        // 热重载: 空 user 名 → 拒绝
+        write("initial-pw-0123456789ab", r#"[{"name": "", "password": "alice-pw-0123456789"}]"#);
+        assert!(hot(st.outbounds.clone()).is_err(), "空 user 名必须拒绝热重载");
+
+        // apply_user_config_from_file: 坏配置 → 拒绝应用, 旧凭据原样保留
+        let creds = crate::proxy::mirage_server::build_creds("initial-pw-0123456789ab", &[]);
+        let snapshot = crate::proxy::mirage_server::register_creds(&tag, creds);
+        write("", "[]");
+        apply_user_config_from_file(cfg.to_str().unwrap());
+        assert_eq!(
+            snapshot.load()[0].password, "initial-pw-0123456789ab",
+            "坏凭据不得覆盖当前生效凭据"
+        );
+
+        // 合法多用户配置 → 正常应用
+        write(
+            "main-pw-0123456789ab",
+            r#"[{"name": "alice", "password": "alice-pw-0123456789"}]"#,
+        );
+        apply_user_config_from_file(cfg.to_str().unwrap());
+        assert_eq!(snapshot.load()[0].password, "main-pw-0123456789ab");
+        assert_eq!(snapshot.load()[1].password, "alice-pw-0123456789");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P0-11: advanced_dns `default: "direct"`/`"cn"` 时, 同名 tag 的 resolver 必须
+    /// 留在 cn_dns, 绝不能被收进 remote_servers (否则本地 DNS 查询进隧道)。
+    #[test]
+    fn advanced_dns_default_direct_or_cn_stays_in_cn_dns() {
+        let dir = temp_dir("dnsclass");
+        let cfg = dir.join("config.json");
+        let geo = dir.join("geo");
+        let write = |default: &str| {
+            std::fs::write(
+                &cfg,
+                format!(r#"{{
+                    "inbounds": [{{ "type": "mixed", "tag": "m", "listen": "127.0.0.1", "port": 28503 }}],
+                    "outbounds": [{{ "type": "direct", "tag": "direct" }}, {{ "type": "block", "tag": "block" }}],
+                    "routing": {{ "default_outbound": "direct" }},
+                    "advanced_dns": {{
+                        "default": "{default}",
+                        "resolvers": [
+                            {{ "tag": "direct", "address": "203.0.113.53" }},
+                            {{ "tag": "cn", "address": "198.51.100.53:53" }},
+                            {{ "tag": "remote", "address": "192.0.2.53:53" }}
+                        ]
+                    }}
+                }}"#),
+            )
+            .unwrap();
+        };
+
+        for default in ["direct", "cn"] {
+            write(default);
+            let st = ConfigWatcher::build_state(cfg.to_str().unwrap(), geo.to_str().unwrap(), None)
+                .unwrap_or_else(|e| panic!("default={default} 构建失败: {e}"));
+            let adv = st.advanced_dns.as_ref().expect("advanced_dns 应存在");
+            assert!(
+                adv.cached_cn_dns.iter().any(|(a, _)| a.ip().to_string() == "203.0.113.53" && a.port() == 53),
+                "default={default}: direct resolver (裸地址) 应入 cn_dns 且默认端口 53"
+            );
+            assert!(
+                adv.cached_cn_dns.iter().any(|(a, _)| a.ip().to_string() == "198.51.100.53"),
+                "default={default}: cn resolver 应入 cn_dns"
+            );
+            assert!(
+                !adv.cached_remote_servers.iter().any(|(h, _)| h == "203.0.113.53" || h == "198.51.100.53"),
+                "default={default}: direct/cn 绝不能被收进 remote_servers"
+            );
+            assert!(
+                adv.cached_remote_servers.iter().any(|(h, p)| h == "192.0.2.53" && *p == 53),
+                "default={default}: remote resolver 仍应入 remote_servers"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P1-16: extract_updater_state 过滤非法 geo_sources.name (路径分隔符/`..`),
+    /// 防路径穿越; 合法名字保留。
+    #[test]
+    fn geo_source_invalid_names_filtered() {
+        let dir = temp_dir("geoname");
+        let cfg = dir.join("config.json");
+        std::fs::write(
+            &cfg,
+            r#"{
+                "tuning": {
+                    "geo_update_days": 7,
+                    "geo_sources": [
+                        { "name": "geoip", "kind": "geoip", "url": "https://example.com/geoip.dat" },
+                        { "name": "../evil", "kind": "geoip", "url": "https://example.com/evil.dat" },
+                        { "name": "a/b", "kind": "geosite", "url": "https://example.com/x.dat" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let old = UpdaterState {
+            geodata_dir: dir.to_str().unwrap().to_string(),
+            sources: vec![],
+            update_days: 7,
+            proxy_url: None,
+        };
+        let new = ConfigWatcher::extract_updater_state(cfg.to_str().unwrap(), &old)
+            .expect("配置应可读并抽出 updater 状态");
+        assert_eq!(new.sources.len(), 1, "非法名字 (../ 与 /) 应被过滤, 只剩 geoip");
+        assert_eq!(new.sources[0].name, "geoip");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P1-16: FakeIpMapper 排除名单热更新 (update_exclude) + DnsCache::clear。
+    #[test]
+    fn fakeip_exclude_update_and_dns_cache_clear() {
+        // FakeIpMapper exclude 热更新
+        let m = FakeIpMapper::new("198.18.0.0/16").unwrap();
+        assert!(!m.is_excluded("cdn.example"), "未配排除名单时不应命中");
+        let rs = DomainRuleSet {
+            domain: vec![],
+            domain_suffix: vec!["cdn.example".into()],
+            domain_keyword: vec![],
+            domain_regex: vec![],
+        };
+        m.update_exclude(&rs);
+        assert!(m.is_excluded("cdn.example"), "update_exclude 后后缀应命中");
+        assert!(m.is_excluded("www.cdn.example"), "子域也应命中");
+        // 换成空名单 → 旧排除失效
+        m.update_exclude(&DomainRuleSet::default());
+        assert!(!m.is_excluded("cdn.example"), "更新为空名单后旧排除应失效");
+
+        // DnsCache::clear
+        let cache = DnsCache::new(8);
+        let query = dns_query("cleartest.example", 1);
+        let response = a_record_response("cleartest.example", "192.0.2.7", 300);
+        cache.put(ResolvePath::Cn, "cleartest.example", 1, &query, &response);
+        assert!(
+            cache.get(ResolvePath::Cn, "cleartest.example", 1, &query).is_some(),
+            "put 后应命中"
+        );
+        cache.clear();
+        assert!(
+            cache.get(ResolvePath::Cn, "cleartest.example", 1, &query).is_none(),
+            "clear 后应不命中"
+        );
+    }
+
+    /// P2: 仅 `.dat` 变化触发的重载 (ReloadTrigger::GeoDataOnly) 跳过
+    /// apply_user_config_from_file; 配置文件触发的重载照常应用凭据。
+    #[test]
+    fn dat_only_reload_skips_user_config_apply() {
+        let _lock = crate::proxy::user_limits::REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("datonly");
+        let cfg = dir.join("config.json");
+        let geo = dir.join("geo");
+        let tag = format!("srv_dat_{}", fastrand::u64(..));
+        let write = |password: &str| {
+            std::fs::write(
+                &cfg,
+                format!(r#"{{
+                    "inbounds": [{{ "type": "mirage_server", "tag": "{tag}", "listen": "127.0.0.1", "port": 14432, "password": "{password}" }}],
+                    "outbounds": [{{ "type": "direct", "tag": "direct" }}, {{ "type": "block", "tag": "block" }}],
+                    "routing": {{ "default_outbound": "direct" }}
+                }}"#),
+            )
+            .unwrap();
+        };
+        write("pw-A-0123456789abcd");
+        let st = ConfigWatcher::build_state(cfg.to_str().unwrap(), geo.to_str().unwrap(), None)
+            .expect("合法配置应正常构建");
+        let creds = crate::proxy::mirage_server::build_creds("pw-A-0123456789abcd", &[]);
+        let snapshot = crate::proxy::mirage_server::register_creds(&tag, creds);
+
+        // 口令改为 pw-B, 但触发来源是 .dat-only → 凭据不更新
+        write("pw-B-0123456789abcd");
+        assert!(
+            ConfigWatcher::build_state_with_trigger(
+                cfg.to_str().unwrap(),
+                geo.to_str().unwrap(),
+                Some(st.outbounds.clone()),
+                ReloadTrigger::GeoDataOnly,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            snapshot.load()[0].password, "pw-A-0123456789abcd",
+            ".dat-only 触发的重载不得更新凭据"
+        );
+
+        // 同一份配置, 触发来源是配置文件 → 凭据更新
+        assert!(
+            ConfigWatcher::build_state_with_trigger(
+                cfg.to_str().unwrap(),
+                geo.to_str().unwrap(),
+                Some(st.outbounds.clone()),
+                ReloadTrigger::ConfigFile,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            snapshot.load()[0].password, "pw-B-0123456789abcd",
+            "配置文件触发的重载应更新凭据"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

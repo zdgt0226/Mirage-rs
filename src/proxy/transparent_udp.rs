@@ -18,7 +18,7 @@ use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::{FromRawFd, IntoRawFd};
 use std::os::unix::io::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,7 @@ use tracing::{debug, error, info, warn};
 use crate::config_watcher::CoreState;
 use crate::dns::fake_ip::FakeIpMapper;
 use crate::ebpf::TransparentEngine;
+use crate::proxy::IdleOutcome;
 use crate::proxy::handler::human_bytes;
 use crate::proxy::outbound::OutboundNode;
 use crate::router::RoutingRequest;
@@ -64,6 +65,35 @@ const MAX_FLOWS: usize = 4096;
 
 /// 到顶丢包累计计数, 用于限流打印 (每 1000 次告警一次, 免刷屏)。
 static CAP_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// 单调时钟基准点 (进程启动): 共享双向活动戳按"距启动毫秒数"存储, 不受墙钟调整
+/// (NTP 跳变) 影响。
+static CLOCK_START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+/// 当前单调毫秒 (进程启动起)。共享双向活动戳 (FlowSlot.activity / MuxFlowStats.activity)
+/// 均以此为单位。
+pub(crate) fn now_ms() -> u64 {
+    CLOCK_START.elapsed().as_millis() as u64
+}
+
+/// 共享双向活动 → 本次 recv 的超时 (抽成纯函数供单测)。
+/// - 已收到首个下行: `IDLE_TIMEOUT - 共享双向 idle` —— 上行活动也续期, 单向流
+///   (仅一个方向有流量) 不被 60s 误杀。
+/// - 未收到首个下行: 锚定首下行截止时刻快拆 (FIRST_DOWNLINK_TIMEOUT / MUX_FIRST_DOWNLINK,
+///   8s), **不被上行活动续期** —— 否则上游过滤出向 UDP (QUIC 典型) 的流会白占
+///   隧道/sid 60s。
+pub(crate) fn next_activity_timeout(
+    now: u64,
+    last_activity: u64,
+    got_first_downlink: bool,
+    first_dl_deadline: u64,
+) -> Duration {
+    if got_first_downlink {
+        IDLE_TIMEOUT.saturating_sub(Duration::from_millis(now.saturating_sub(last_activity)))
+    } else {
+        Duration::from_millis(first_dl_deadline.saturating_sub(now))
+    }
+}
 
 /// Mirage 路由的 UDP 流**子上限**。每条 Mirage-UDP 流独占一条到服务器的 TCP 隧道
 /// (per-flow, 未做多路复用), 若不限, 局域网 UDP 噪音 (大量代理域名的 QUIC/游戏)
@@ -111,9 +141,11 @@ enum FlowSink {
 
 /// 会话槽. Setting = setup_flow 正在建流 (占位, 防突发包重复 spawn);
 /// Ready = 出口就绪, 主循环快路径按 sink 分发。id 供守卫辨认。
+/// activity = 共享双向活动戳 (ms, 进程启动起 monotonic): 主循环上行 store, 各腿下行
+/// 循环 store; idle 超时 = IDLE_TIMEOUT - (now - activity) —— 单向流不被 60s 误杀。
 enum FlowSlot {
     Setting,
-    Ready { id: u64, sink: FlowSink },
+    Ready { id: u64, sink: FlowSink, activity: Arc<AtomicU64> },
 }
 
 /// 回包 socket + 引用计数 (同 orig_dst 的多客户端 flow 共享一个)。refs 归 0
@@ -171,13 +203,7 @@ impl Drop for FlowGuard {
         }
         // ② reply refs--: 独立于 commit, 只要取过就减 (堵住虚漏)
         if self.reply_acquired {
-            let mut r = lock_replies(&self.replies);
-            if let Some(e) = r.get_mut(&self.orig_dst) {
-                e.refs = e.refs.saturating_sub(1);
-                if e.refs == 0 {
-                    r.remove(&self.orig_dst);
-                }
-            }
+            release_reply(&self.replies, self.orig_dst);
         }
     }
 }
@@ -296,6 +322,98 @@ fn acquire_reply(replies: &Replies, orig_dst: SocketAddrV4) -> Option<Arc<UdpSoc
     }
 }
 
+/// reply refs-- (FlowGuard 与 DNS 劫持任务共用)。
+fn release_reply(replies: &Replies, orig_dst: SocketAddrV4) {
+    let mut r = lock_replies(replies);
+    if let Some(e) = r.get_mut(&orig_dst) {
+        e.refs = e.refs.saturating_sub(1);
+        if e.refs == 0 {
+            r.remove(&orig_dst);
+        }
+    }
+}
+
+/// DNS 劫持任务的 reply refs RAII (该任务无 FlowGuard, 发送完成 / panic 展开都要释放 refs)。
+struct ReplyRefsGuard {
+    replies: Replies,
+    orig_dst: SocketAddrV4,
+}
+impl Drop for ReplyRefsGuard {
+    fn drop(&mut self) {
+        release_reply(&self.replies, self.orig_dst);
+    }
+}
+
+/// DNS 劫持任务池并发任务上限: 每条查询在 resolve_query 期间占一个 permit, 防查询
+/// 风暴把 spawned 任务 / 上游解析放大到无界。
+const DNS_HIJACK_MAX_TASKS: usize = 512;
+/// 单个 LAN 设备在途 DNS 查询上限: 防单设备占满任务池。
+const DNS_HIJACK_MAX_PER_IP: usize = 64;
+/// per-IP 在途表条目上限 (防伪造源 IP 令 map 无界增长)。
+const DNS_HIJACK_IP_CAP: usize = 4096;
+
+/// DNS 劫持并发治理: **与 sessions/MAX_FLOWS 完全解耦**。port-53 查询由本机应答、
+/// 不建流 —— 固定源端口的解析器 (systemd-resolved/dnsmasq 等) 全部查询会撞成同一
+/// flow key, 此前重传会被"建流中"丢弃或被 MAX_FLOWS 拒; 现走独立有界任务池
+/// (semaphore) + per-IP 在途上限。
+struct DnsHijackPool {
+    sem: Arc<tokio::sync::Semaphore>,
+    max_per_ip: usize,
+    inflight: Arc<StdMutex<HashMap<Ipv4Addr, usize>>>,
+}
+
+/// DNS 劫持槽位许可: drop 时释放 semaphore + per-IP 在途计数 (RAII, 含 panic 展开)。
+struct DnsHijackPermit {
+    inflight: Arc<StdMutex<HashMap<Ipv4Addr, usize>>>,
+    ip: Ipv4Addr,
+    _sem: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl DnsHijackPool {
+    fn new(max_tasks: usize, max_per_ip: usize) -> Self {
+        Self {
+            sem: Arc::new(tokio::sync::Semaphore::new(max_tasks)),
+            max_per_ip,
+            inflight: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    /// 尝试占槽: semaphore 满 (任务池上限) 或该 IP 在途到顶 → None (调用方丢包;
+    /// DNS 无状态, 解析器会重传)。成功返回 RAII 许可。
+    fn try_acquire(self: &Arc<Self>, ip: Ipv4Addr) -> Option<DnsHijackPermit> {
+        // 先拿 semaphore (任务池总闸); 拿不到直接返, 不动 per-IP 表。
+        let Ok(sem) = self.sem.clone().try_acquire_owned() else {
+            return None;
+        };
+        let mut m = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if !m.contains_key(&ip) && m.len() >= DNS_HIJACK_IP_CAP {
+            return None; // 表满且是新 IP: 不再扩 (防伪造源 IP 攻击面)
+        }
+        let n = m.entry(ip).or_default();
+        if *n >= self.max_per_ip {
+            return None; // sem 随提前 return 释放
+        }
+        *n += 1;
+        Some(DnsHijackPermit {
+            inflight: self.inflight.clone(),
+            ip,
+            _sem: sem,
+        })
+    }
+}
+
+impl Drop for DnsHijackPermit {
+    fn drop(&mut self) {
+        let mut m = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// 封 Mirage UDP 隧道帧: [2B bodyLen][ATYP=3][1B dlen][domain][2B port][payload]。
 /// 与服务端 mirage_server::udp_relay 的解码格式一致。domain > 255 (dlen u8 放不下,
 /// 静默截断会发往错误主机) 或 body 长度 > u16::MAX 时返回 None —— 调用方必须丢弃
@@ -373,6 +491,19 @@ fn parse_udp_frame_payload(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
     Some((frame[off..].to_vec(), total))
 }
 
+/// 从 `buf` 一次解出**全部完整帧**: cursor 推进收集 (payload, consumed) 列表并返回
+/// 总消费字节 —— 调用方在循环外单次 `drain(0..cursor)`, 避免内层逐帧 `drain(0..n)`
+/// 每次搬移整个缓冲 (O(n²))。
+fn parse_all_udp_frames(buf: &[u8]) -> (Vec<(Vec<u8>, usize)>, usize) {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some((payload, consumed)) = parse_udp_frame_payload(&buf[cursor..]) {
+        out.push((payload, consumed));
+        cursor += consumed;
+    }
+    (out, cursor)
+}
+
 pub async fn start_transparent_udp(
     inbound_tag: Arc<str>,
     listen_addr: SocketAddrV4,
@@ -395,6 +526,12 @@ pub async fn start_transparent_udp(
     let sessions: Sessions = Arc::new(StdMutex::new(HashMap::new()));
     let replies: Replies = Arc::new(StdMutex::new(HashMap::new()));
 
+    // DNS 劫持独立任务池 (仅劫持开启时创建): 有界 semaphore + per-IP 在途上限,
+    // 与 sessions/MAX_FLOWS 解耦 (见 DnsHijackPool)。
+    let dns_pool: Option<Arc<DnsHijackPool>> = dns_hijack_fwd
+        .as_ref()
+        .map(|_| Arc::new(DnsHijackPool::new(DNS_HIJACK_MAX_TASKS, DNS_HIJACK_MAX_PER_IP)));
+
     let fd = main.as_raw_fd();
     let mut buf = vec![0u8; UDP_BUF];
     loop {
@@ -411,8 +548,37 @@ pub async fn start_transparent_udp(
             }
         };
 
-        // 单锁内决策 (原子): Ready→取出 socket; Setting→建流中丢包; None→占位并建流。
-        // 关键: 只在锁内取 Arc, 出锁再 await send —— 不把锁跨越 .await (原实现把
+        // DNS 劫持: port-53 由本机应答, **完全不进 sessions/MAX_FLOWS** (见 DnsHijackPool):
+        // 固定源端口的解析器重传不被当"建流中"丢弃, 也不占流名额。有界任务池 +
+        // per-IP 在途上限防放大; 拿不到槽即丢 (DNS 无状态, 解析器会重传)。
+        if orig_dst.port() == 53 {
+            if let (Some(fwd), Some(pool)) = (dns_hijack_fwd.as_ref(), dns_pool.as_ref()) {
+                let Some(permit) = pool.try_acquire(*client.ip()) else {
+                    continue;
+                };
+                let payload = buf[..size].to_vec();
+                let fwd = fwd.clone();
+                let replies = replies.clone();
+                tokio::spawn(async move {
+                    let _permit = permit; // RAII: drop 释放 semaphore + per-IP 在途计数
+                    let Some(reply) = acquire_reply(&replies, orig_dst) else {
+                        return;
+                    };
+                    let refs = ReplyRefsGuard {
+                        replies: replies.clone(),
+                        orig_dst,
+                    };
+                    if let Some(resp) = fwd.resolve_query(&payload).await {
+                        let _ = reply.send_to(&resp, SocketAddr::V4(client)).await;
+                    }
+                    drop(refs);
+                });
+                continue;
+            }
+        }
+
+        // 单锁内决策 (原子): Ready→取出 (sink, 共享活动戳); Setting→建流中丢包; None→占位并建流。
+        // 关键: 只在锁内取 Arc, 出锁再 send —— 不把锁跨越 .await (原实现把
         // sessions 锁持有到 send().await 期间, 阻塞其他锁者)。
         let key = (client, orig_dst);
         let mut do_setup = false;
@@ -420,7 +586,9 @@ pub async fn start_transparent_udp(
         let forward = {
             let mut s = lock_sessions(&sessions);
             match s.get(&key) {
-                Some(FlowSlot::Ready { sink, .. }) => Some(sink.clone()),
+                Some(FlowSlot::Ready { sink, activity, .. }) => {
+                    Some((sink.clone(), activity.clone()))
+                }
                 Some(FlowSlot::Setting) => None, // 建流中, 丢本包 (UDP 可丢, 应用会重传)
                 None if s.len() >= MAX_FLOWS => {
                     // 并发流到顶: 丢新流的包, 防恶意 LAN 客户端狂建流耗尽 FD/内存。
@@ -448,7 +616,7 @@ pub async fn start_transparent_udp(
             continue;
         }
 
-        if let Some(sink) = forward {
+        if let Some((sink, activity)) = forward {
             // 上行限速 (policing): 令牌不足丢本包 (UDP 无背压)。per-packet 解析 —— 未配限速时
             // buckets_for 在 cidrs 空即早返 (不加锁), 热路径廉价。
             if state
@@ -459,9 +627,13 @@ pub async fn start_transparent_udp(
             {
                 continue;
             }
+            // 共享双向活动: 上行也计入 (配合各腿下行循环, 单向流不被 60s 误杀)。
+            activity.store(now_ms(), Ordering::Relaxed);
             match sink {
                 FlowSink::Direct(out) => {
-                    let _ = out.send(&buf[..size]).await;
+                    // 非阻塞 (P1-05): 出口 socket 缓冲满即丢本包 (UDP 可丢), 绝不 .await
+                    // —— 原实现单条流对端慢/阻塞会卡住整个主收包循环, 全局 LAN UDP 停摆。
+                    let _ = out.try_send(&buf[..size]);
                 }
                 // 非阻塞: channel 满即丢本包 (UDP 可丢), 不阻塞收包循环。
                 FlowSink::Mirage(tx) => {
@@ -473,15 +645,29 @@ pub async fn start_transparent_udp(
                 }
             }
         } else if do_setup {
+            // 首包同样过上行限速 (policing): 不让 do_setup 绕过限速 (P1-05)。
+            if state
+                .load()
+                .rate_limiter
+                .buckets_for(std::net::IpAddr::V4(*client.ip()))
+                .is_some_and(|b| !b.up.try_consume(size))
+            {
+                // 限速拒收: 必须同步移除 Setting 占位, 否则该 key 永卡 Setting,
+                // 后续所有包 (含重传) 都被当"建流中"丢弃 → 黑洞。
+                let mut s = lock_sessions(&sessions);
+                if matches!(s.get(&key), Some(FlowSlot::Setting)) {
+                    s.remove(&key);
+                }
+                continue;
+            }
             let payload = buf[..size].to_vec();
             let st = state.clone();
             let fm = fake_ip_mapper.clone();
             let sessions = sessions.clone();
             let replies = replies.clone();
             let tg = inbound_tag.clone();
-            let hj = dns_hijack_fwd.clone();
             tokio::spawn(async move {
-                setup_flow(client, orig_dst, payload, st, fm, sessions, replies, tg, hj).await;
+                setup_flow(client, orig_dst, payload, st, fm, sessions, replies, tg).await;
             });
         }
     }
@@ -499,9 +685,9 @@ async fn setup_flow(
     // 本流来自哪个入站。TCP 侧已经带上, UDP 侧不带的话同一个 transparent 入站会出现
     // "TCP 认 inbound 规则、UDP 不认" —— 同一个站点两个出口 IP, 且完全无声。
     inbound_tag: Arc<str>,
-    // DNS 劫持 forwarder (Some=开启): port-53 直接本地应答, 不建 flow。
-    dns_hijack_fwd: Option<Arc<crate::dns::server::DnsForwarder>>,
 ) {
+    // DNS 劫持 (port-53) 已在主收包循环入口拦下 (DnsHijackPool, 与 sessions 解耦),
+    // 不会带 dns_hijack_fwd 走到这里建流。
     let key = (client, orig_dst);
     // RAII 清理: 早退清占位, commit 后清完整会话。始终保证执行 (含 panic)。
     let mut guard = FlowGuard {
@@ -513,20 +699,6 @@ async fn setup_flow(
         reply_acquired: false,
     };
 
-    // DNS 劫持: 流经 LAN 的 53/UDP 查询由本机应答, 不建流。每条查询用独立源端口
-    // = 独立 flow key, 一问一答后 guard 清占位。resolve_query 解不出即丢弃 (占端口
-    // 本就该我们答)。回包必须从 orig_dst 伪造源发回, 复用 reply socket 机制。
-    if orig_dst.port() == 53 {
-        if let Some(fwd) = &dns_hijack_fwd {
-            if let Some(resp) = fwd.resolve_query(&first_payload).await {
-                if let Some(reply) = acquire_reply(&replies, orig_dst) {
-                    guard.reply_acquired = true;
-                    let _ = reply.send_to(&resp, SocketAddr::V4(client)).await;
-                }
-            }
-            return;
-        }
-    }
     let fake_ip = *orig_dst.ip();
     let port = orig_dst.port();
     let domain = fake_ip_mapper.lookup_domain(&fake_ip);
@@ -661,9 +833,15 @@ async fn setup_flow(
                 None => return,
             };
             guard.reply_acquired = true; // 与 commit 解耦, 保证 refs-- 不虚漏
+            // 共享双向活动戳: 主循环上行 store, 本循环下行 store → 单向流不被 60s 误杀。
+            let activity = Arc::new(AtomicU64::new(now_ms()));
             lock_sessions(&sessions).insert(
                 key,
-                FlowSlot::Ready { id: flow_id, sink: FlowSink::Direct(out.clone()) },
+                FlowSlot::Ready {
+                    id: flow_id,
+                    sink: FlowSink::Direct(out.clone()),
+                    activity: activity.clone(),
+                },
             );
             guard.committed_id = Some(flow_id);
             debug!("[TPROXY-UDP] new Direct flow {} -> {} (real {})", client, domain.as_deref().unwrap_or("?"), real);
@@ -671,8 +849,15 @@ async fn setup_flow(
             let _ = out.send(&first_payload).await;
             let mut dbuf = vec![0u8; UDP_BUF];
             loop {
-                match tokio::time::timeout(IDLE_TIMEOUT, out.recv(&mut dbuf)).await {
-                    Ok(Ok(n)) => {
+                // 共享双向 idle 超时 (Direct 无首下行快拆语义 → got_first_downlink=true,
+                // deadline 不用): 上行活动也续期, 防单向流 60s 被误杀。
+                let to = next_activity_timeout(now_ms(), activity.load(Ordering::Relaxed), true, 0);
+                if to.is_zero() {
+                    break;
+                }
+                match crate::proxy::idle_read_timeout(to, out.recv(&mut dbuf)).await {
+                    IdleOutcome::Value(Ok(n)) => {
+                        activity.store(now_ms(), Ordering::Relaxed);
                         // 下行限速 (policing): 令牌不足丢本报文; 只计已投递字节。
                         if dev_buckets.as_ref().is_none_or(|b| b.down.try_consume(n)) {
                             let _ = reply.send_to(&dbuf[..n], SocketAddr::V4(client)).await;
@@ -680,7 +865,8 @@ async fn setup_flow(
                             conn_ctr.down(n as u64);
                         }
                     }
-                    _ => break,
+                    IdleOutcome::Value(Err(_)) => break,
+                    IdleOutcome::Idle => continue, // 重算共享双向活动超时 (上行可能已续期)
                 }
             }
         }
@@ -729,9 +915,15 @@ async fn setup_flow(
                 None => return,
             };
             guard.reply_acquired = true;
+            // 共享双向活动戳: 主循环上行 store, 本循环下行 store → 单向流不被 60s 误杀。
+            let activity = Arc::new(AtomicU64::new(now_ms()));
             lock_sessions(&sessions).insert(
                 key,
-                FlowSlot::Ready { id: flow_id, sink: FlowSink::Wireguard(sock.clone(), real) },
+                FlowSlot::Ready {
+                    id: flow_id,
+                    sink: FlowSink::Wireguard(sock.clone(), real),
+                    activity: activity.clone(),
+                },
             );
             guard.committed_id = Some(flow_id);
             debug!("[TPROXY-UDP/WG] new flow {} -> {} (real {})", client, domain.as_deref().unwrap_or("?"), real);
@@ -740,8 +932,14 @@ async fn setup_flow(
             // buf 必须 ≥ 隧道 MTU: UDP 是逐数据报的, 缓冲不足会截断而不是分片。
             let mut dbuf = vec![0u8; UDP_BUF];
             loop {
-                match tokio::time::timeout(IDLE_TIMEOUT, sock.recv_from(&mut dbuf)).await {
-                    Ok(Ok((n, _from))) => {
+                // 共享双向 idle 超时 (WG 无首下行快拆语义, 同 Direct 腿注释)。
+                let to = next_activity_timeout(now_ms(), activity.load(Ordering::Relaxed), true, 0);
+                if to.is_zero() {
+                    break;
+                }
+                match crate::proxy::idle_read_timeout(to, sock.recv_from(&mut dbuf)).await {
+                    IdleOutcome::Value(Ok((n, _from))) => {
+                        activity.store(now_ms(), Ordering::Relaxed);
                         // 下行限速 (policing): 令牌不足丢本报文; 只计已投递字节。
                         if dev_buckets.as_ref().is_none_or(|b| b.down.try_consume(n)) {
                             let _ = reply.send_to(&dbuf[..n], SocketAddr::V4(client)).await;
@@ -749,7 +947,8 @@ async fn setup_flow(
                             conn_ctr.down(n as u64);
                         }
                     }
-                    _ => break,
+                    IdleOutcome::Value(Err(_)) => break,
+                    IdleOutcome::Idle => continue, // 重算共享双向活动超时 (上行可能已续期)
                 }
             }
         }
@@ -793,10 +992,23 @@ async fn setup_flow(
                     None => return,
                 };
                 guard.reply_acquired = true;
+                // 共享双向活动戳: 主循环上行 store (经 FlowSlot), demux 泵下行 store。
+                let activity = Arc::new(AtomicU64::new(now_ms()));
                 // 注册 sid → (reply, client): 返回 (RAII 守卫, got_downlink 标志)。守卫 drop 保证
                 // 注销 (含 panic), 防 sid 泄漏吊住 reply socket (对齐 FlowGuard 契约)。单隧道 sid 到
                 // 上限则 None → 丢本流 (客户端回落 TCP), 别撑爆客户端表 (与服务端 512 对齐)。
-                let (_sid_guard, got_downlink) = match mtun.try_register(sid, reply, client) {
+                // 同时注入下行治理: policing 桶 + down_ctr/conn_ctr 字节计数 + 共享活动时钟。
+                let (_sid_guard, got_downlink) = match mtun.try_register_with_stats(
+                    sid,
+                    reply,
+                    client,
+                    Some(crate::proxy::udp_mux::MuxFlowStats {
+                        down_buckets: dev_buckets.clone(),
+                        down_ctr: down_ctr.clone(),
+                        conn_ctr: Some(conn_ctr.clone()),
+                        activity: activity.clone(),
+                    }),
+                ) {
                     Some(v) => v,
                     None => {
                         debug!("[TPROXY-UDP] Mirage-MUX per-tunnel sid reached cap, dropping (client will fall back to TCP)");
@@ -806,7 +1018,11 @@ async fn setup_flow(
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
                 lock_sessions(&sessions).insert(
                     key,
-                    FlowSlot::Ready { id: flow_id, sink: FlowSink::Mirage(tx.clone()) },
+                    FlowSlot::Ready {
+                        id: flow_id,
+                        sink: FlowSink::Mirage(tx.clone()),
+                        activity: activity.clone(),
+                    },
                 );
                 guard.committed_id = Some(flow_id);
                 debug!("[TPROXY-UDP] new Mirage-MUX flow {} -> {} (sid {})", client, tdesc, sid);
@@ -825,20 +1041,24 @@ async fn setup_flow(
                 };
                 // per-flow 上行泵: rx → 封 sid 帧 (合本流突发) → 共享上行。
                 // 首下行到达前用短超时快拆 (MUX_FIRST_DOWNLINK): 整段无下行 (VPS 过滤出向 UDP /
-                // 服务端 sid 表满黑洞) 就别死等 60s 白占 sid, 尽快释放回落 TCP。收到下行后转 60s idle。
-                let started = Instant::now();
+                // 服务端 sid 表满黑洞) 就别死等 60s 白占 sid, 尽快释放回落 TCP (不被上行活动续期)。
+                // 收到下行后转共享双向活动 idle (上行活动也续期, 单向流不被误杀)。
+                let first_dl_ms =
+                    now_ms() + crate::proxy::udp_mux::MUX_FIRST_DOWNLINK.as_millis() as u64;
                 loop {
-                    let to = if got_downlink.load(Ordering::Relaxed) {
-                        IDLE_TIMEOUT
-                    } else {
-                        crate::proxy::udp_mux::MUX_FIRST_DOWNLINK.saturating_sub(started.elapsed())
-                    };
+                    let to = next_activity_timeout(
+                        now_ms(),
+                        activity.load(Ordering::Relaxed),
+                        got_downlink.load(Ordering::Relaxed),
+                        first_dl_ms,
+                    );
                     if to.is_zero() {
                         break; // 首下行窗口内无下行 → 快拆
                     }
-                    let pkt = match tokio::time::timeout(to, rx.recv()).await {
-                        Ok(Some(p)) => p,
-                        _ => break, // idle (已有下行) 或 首下行超时 → 拆
+                    let pkt = match crate::proxy::idle_read_timeout(to, rx.recv()).await {
+                        IdleOutcome::Value(Some(p)) => p,
+                        IdleOutcome::Value(None) => break, // 通道关闭
+                        IdleOutcome::Idle => continue, // 回到循环顶部重算 (可能已收到下行或有双向活动)
                     };
                     let mut batch = match mk_frame(&pkt) {
                         Some(f) => f,
@@ -888,9 +1108,18 @@ async fn setup_flow(
             };
             guard.reply_acquired = true; // 与 commit 解耦, 保证 refs-- 不虚漏
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+            // 共享双向活动戳 + 首下行标志 (上行泵与下行循环共享): 首下行前 8s 快拆
+            // (不被上行续期); 收到下行后转 60s 共享 idle (上行活动也续期)。
+            let activity = Arc::new(AtomicU64::new(now_ms()));
+            let got_downlink = Arc::new(AtomicBool::new(false));
+            let first_dl_ms = now_ms() + FIRST_DOWNLINK_TIMEOUT.as_millis() as u64;
             lock_sessions(&sessions).insert(
                 key,
-                FlowSlot::Ready { id: flow_id, sink: FlowSink::Mirage(tx.clone()) },
+                FlowSlot::Ready {
+                    id: flow_id,
+                    sink: FlowSink::Mirage(tx.clone()),
+                    activity: activity.clone(),
+                },
             );
             guard.committed_id = Some(flow_id);
             debug!("[TPROXY-UDP] new Mirage flow {} -> {} (via tunnel)", client, tdesc);
@@ -904,6 +1133,8 @@ async fn setup_flow(
             // uplink: channel → 封帧 (域名 ATYP=3 / 裸 IP ATYP=1) → 隧道。
             // 机会式合帧: 每次 send_data 前用 try_recv 把此刻已排队的数据报一并打包成一条
             // TLS 记录 (见 UPLINK_COALESCE_CAP), 拉大/打散记录尺寸抗长度指纹, 不等新包故近零延迟。
+            let up_activity = activity.clone();
+            let up_got = got_downlink.clone();
             let uplink = async move {
                 // 单个数据报封帧: 超大 (u16 帧长放不下, 真实 UDP 极少 >60KB) 或域名过长
                 // (>255) → frame_* 返回 None → 丢弃该包 (好过静默截断 corrupt 隧道流)。
@@ -918,9 +1149,21 @@ async fn setup_flow(
                     f
                 };
                 loop {
-                    let pkt = match tokio::time::timeout(IDLE_TIMEOUT, rx.recv()).await {
-                        Ok(Some(p)) => p,
-                        _ => break, // idle / channel 关
+                    // 共享双向活动超时: 首下行前 8s 快拆 (锚定循环起点, 不被上行续期);
+                    // 之后上下行共用 60s idle (上行活动也续期, 防单向流被误拆)。
+                    let to = next_activity_timeout(
+                        now_ms(),
+                        up_activity.load(Ordering::Relaxed),
+                        up_got.load(Ordering::Relaxed),
+                        first_dl_ms,
+                    );
+                    if to.is_zero() {
+                        break;
+                    }
+                    let pkt = match crate::proxy::idle_read_timeout(to, rx.recv()).await {
+                        IdleOutcome::Value(Some(p)) => p,
+                        IdleOutcome::Value(None) => break, // channel 关
+                        IdleOutcome::Idle => continue, // 重算共享双向活动超时 (下行可能已续期)
                     };
                     let mut batch = match mk_frame(&pkt) {
                         Some(f) => f,
@@ -947,20 +1190,35 @@ async fn setup_flow(
             let dl_ctr = down_ctr.clone();
             let dl_conn = conn_ctr.clone();
             let dn_buckets = dev_buckets.clone();
+            let dl_activity = activity.clone();
+            let dl_got = got_downlink.clone();
             let downlink = async move {
                 let mut acc: Vec<u8> = Vec::new();
-                let mut got_downlink = false;
                 loop {
-                    // 首个下行前用短超时快速拆流 (见 FIRST_DOWNLINK_TIMEOUT); 收到后转常规 idle。
-                    let to = if got_downlink { IDLE_TIMEOUT } else { FIRST_DOWNLINK_TIMEOUT };
-                    let chunk = match tokio::time::timeout(to, reader.recv_data()).await {
-                        Ok(Ok(c)) => c,
-                        _ => break,
+                    // 首个下行前用短超时快速拆流 (FIRST_DOWNLINK_TIMEOUT, 锚定循环起点,
+                    // 不被上行活动续期); 收到后转共享双向活动 idle (见 next_activity_timeout)。
+                    let to = next_activity_timeout(
+                        now_ms(),
+                        dl_activity.load(Ordering::Relaxed),
+                        dl_got.load(Ordering::Relaxed),
+                        first_dl_ms,
+                    );
+                    if to.is_zero() {
+                        break;
+                    }
+                    let chunk = match crate::proxy::idle_read_timeout(to, reader.recv_data()).await {
+                        IdleOutcome::Value(Ok(c)) => c,
+                        IdleOutcome::Value(Err(_)) => break,
+                        IdleOutcome::Idle => continue, // 重算共享双向活动超时 (上行可能已续期)
                     };
+                    dl_activity.store(now_ms(), Ordering::Relaxed); // 下行也计入共享活动
                     acc.extend_from_slice(&chunk);
-                    while let Some((payload, consumed)) = parse_udp_frame_payload(&acc) {
+                    // cursor 推进 + 循环外单次 drain (P2): 原内层逐帧 drain(0..n) 每次
+                    // 搬移整个缓冲, O(n²)。
+                    let (frames, cursor) = parse_all_udp_frames(&acc);
+                    for (payload, _consumed) in frames {
                         if !payload.is_empty() {
-                            got_downlink = true; // 收到下行 (拆流节奏), 与是否 policing 丢无关
+                            dl_got.store(true, Ordering::Relaxed); // 收到下行 (拆流节奏), 与是否 policing 丢无关
                             // 下行限速 (policing): 令牌不足丢本报文; 只计已投递字节。
                             if dn_buckets.as_ref().is_none_or(|b| b.down.try_consume(payload.len())) {
                                 let _ = reply.send_to(&payload, SocketAddr::V4(client)).await;
@@ -968,7 +1226,9 @@ async fn setup_flow(
                                 dl_conn.down(payload.len() as u64);
                             }
                         }
-                        acc.drain(0..consumed);
+                    }
+                    if cursor > 0 {
+                        acc.drain(0..cursor);
                     }
                     if acc.len() > UDP_BUF * 2 {
                         break; // 防异常累积
@@ -976,7 +1236,7 @@ async fn setup_flow(
                 }
                 // 整段没收到任何下行 = 上游/VPS 很可能过滤了出向 UDP (QUIC 典型)。刷屏没用,
                 // 一次性提示到点子上 (这次真机排障就卡在这)。
-                if !got_downlink {
+                if !dl_got.load(Ordering::Relaxed) {
                     static HINTED: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
                     if !HINTED.swap(true, Ordering::Relaxed) {
@@ -1015,7 +1275,14 @@ async fn setup_flow(
 
 #[cfg(test)]
 mod tests {
-    use super::{frame_udp_domain, frame_udp_ipv4, parse_udp_frame_payload, MAX_FLOWS, MAX_MIRAGE_UDP_FLOWS};
+    use super::{
+        frame_udp_domain, frame_udp_ipv4, next_activity_timeout, parse_all_udp_frames,
+        parse_udp_frame_payload, DnsHijackPool, FIRST_DOWNLINK_TIMEOUT, IDLE_TIMEOUT, MAX_FLOWS,
+        MAX_MIRAGE_UDP_FLOWS,
+    };
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     /// 容量守卫: UDP 流总闸不得被静默调低到威胁已验带机量之下。
     ///
@@ -1131,5 +1398,123 @@ mod tests {
         assert_eq!(p1, b"one");
         let (p2, _) = parse_udp_frame_payload(&buf[c1..]).unwrap();
         assert_eq!(p2, b"two");
+    }
+
+    // ── P1-05: 共享双向活动戳超时 ──
+
+    /// 首下行前: 8s 快拆窗口锚定截止时刻, **不被上行活动续期** ——
+    /// 否则上游过滤出向 UDP (QUIC 典型) 的流会白占隧道/sid 60s。
+    #[test]
+    fn activity_timeout_first_downlink_window_not_extended_by_uplink() {
+        assert_eq!(FIRST_DOWNLINK_TIMEOUT, Duration::from_secs(8));
+        let deadline = 8_000u64;
+        // 上行刚刚发生过 (last == now), 仍只剩 3s 就快拆 —— 不回退到 60s。
+        assert_eq!(
+            next_activity_timeout(5_000, 5_000, false, deadline),
+            Duration::from_millis(3_000)
+        );
+        // 窗口到期 / 超期 → 0 (调用方 break 快拆)。
+        assert_eq!(next_activity_timeout(8_000, 7_999, false, deadline), Duration::from_secs(0));
+        assert_eq!(
+            next_activity_timeout(9_000, 9_000, false, deadline),
+            Duration::from_secs(0)
+        );
+    }
+
+    /// 首下行后: 共享双向 idle —— 上行活动也续期 60s (单向流不被误杀)。
+    #[test]
+    fn activity_timeout_shared_bidi_protects_unidirectional_flows() {
+        // 下行 30s 前发生过, 但上行刚刚有流量 → 仍剩满 60s (旧逻辑只看下行会误杀)。
+        assert_eq!(
+            next_activity_timeout(40_000, 40_000, true, 0),
+            IDLE_TIMEOUT
+        );
+        // 双向都 25s 无活动 → 剩 35s。
+        assert_eq!(
+            next_activity_timeout(65_000, 40_000, true, 0),
+            IDLE_TIMEOUT - Duration::from_secs(25)
+        );
+        // 双向 60s 无活动 → 0, 常规 idle 拆流。
+        assert_eq!(
+            next_activity_timeout(100_000, 40_000, true, 0),
+            Duration::from_secs(0)
+        );
+    }
+
+    // ── P1-05: DNS 劫持 per-IP 并发上限 (与 sessions/MAX_FLOWS 解耦的独立任务池) ──
+
+    #[test]
+    fn dns_hijack_pool_per_ip_cap_and_release() {
+        let pool = Arc::new(DnsHijackPool::new(64, 2));
+        let ip: Ipv4Addr = "192.0.2.10".parse().unwrap();
+        let other: Ipv4Addr = "192.0.2.11".parse().unwrap();
+
+        let a = pool.try_acquire(ip);
+        let b = pool.try_acquire(ip);
+        assert!(a.is_some() && b.is_some(), "同 IP 前两条查询应放行");
+        // 固定源端口解析器的重传撞第三并发 → 丢 (客户端会再重传), 不无界放大。
+        assert!(pool.try_acquire(ip).is_none(), "同 IP 第三条应被 per-IP 上限丢弃");
+        // 其他设备不受影响。
+        assert!(pool.try_acquire(other).is_some(), "per-IP 上限不得误伤其他设备");
+
+        drop(a);
+        // 在途释放后同 IP 可再进 (重传最终能被应答)。
+        assert!(pool.try_acquire(ip).is_some(), "在途释放后同 IP 应能重新占槽");
+    }
+
+    #[test]
+    fn dns_hijack_pool_task_cap_is_bounded() {
+        // 任务池总闸 (semaphore): 满则丢, 与 per-IP 无关。
+        let pool = Arc::new(DnsHijackPool::new(2, 64));
+        let ip = |i: u8| Ipv4Addr::new(192, 0, 2, 100 + i);
+        let a = pool.try_acquire(ip(1));
+        let b = pool.try_acquire(ip(2));
+        assert!(a.is_some() && b.is_some());
+        assert!(pool.try_acquire(ip(3)).is_none(), "任务池满 → 丢弃 (有界池)");
+        drop(a);
+        assert!(pool.try_acquire(ip(3)).is_some(), "释放一个 permit 后应能再占");
+    }
+
+    // ── P2: cursor 推进 + 循环外单次 drain 的帧解析 ──
+
+    #[test]
+    fn cursor_frame_drain_single_pass() {
+        // 两个完整帧 + 尾部一帧残缺: parse_all_udp_frames 一次解出全部完整帧,
+        // cursor = 消费字节数; 循环外单次 drain 后只剩残缺尾帧。
+        let mut acc = frame_udp_domain("a.b", 1, b"one").unwrap();
+        acc.extend(frame_udp_domain("c.d", 2, b"two").unwrap());
+        let tail = frame_udp_domain("e.f", 3, b"thr").unwrap();
+        let partial = tail.len() - 1; // 截掉最后一字节 → 不完整帧
+        acc.extend_from_slice(&tail[..partial]);
+
+        let (frames, cursor) = parse_all_udp_frames(&acc);
+        let payloads: Vec<&[u8]> = frames.iter().map(|(p, _)| p.as_slice()).collect();
+        assert_eq!(payloads, vec![&b"one"[..], &b"two"[..]]);
+        assert_eq!(cursor, acc.len() - partial);
+
+        // 单次 drain (替代内层逐帧 drain): 只剩残缺尾帧, 等下一个 chunk 续完。
+        acc.drain(0..cursor);
+        assert_eq!(acc, tail[..partial]);
+        assert!(parse_all_udp_frames(&acc).0.is_empty(), "缺尾字节的不完整帧不可解 (Incomplete)");
+
+        // 续上剩余字节后能解出第三帧 (跨 chunk 重同步正常)。
+        acc.extend_from_slice(&tail[partial..]);
+        let (frames, cursor) = parse_all_udp_frames(&acc);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, b"thr");
+        assert_eq!(cursor, acc.len());
+    }
+
+    #[test]
+    fn cursor_frame_drain_handles_garbage_resync() {
+        // 畸形帧 (坏 ATYP) 也计消费: cursor 推进到下一帧起点, 不死循环。
+        let mut acc = vec![0x00, 0x03, 0x09, 0xAA, 0xBB]; // 坏 ATYP=9, 消费整帧
+        acc.extend(frame_udp_domain("x.y", 4, b"ok").unwrap());
+        let (frames, cursor) = parse_all_udp_frames(&acc);
+        // 畸形帧也出现在列表里 (payload 空, 投递循环会跳过), 但消费字节重同步到下一帧。
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].0.is_empty(), "畸形帧 payload 为空 (不投递, 仅重同步)");
+        assert_eq!(frames[1].0, b"ok");
+        assert_eq!(cursor, acc.len());
     }
 }

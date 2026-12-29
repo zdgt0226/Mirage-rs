@@ -102,16 +102,91 @@ pub fn unframe_utun_packet(utun_frame: &[u8]) -> io::Result<(u32, &[u8])> {
 // Split-Route Plan Calculator (Zero Routing Loops)
 // ============================================================================
 
+/// A strictly-parsed route destination. Can only be constructed from canonical
+/// CIDR / IP text via [`RouteDestination::parse`], `FromStr`, or serde
+/// deserialization — all of which go through `IpNet`'s strict parser. Strings
+/// containing shell metacharacters, whitespace, or leading `-` (flag injection
+/// into `/sbin/route` argv) can never enter the plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteDestination(IpNet);
+
+impl RouteDestination {
+    /// Strict parse: rejects anything neither `IpNet` (CIDR) nor `IpAddr`
+    /// (bare host address) can parse — flags, whitespace, shell
+    /// metacharacters, out-of-range prefixes, … Bare IPs canonicalize to
+    /// `/32` or `/128` host routes.
+    pub fn parse(raw: &str) -> Result<Self, ipnet::AddrParseError> {
+        match raw.parse::<IpNet>() {
+            Ok(net) => Ok(RouteDestination(net)),
+            Err(net_err) => Ok(RouteDestination(IpNet::from(
+                raw.parse::<IpAddr>().map_err(|_| net_err)?,
+            ))),
+        }
+    }
+
+    /// Wrap an already-parsed network (e.g. produced from a plain `IpAddr`).
+    pub fn from_net(net: IpNet) -> Self {
+        RouteDestination(net)
+    }
+
+    pub fn net(&self) -> &IpNet {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> IpNet {
+        self.0
+    }
+}
+
+impl std::str::FromStr for RouteDestination {
+    type Err = ipnet::AddrParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl std::fmt::Display for RouteDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.to_string())
+    }
+}
+
+impl Serialize for RouteDestination {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for RouteDestination {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(|e| {
+            serde::de::Error::custom(format!("invalid route destination {raw:?}: {e}"))
+        })
+    }
+}
+
+/// A catch-all route steering matched traffic into the utun device, installed
+/// as `/sbin/route -n add -net <destination> -interface <interface>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RouteEntry {
-    pub destination: String,
-    pub via: String,
+pub struct TunRoute {
+    pub destination: RouteDestination,
+    /// Kernel-assigned interface name (e.g. `utun5`).
+    pub interface: String,
+}
+
+/// A bypass route keeping traffic off the tunnel, installed as
+/// `/sbin/route -n add <-net|-inet6> <destination> <gateway>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BypassRoute {
+    pub destination: RouteDestination,
+    pub gateway: IpAddr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitRoutePlan {
-    pub tun_routes: Vec<RouteEntry>,
-    pub bypass_routes: Vec<RouteEntry>,
+    pub tun_routes: Vec<TunRoute>,
+    pub bypass_routes: Vec<BypassRoute>,
 }
 
 /// Computes a split-tunnel routing plan for macOS `utun`:
@@ -126,40 +201,42 @@ pub fn compute_split_route_plan(
     proxy_server_ip: Option<IpAddr>,
     extra_bypass_cidrs: &[String],
 ) -> SplitRoutePlan {
+    // The two catch-all /1 routes are static literals; parsing them here (and
+    // only here) keeps the typed `RouteDestination` as the single source of
+    // truth for anything handed to `/sbin/route`.
     let tun_routes = vec![
-        RouteEntry {
-            destination: "0.0.0.0/1".to_string(),
-            via: tun_iface.to_string(),
+        TunRoute {
+            destination: RouteDestination::parse("0.0.0.0/1").expect("static 0.0.0.0/1 must parse"),
+            interface: tun_iface.to_string(),
         },
-        RouteEntry {
-            destination: "128.0.0.0/1".to_string(),
-            via: tun_iface.to_string(),
+        TunRoute {
+            destination: RouteDestination::parse("128.0.0.0/1")
+                .expect("static 128.0.0.0/1 must parse"),
+            interface: tun_iface.to_string(),
         },
     ];
 
-    let mut bypass_routes: Vec<RouteEntry> = Vec::new();
-    let mut push_unique = |dest: String, via: String| {
+    let mut bypass_routes: Vec<BypassRoute> = Vec::new();
+    let mut push_unique = |dest: RouteDestination, gw: IpAddr| {
         if !bypass_routes
             .iter()
-            .any(|r| r.destination == dest && r.via == via)
+            .any(|r| r.destination == dest && r.gateway == gw)
         {
-            bypass_routes.push(RouteEntry {
+            bypass_routes.push(BypassRoute {
                 destination: dest,
-                via,
+                gateway: gw,
             });
         }
     };
 
     if let Some(gw) = physical_gateway {
-        let gw_str = gw.to_string();
         if let Some(server_ip) = proxy_server_ip {
             let same_family = matches!(
                 (gw, server_ip),
                 (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
             );
             if same_family && !server_ip.is_loopback() && !server_ip.is_unspecified() {
-                let prefix = if server_ip.is_ipv4() { 32 } else { 128 };
-                push_unique(format!("{server_ip}/{prefix}"), gw_str.clone());
+                push_unique(RouteDestination::from_net(IpNet::from(server_ip)), gw);
             }
         }
 
@@ -178,7 +255,7 @@ pub fn compute_split_route_plan(
                 (IpAddr::V4(_), IpNet::V4(_)) | (IpAddr::V6(_), IpNet::V6(_))
             );
             if same_family {
-                push_unique(net.to_string(), gw_str.clone());
+                push_unique(RouteDestination::from_net(net), gw);
             }
         }
     }
@@ -553,5 +630,101 @@ impl TunBackend for PacketChannelBackend {
 
     fn is_shutdown(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_destination_accepts_only_strict_cidr_or_ip() {
+        let ok = ["203.0.113.0/24", "2001:db8::/32", "192.0.2.1", "0.0.0.0/1"];
+        for good in ok {
+            let d = RouteDestination::parse(good)
+                .unwrap_or_else(|e| panic!("{good:?} should parse: {e}"));
+            assert!(!d.to_string().is_empty());
+        }
+        // Bare IP canonicalizes to a host route (matches /sbin/route -host form).
+        assert_eq!(
+            RouteDestination::parse("192.0.2.1").unwrap().to_string(),
+            "192.0.2.1/32"
+        );
+    }
+
+    #[test]
+    fn route_destination_rejects_shell_and_flag_injection() {
+        // 任何无法被 IpNet 严格解析的字符串（含 flag 注入、shell 元字符、空白、
+        // 前导 `-`）都必须被拒 —— `/sbin/route` argv 永远拿不到这类字符串。
+        let bad = [
+            "-inet6",
+            "-interface utun5",
+            "--",
+            "0.0.0.0/1; rm -rf /",
+            "0.0.0.0/1 && curl example.com",
+            "0.0.0.0/1\n10.0.0.0/8",
+            "10.0.0.0/8 192.0.2.1",
+            "$(id)",
+            "`id`",
+            "10.0.0.0/33",
+            "10.0.0.0/-1",
+            "999.999.999.999/24",
+            "",
+            "   ",
+            "example.com/24",
+        ];
+        for raw in bad {
+            assert!(
+                RouteDestination::parse(raw).is_err(),
+                "must reject injection string {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn route_destination_serde_rejects_injection() {
+        let d: RouteDestination =
+            serde_json::from_str("\"198.51.100.0/24\"").expect("valid CIDR deserializes");
+        assert_eq!(d.to_string(), "198.51.100.0/24");
+        assert!(serde_json::from_str::<RouteDestination>("\"-net 0.0.0.0/0\"").is_err());
+        assert!(serde_json::from_str::<RouteDestination>("\"x; touch /tmp/pwned\"").is_err());
+        // Round-trip through JSON keeps the canonical typed form.
+        let plan = compute_split_route_plan(
+            "utun5",
+            Some("192.168.1.1".parse().unwrap()),
+            Some("203.0.113.42".parse().unwrap()),
+            &["198.51.100.0/24".to_string()],
+        );
+        let json = serde_json::to_string(&plan).expect("serialize plan");
+        let back: SplitRoutePlan = serde_json::from_str(&json).expect("deserialize plan");
+        assert_eq!(plan, back);
+    }
+
+    #[test]
+    fn split_route_plan_is_strongly_typed() {
+        let plan = compute_split_route_plan(
+            "utun7",
+            Some("2001:db8::1".parse().unwrap()),
+            Some("2001:db8::abcd".parse().unwrap()),
+            &["2001:db8:1::/48".to_string(), "not-a-cidr".to_string()],
+        );
+        assert_eq!(plan.tun_routes.len(), 2);
+        assert_eq!(plan.tun_routes[0].destination.to_string(), "0.0.0.0/1");
+        assert_eq!(plan.tun_routes[1].destination.to_string(), "128.0.0.0/1");
+        assert_eq!(plan.tun_routes[0].interface, "utun7");
+        // IPv6 gateway: server /128 + matching-family extra CIDR; unparseable junk skipped.
+        assert_eq!(plan.bypass_routes.len(), 2);
+        assert_eq!(
+            plan.bypass_routes[0].destination.to_string(),
+            "2001:db8::abcd/128"
+        );
+        assert_eq!(
+            plan.bypass_routes[0].gateway,
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            plan.bypass_routes[1].destination.to_string(),
+            "2001:db8:1::/48"
+        );
     }
 }

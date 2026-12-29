@@ -151,6 +151,12 @@ pub fn parse_padding_scheme(s: &str) -> Option<Vec<(usize, usize)>> {
         if lo < 1 || lo > hi || hi > crate::crypto::aead::MAX_RECORD_SIZE {
             return None;
         }
+        // 审计 P2: 禁止覆盖 target=2 的区间 —— tls_padding 整形下 target=2 的记录
+        // 内容为 1 个零字节 + content_type, 与 1 字节 UDP 哨兵帧 (0x00/0x01) 的
+        // 边界碰撞, 会破坏收端哨兵判定。保留 (1,1): 其内容为空, 不与哨兵碰撞。
+        if lo <= 2 && hi >= 2 {
+            return None;
+        }
         out.push((lo, hi));
     }
     if out.is_empty() { None } else { Some(out) }
@@ -290,6 +296,18 @@ mod tests {
         assert!(parse_padding_scheme("abc").is_none()); // 无 '-'
         assert!(parse_padding_scheme("1-x").is_none()); // 非数字
         assert!(parse_padding_scheme("64-256;bad").is_none()); // 一项坏则整串废
+    }
+
+    #[test]
+    fn parse_padding_scheme_rejects_target_two() {
+        // 审计 P2: 覆盖 target=2 的区间一律拒绝 (与 1 字节 UDP 哨兵帧边界碰撞)。
+        assert!(parse_padding_scheme("2-2").is_none());
+        assert!(parse_padding_scheme("1-4").is_none());
+        assert!(parse_padding_scheme("2-64;64-256").is_none(), "一项坏则整串废");
+        // (1,1) 空填充保留; 其余正常区间不受影响。
+        assert_eq!(parse_padding_scheme("1-1"), Some(vec![(1, 1)]));
+        assert_eq!(parse_padding_scheme("64-256"), Some(vec![(64, 256)]));
+        assert_eq!(parse_padding_scheme("3-8"), Some(vec![(3, 8)]));
     }
 
     #[test]

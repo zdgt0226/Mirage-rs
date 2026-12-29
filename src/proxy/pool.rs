@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify};
 use std::sync::RwLock;
 use tracing::{debug, error, info, warn};
@@ -42,7 +41,7 @@ pub struct PoolConfig {
 }
 
 /// 服务器标识 (host:port, IPv6 自动加括号): 每服务器时钟偏移隔离的键
-/// (见 time_sync::SERVER_OFFSETS / set_offset_from_server_time_for)。
+/// (见 time_sync::TimeOffsetStore / set_offset_from_server_time_for)。
 fn cfg_server_key(cfg: &PoolConfig) -> String {
     crate::net_util::join_host_port(&cfg.server_host, cfg.server_port)
 }
@@ -98,6 +97,11 @@ pub(crate) fn now_ms() -> u64 {
 
 pub fn idle_elapsed(last_ms: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(last_ms) >= GROUP_IDLE_PAUSE.as_millis() as u64
+}
+
+/// 以当前时刻判定空闲 (WarmPool::is_idle 与 builder 空闲停建闸口共用)。
+pub(crate) fn idle_at(last_ms: u64) -> bool {
+    idle_elapsed(last_ms, now_ms())
 }
 
 /// 补测确认变慢后的延迟下限: urltest 看到的延迟取 max(中位, rtt)。
@@ -562,11 +566,61 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
 /// 客户端伪装握手产物: client_random + server_random + 可选 PFS ECDH 共享秘密。
-struct ClientHandshake {
-    client_random: [u8; 32],
-    server_random: [u8; 32],
+pub(crate) struct ClientHandshake {
+    pub(crate) client_random: [u8; 32],
+    pub(crate) server_random: [u8; 32],
     /// PFS 开时 = 与服务端临时公钥 ECDH 出的共享秘密; 关时 None。
-    ecdh: Option<[u8; 32]>,
+    pub(crate) ecdh: Option<[u8; 32]>,
+}
+
+/// 客户端伪装 TLS 握手原语 (发带 token 的 ClientHello / 读 server flight / 发假 Finished tail)。
+/// 返回 client_random 与 server_random (会话密钥派生的 64B salt) + 可选 ecdh (PFS 开时)。
+/// 对任意字节流生效 (物理 TCP / underlying 流)。暖池 (WarmPool) 与节点探测 (probe) 共用,
+/// 避免两处握手逻辑复制漂移。
+///
+/// `server_key`: 多服务器客户端的每服务器时钟偏移隔离键 (host:port); None = 进程全局偏移。
+/// `pfs`: 开时 ClientHello.random = 客户端一次性 X25519 公钥, 握手后与服务端临时公钥 ECDH。
+pub(crate) async fn perform_fake_tls_handshake<Rd, Wr>(
+    rh: &mut Rd,
+    wh: &mut Wr,
+    password: &str,
+    camouflage_host: &str,
+    server_key: Option<&str>,
+    pfs: bool,
+) -> Result<ClientHandshake>
+where
+    Rd: tokio::io::AsyncRead + Unpin,
+    Wr: tokio::io::AsyncWrite + Unpin,
+{
+    // 先确定 ClientHello.random (PFS 时是临时公钥), 再用它作 bind 生成 token。
+    let (ephemeral, client_random) = if pfs {
+        let e = crate::crypto::pfs::Ephemeral::generate()?;
+        let pk = e.public;
+        (Some(e), pk)
+    } else {
+        let mut r = [0u8; 32];
+        rand::fill(&mut r);
+        (None, r)
+    };
+    let token = crate::crypto::hello_auth::make_session_token_for(password, &client_random, server_key);
+    let hello_bytes =
+        crate::crypto::tls_raw::build_client_hello_with_random(camouflage_host, &token, &client_random);
+    wh.write_all(&hello_bytes).await?;
+    wh.flush().await?;
+    let handshake = read_server_handshake(rh).await?;
+    if handshake.server_random == [0u8; 32] {
+        anyhow::bail!("未能从服务端 ServerHello 捕获到 server_random (全 0), 握手失败断开 (fail-closed)");
+    }
+    let tail_bytes = crate::crypto::tls_raw::build_fake_client_tail(handshake.cipher_suite);
+    wh.write_all(&tail_bytes).await?;
+    wh.flush().await?;
+    let server_random = handshake.server_random;
+    // PFS: 与服务端临时公钥 (= server_random) 做 ECDH 得共享秘密。
+    let ecdh = match ephemeral {
+        Some(e) => Some(e.agree(&server_random)?),
+        None => None,
+    };
+    Ok(ClientHandshake { client_random, server_random, ecdh })
 }
 
 /// 服务端握手返回的元数据: 包含 ServerHello.random 与协商出的 cipher_suite。
@@ -576,12 +630,49 @@ pub struct ServerHandshake {
     pub cipher_suite: u16,
 }
 
+/// 单条握手记录长度上限: TLS 明文记录最大 2^14 (16384) + 256B padding 余量。
+/// P1-08: 超过即协议违反 —— 在分配 body 缓冲**之前**拦截, 防恶意长度字段诱发巨量分配。
+const MAX_HANDSHAKE_RECORD_LEN: usize = 16384 + 256;
+/// 握手记录数上限: 正常 flight 仅 3 条 (ServerHello + CCS + 首条加密记录), 32 已极宽裕。
+/// P1-08: 防对端用小记录海量化拖延握手 (与共享总 deadline 双重兜底)。
+const MAX_HANDSHAKE_RECORDS: usize = 32;
+/// P1-08: 全部记录共享的握手总 deadline —— 单条 pre/post-CCS 超时可被"每条都贴着
+/// 超时上限喂数据"无限拉长, 总 deadline 保证握手不可能超过该预算。合法最坏路径
+/// ≈ pre-CCS 14s + post-CCS 1.8s, 20s 留足余量不误伤真实慢链路。
+const TOTAL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 客户端等待加密控制帧 (TIME_SYNC / CIPHER_ACK) 的超时基准 (10s) 及每连接抖动范围 (8~12s)。
+/// 原 3s 是 v0.4 兼容 v0.3 服务端快速降级的历史遗留 (v0.15 起已 fail-closed),
+/// 在移动网 4G/5G 切换 + 2~3 次 TCP RTO + 高 RTT 下极易误杀, 且短于服务端 tail 等待预算。
+/// 中心 10s 覆盖 3 次连续 RTO (1+2+4=7s) 与移动网峰值抖动, 不超过 `TUNNEL_TCP_USER_TIMEOUT_MS`
+/// (12s); ±2s 抖动承袭 v0.4.5-alpha.17 消除固定放弃超时指纹。
+pub(crate) const CONTROL_FRAME_TIMEOUT_BASE: Duration = Duration::from_secs(10);
+const CONTROL_FRAME_TIMEOUT_MIN_MS: u64 = 8_000;
+const CONTROL_FRAME_TIMEOUT_JITTER_MS: u64 = 4_000; // 8_000..=12_000ms
+
+fn control_frame_timeout() -> Duration {
+    Duration::from_millis(
+        CONTROL_FRAME_TIMEOUT_MIN_MS + fastrand::u64(0..=CONTROL_FRAME_TIMEOUT_JITTER_MS),
+    )
+}
+
 /// 读服务端 flight (ServerHello + CCS + 加密段), 返回捕获的 **ServerHello.random** 与 **cipher_suite**。
 ///
 /// PFS 下 server_random = 服务端临时 X25519 公钥 (见 crypto::pfs); 非 PFS 下参与会话密钥派生。
 /// 仍要求集齐 0x16+0x14+0x17 三型才成功 (见 handshake-template-completeness)。若 server_random
 /// 全 0 则必须 fail-closed 报错断开。
 pub async fn read_server_handshake<R: tokio::io::AsyncRead + Unpin>(stream: &mut R) -> Result<ServerHandshake> {
+    // P1-08: 所有记录共享同一总 deadline (见 TOTAL_HANDSHAKE_TIMEOUT)。
+    match timeout(TOTAL_HANDSHAKE_TIMEOUT, read_server_handshake_inner(stream)).await {
+        Ok(res) => res,
+        Err(_) => Err(anyhow::anyhow!(
+            "Server handshake exceeded total deadline ({}s)",
+            TOTAL_HANDSHAKE_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+async fn read_server_handshake_inner<R: tokio::io::AsyncRead + Unpin>(stream: &mut R) -> Result<ServerHandshake> {
     // v0.4.5-alpha.17: 放弃超时随机化, 消除固定 12s/1.5s 阈值的客户端时序指纹.
     // GFW 若主动操纵服务端响应时序 (拦截/延迟 ServerHello) 测客户端恒定放弃时间可
     // 识别 Mirage 客户端. 每连接各随机一次 (非每轮, 保持单次握手内一致), 围绕原值
@@ -592,18 +683,35 @@ pub async fn read_server_handshake<R: tokio::io::AsyncRead + Unpin>(stream: &mut
     let mut saw_sh = false;
     let mut saw_ccs = false;
     let mut saw_enc = false;
+    // P1-08: 已读记录计数 (上限 MAX_HANDSHAKE_RECORDS)。
+    let mut record_count = 0usize;
     // ServerHello.random (record body[6..38]): PFS 下即服务端临时公钥。首个 0x16 时捕获。
     let mut server_random = [0u8; 32];
     let mut cipher_suite = 0x1301u16;
 
     loop {
+        // P1-08: 记录数上限 —— 防记录海量化拖延握手 (总 deadline 之外的第二道闸)。
+        record_count += 1;
+        if record_count > MAX_HANDSHAKE_RECORDS {
+            return Err(anyhow::anyhow!(
+                "Server sent too many handshake records (> {})",
+                MAX_HANDSHAKE_RECORDS
+            ));
+        }
         let t = if saw_ccs { post_ccs_timeout } else { pre_ccs_timeout };
         let mut header = [0u8; 5];
         match timeout(t, stream.read_exact(&mut header)).await {
             Ok(Ok(_)) => {
                 let ct = header[0];
                 let length = u16::from_be_bytes([header[3], header[4]]) as usize;
-                
+                // P1-08: 先限长再分配 —— 畸形/恶意超长记录不得触发大缓冲分配。
+                if length > MAX_HANDSHAKE_RECORD_LEN {
+                    return Err(anyhow::anyhow!(
+                        "Handshake record too large: {} bytes (cap {})",
+                        length,
+                        MAX_HANDSHAKE_RECORD_LEN
+                    ));
+                }
                 let mut body = vec![0u8; length];
                 match timeout(t, stream.read_exact(&mut body)).await {
                     Ok(Ok(_)) => {
@@ -740,7 +848,7 @@ pub struct WarmPool {
     cfg: Arc<PoolConfig>,                     // 保留 config (transport/password/quic_sni 等, 供 Model X)
     shutdown: Arc<AtomicBool>,                // 停机标志位 (Drop / 关闭时优雅停止后台协程)
     net_shutdown_notify: Arc<Notify>,         // 专用网络变更 watcher 停机通知 (不与 notify 混用)
-    pub last_active: AtomicU64,               // 上次活动时刻 (毫秒, 进程内相对 EPOCH)
+    pub last_active: Arc<AtomicU64>,          // 上次活动时刻 (毫秒, 进程内相对 EPOCH); Arc 共享给 builder 协程做空闲停建判断
     // Model X: transport=quic 时的共享 QUIC mux。connect() 直接在其上开精简流 (绕过 fake-TLS Tunnel)。
     #[cfg(feature = "quic")]
     quic_mux: Option<Arc<crate::proxy::quic::QuicMux>>,
@@ -815,6 +923,8 @@ impl WarmPool {
     /// 触发立即探测并打印日志。
     pub fn mark_active_at(&self, now: u64) {
         let old = self.last_active.swap(now, Ordering::Relaxed);
+        // P1-08: 真实流量唤醒 —— builder 可能正挂在空闲停建的等待上, 立即叫醒恢复补货。
+        self.demand_notify.notify_one();
         if idle_elapsed(old, now) {
             debug!("WarmPool: 从空闲恢复活动, 触发立即探测");
             self.trigger_probe();
@@ -827,7 +937,7 @@ impl WarmPool {
 
     /// 是否空闲 (距上次活动 ≥ GROUP_IDLE_PAUSE)。
     pub fn is_idle(&self) -> bool {
-        idle_elapsed(self.last_active.load(Ordering::Relaxed), now_ms())
+        idle_at(self.last_active.load(Ordering::Relaxed))
     }
 
     /// 获取补测通知器的 Arc 克隆。
@@ -900,7 +1010,7 @@ impl WarmPool {
             cfg: cfg.clone(),
             shutdown: shutdown.clone(),
             net_shutdown_notify: net_shutdown_notify.clone(),
-            last_active: AtomicU64::new(now_ms()),
+            last_active: Arc::new(AtomicU64::new(now_ms())),
             #[cfg(feature = "quic")]
             quic_mux: quic_mux.clone(),
         };
@@ -1066,6 +1176,8 @@ impl WarmPool {
         let shutdown_builder = shutdown.clone();
         let demand_builder = demand_notify.clone();
         let builder_shutdown_builder = builder_shutdown_notify.clone();
+        // P1-08: builder 共享 last_active, 空闲期停建 (见循环内 idle 闸口)。
+        let last_active_builder = pool.last_active.clone();
         let task_done_notify = Arc::new(Notify::new());
         let task_done_builder = task_done_notify.clone();
         #[cfg(test)]
@@ -1153,6 +1265,19 @@ impl WarmPool {
                             }
                         }
                     }
+                }
+
+                // P1-08: 空闲期停建闸口 —— 距上次真实流量 ≥ GROUP_IDLE_PAUSE 时不再补货,
+                // 避免 7×24 空转建连 (带宽/指纹浪费 + max_age 到期无意义 churn)。停建期间
+                // 已入队隧道仍可正常取用; 流量到来经 get() → mark_active() → demand_notify
+                // 立即唤醒本协程恢复建连。60s 兜底轮询防极端竞态下永久挂起。
+                if idle_at(last_active_builder.load(Ordering::Relaxed)) {
+                    tokio::select! {
+                        _ = builder_shutdown_builder.notified() => { break; }
+                        _ = demand_builder.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
+                    continue;
                 }
 
                 in_flight_clone.fetch_add(1, Ordering::Relaxed);
@@ -1269,7 +1394,8 @@ impl WarmPool {
         //    均直接返回错误放弃该连接。杜绝迟到的 TIME_SYNC 帧污染上层数据、认证失败连接
         //    (被转伪装站) 误入连接池等问题。
         // proto_ver 0x02 = 服务端开了 cipher agility, 需在下方协商。
-        let server_agility = match recv_exact_control_frame(&mut crypto_reader, 10, Duration::from_secs(3)).await {
+        let time_sync_timeout = control_frame_timeout();
+        let server_agility = match recv_exact_control_frame(&mut crypto_reader, 10, time_sync_timeout).await {
             Ok(data) => process_time_sync_frame_for(&data, Some(&cfg_server_key(cfg)))?,
             Err(RecvControlError::Reader(e)) => {
                 // 解密失败 = 服务端很可能拒了本次认证、把连接转发到了伪装站, 我们却在用
@@ -1289,8 +1415,9 @@ impl WarmPool {
                 anyhow::bail!("TIME_SYNC 接收/解密失败: {:?}", e);
             }
             Err(RecvControlError::Timeout) => {
-                tracing::warn!("TIME_SYNC: 等待服务端时间帧超时 (3s), 放弃建连 (fail-closed)");
-                anyhow::bail!("TIME_SYNC 等待超时 (3s)");
+                let secs = time_sync_timeout.as_secs_f32();
+                tracing::warn!("TIME_SYNC: 等待服务端时间帧超时 ({secs:.1}s), 放弃建连 (fail-closed)");
+                anyhow::bail!("TIME_SYNC 等待超时 ({secs:.1}s)");
             }
             Err(RecvControlError::Format(m)) => {
                 tracing::warn!("TIME_SYNC: 帧格式异常: {m}");
@@ -1306,15 +1433,17 @@ impl WarmPool {
             let nego = crate::crypto::cipher::build_cipher_nego(crate::crypto::cipher::local_supports_aes());
             crypto_writer.send_data(&nego).await
                 .map_err(|e| anyhow::anyhow!("cipher agility: 发送 CIPHER_NEGO 失败: {e}"))?;
-            let ack = match recv_exact_control_frame(&mut crypto_reader, 2, Duration::from_secs(3)).await {
+            let cipher_ack_timeout = control_frame_timeout();
+            let ack = match recv_exact_control_frame(&mut crypto_reader, 2, cipher_ack_timeout).await {
                 Ok(ack) => ack,
                 Err(RecvControlError::Reader(e)) => {
                     tracing::warn!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
                     anyhow::bail!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
                 }
                 Err(RecvControlError::Timeout) => {
-                    tracing::warn!("cipher agility: 等待 CIPHER_ACK 超时 (3s)");
-                    anyhow::bail!("cipher agility: 等待 CIPHER_ACK 超时 (3s)");
+                    let secs = cipher_ack_timeout.as_secs_f32();
+                    tracing::warn!("cipher agility: 等待 CIPHER_ACK 超时 ({secs:.1}s)");
+                    anyhow::bail!("cipher agility: 等待 CIPHER_ACK 超时 ({secs:.1}s)");
                 }
                 Err(RecvControlError::Format(m)) => {
                     tracing::warn!("cipher agility: CIPHER_ACK 格式异常: {m}");
@@ -1323,8 +1452,14 @@ impl WarmPool {
             };
             if let Some(final_cipher) = crate::crypto::cipher::parse_cipher_ack(&ack) {
                 if final_cipher != crypto_writer.cipher() {
-                    crypto_writer.rekey(final_cipher);
-                    crypto_reader.rekey(final_cipher);
+                    // 审计 P2: rekey fail-closed (二次调用/已清零会报错), 出错即中止建连,
+                    // 不得带着不同步的密钥入池。
+                    crypto_writer
+                        .rekey(final_cipher)
+                        .map_err(|e| anyhow::anyhow!("cipher agility: writer rekey 失败: {e}"))?;
+                    crypto_reader
+                        .rekey(final_cipher)
+                        .map_err(|e| anyhow::anyhow!("cipher agility: reader rekey 失败: {e}"))?;
                 }
                 tracing::debug!("cipher agility 协商为 {:?}", final_cipher);
             } else {
@@ -1352,7 +1487,8 @@ impl WarmPool {
     ) -> Result<(CryptoReader<TunnelRead>, CryptoWriter<TunnelWrite>)> {
         let addr = crate::net_util::join_host_port(&cfg.server_host, cfg.server_port);
         // 8s 超时: 黑洞路由 (丢 SYN 不回 RST) 下 connect 会挂到内核 tcp_syn_retries (~127s)。
-        let stream = timeout(Duration::from_secs(8), TcpStream::connect(&addr))
+        // P1-08: 改经 connect_smart (IP 直连; 域名缓存解析 + IPv4 优先 + 每尝试 3s 超时), 总预算仍 8s。
+        let stream = timeout(Duration::from_secs(8), crate::proxy::resolver::connect_smart(&addr))
             .await
             .map_err(|_| anyhow::anyhow!("connect to {} timed out (8s, 黑洞路由?)", addr))??;
 
@@ -1428,49 +1564,21 @@ impl WarmPool {
 
 
     /// 伪装 TLS 握手 (发带 token 的 ClientHello / 读 server flight / 发假 Finished tail)。
-    /// 返回 client_random 与 server_random (会话密钥派生的 64B salt) + 可选 ecdh (PFS 开时)。
-    /// 对任意字节流生效 (物理 TCP / underlying 流)。
+    /// 委托模块级共享原语 [`perform_fake_tls_handshake`] (暖池与节点探测共用, 消除复制漂移)。
     async fn do_fake_tls<Rd, Wr>(rh: &mut Rd, wh: &mut Wr, cfg: &PoolConfig) -> Result<ClientHandshake>
     where
         Rd: tokio::io::AsyncRead + Unpin,
         Wr: tokio::io::AsyncWrite + Unpin,
     {
-        // 先确定 ClientHello.random (PFS 时是临时公钥), 再用它作 bind 生成 token。
-        let (ephemeral, client_random) = if cfg.pfs {
-            let e = crate::crypto::pfs::Ephemeral::generate()?;
-            let pk = e.public;
-            (Some(e), pk)
-        } else {
-            let mut r = [0u8; 32];
-            rand::fill(&mut r);
-            (None, r)
-        };
-        let token = crate::crypto::hello_auth::make_session_token_for(
+        perform_fake_tls_handshake(
+            rh,
+            wh,
             &cfg.password,
-            &client_random,
-            Some(&cfg_server_key(cfg)),
-        );
-        let hello_bytes = crate::crypto::tls_raw::build_client_hello_with_random(
             &cfg.camouflage_host,
-            &token,
-            &client_random,
-        );
-        wh.write_all(&hello_bytes).await?;
-        wh.flush().await?;
-        let handshake = read_server_handshake(rh).await?;
-        if handshake.server_random == [0u8; 32] {
-            anyhow::bail!("未能从服务端 ServerHello 捕获到 server_random (全 0), 握手失败断开 (fail-closed)");
-        }
-        let tail_bytes = crate::crypto::tls_raw::build_fake_client_tail(handshake.cipher_suite);
-        wh.write_all(&tail_bytes).await?;
-        wh.flush().await?;
-        let server_random = handshake.server_random;
-        // PFS: 与服务端临时公钥 (= server_random) 做 ECDH 得共享秘密。
-        let ecdh = match ephemeral {
-            Some(e) => Some(e.agree(&server_random)?),
-            None => None,
-        };
-        Ok(ClientHandshake { client_random, server_random, ecdh })
+            Some(&cfg_server_key(cfg)),
+            cfg.pfs,
+        )
+        .await
     }
 
     /// O(1) 复杂度提取连接.
@@ -1489,6 +1597,8 @@ impl WarmPool {
             anyhow::bail!("WarmPool has been shut down");
         }
         self.metrics.total_gets.fetch_add(1, Ordering::Relaxed);
+        // P1-08: 取连接即真实流量 —— 标活跃并唤醒可能空闲停建中的 builder, 立即恢复补货。
+        self.mark_active();
         let wait_start = Instant::now();
 
         let result = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1630,9 +1740,14 @@ pub(crate) enum RecvControlError {
     Format(String),
 }
 
+/// P1-08: 连续空内容记录 (padding 整形) 上限 —— 超过即视为协议违反/滥用, fail-closed。
+/// 正常整形不会连续出现十几条空记录; 无此闸时空记录洪流可在 deadline 内无限空转。
+const MAX_EMPTY_PADDING_RECORDS: usize = 16;
+
 /// 在共享 deadline 内收满 `expected_len` 字节的控制帧: `tls_padding` 开启时一帧可能被拆成
 /// 多条 TLS 记录 (甚至前导 target=1 的空内容记录), 须跳过空记录、逐条累积到满为止。
 /// 累积后仍不等于 expected_len (超长帧) → 协议格式错误 (fail-closed, 不解析)。
+/// 连续空记录超过 [`MAX_EMPTY_PADDING_RECORDS`] 条同样按格式错误 fail-closed (P1-08)。
 /// 超时 / reader 错误 / 格式错误分开返回, 调用方据此保留各自诊断文案。
 async fn recv_exact_control_frame<R: AsyncReadExt + Unpin>(
     reader: &mut CryptoReader<R>,
@@ -1641,10 +1756,24 @@ async fn recv_exact_control_frame<R: AsyncReadExt + Unpin>(
 ) -> Result<Vec<u8>, RecvControlError> {
     let deadline = Instant::now() + total_timeout;
     let mut buf = Vec::new();
+    let mut empty_streak = 0usize;
     while buf.len() < expected_len {
         match tokio::time::timeout_at(deadline, reader.recv_data()).await {
-            Ok(Ok(v)) if v.is_empty() => continue, // 空内容记录 (padding 整形), 跳过
-            Ok(Ok(v)) => buf.extend_from_slice(&v),
+            Ok(Ok(v)) if v.is_empty() => {
+                // 空内容记录 (padding 整形), 跳过; 连续条数设上限防滥用。
+                empty_streak += 1;
+                if empty_streak > MAX_EMPTY_PADDING_RECORDS {
+                    return Err(RecvControlError::Format(format!(
+                        "too many consecutive empty padding records (> {})",
+                        MAX_EMPTY_PADDING_RECORDS
+                    )));
+                }
+                continue;
+            }
+            Ok(Ok(v)) => {
+                empty_streak = 0;
+                buf.extend_from_slice(&v);
+            }
             Ok(Err(e)) => return Err(RecvControlError::Reader(e)),
             Err(_) => return Err(RecvControlError::Timeout),
         }
@@ -1791,6 +1920,36 @@ mod pool_handshake_tests {
         let hs = res.unwrap();
         assert_eq!(hs.server_random, expected_random);
         assert_eq!(hs.cipher_suite, 0x1302);
+    }
+
+    /// P1-08: 单条记录长度超过上限 (16384+256) → 在分配前报错 fail-closed。
+    #[tokio::test]
+    async fn read_server_handshake_rejects_oversized_record() {
+        // 5B 头: ct=0x16, ver=0x03 0x03, len=16384+256+1 (> 上限)。
+        let mut flight = vec![0x16u8, 0x03, 0x03];
+        flight.extend_from_slice(&((16384 + 256 + 1) as u16).to_be_bytes());
+        let mut cursor = Cursor::new(flight);
+        let err = read_server_handshake(&mut cursor).await.unwrap_err();
+        assert!(
+            err.to_string().contains("record too large"),
+            "超长记录必须报长度超限错误, 实际: {err}"
+        );
+    }
+
+    /// P1-08: 记录数超过上限 (32) → 报错, 不得无限读下去。
+    #[tokio::test]
+    async fn read_server_handshake_rejects_excessive_record_count() {
+        // 33 条 CCS 记录 (> 上限 32): 第 33 条触发计数错误。
+        let mut flight = Vec::new();
+        for _ in 0..=32 {
+            flight.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        }
+        let mut cursor = Cursor::new(flight);
+        let err = read_server_handshake(&mut cursor).await.unwrap_err();
+        assert!(
+            err.to_string().contains("too many handshake records"),
+            "记录数超限必须报错, 实际: {err}"
+        );
     }
 }
 
@@ -2130,6 +2289,68 @@ mod backoff_tests {
         // 验证无需等待 30s, shutdown 能够立即使后台协程退出
         tokio::task::yield_now().await;
         assert!(shutdown_start.elapsed() < Duration::from_secs(1), "Drop 应立刻唤醒退避中的 builder 退出");
+    }
+
+    /// P1-08: 空闲期 (距上次真实流量 ≥ GROUP_IDLE_PAUSE) builder 应停建,
+    /// 流量唤醒 (mark_active → demand_notify) 后立即恢复建连。
+    #[tokio::test]
+    async fn test_builder_pauses_when_idle_and_resumes_on_demand() {
+        tokio::time::pause();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+        let connect_fn: TestConnectFn = Arc::new(move |_cfg, _bs| {
+            attempts_clone.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err(anyhow::anyhow!("simulated failure")) })
+        });
+
+        let pool = Arc::new(WarmPool::new_with_connect_fn(
+            test_pool_config(),
+            test_brutal_state(),
+            connect_fn,
+        ));
+
+        // 池创建即非空闲: builder 应发起第 1 次建连尝试。
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+        assert!(attempts.load(Ordering::Relaxed) >= 1, "启动时 (非空闲) 应发起第 1 次建连尝试");
+
+        // 推进虚拟时间 1800s+1ms → now_ms() 距池创建 ≥ GROUP_IDLE_PAUSE → 进入空闲。
+        // 注: now_ms() 基于 tokio::time::Instant, pause() 下走虚拟时钟。空闲前已过闸口、
+        // 正在 SYN 错峰 sleep 中的那轮会再漏出一条建连, 多 yield 几轮让它跑完停建后再读数。
+        tokio::time::advance(Duration::from_millis(GROUP_IDLE_PAUSE.as_millis() as u64 + 1)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let first = attempts.load(Ordering::Relaxed);
+
+        // 空闲期: 再推进 50s (远小于停建兜底的 60s), builder 应停建。
+        for _ in 0..10 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            first,
+            "空闲期 builder 应停止建连 (不再 7×24 空转)"
+        );
+
+        // 模拟真实流量: mark_active (get() 内部同动作) → demand 唤醒 → 恢复建连。
+        pool.mark_active();
+        // 先 yield 让 builder 从停建中醒来、进入失败退避等待 (注册 sleep), 再推进虚拟时间
+        // 跨过退避时长 (≤2.4s) 与失败后 2s 最小安全间隔 —— 顺序反了的话 sleep 会在
+        // advance 之后才注册, 永远等不到到期。
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(2500)).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            first + 1,
+            "流量唤醒后 builder 应立即恢复建连"
+        );
     }
 
     #[test]
@@ -2586,5 +2807,71 @@ mod control_frame_tests {
             .await
             .unwrap_err();
         assert!(matches!(err, RecvControlError::Timeout), "必须报 Timeout 错误, 实际: {err:?}");
+    }
+
+    /// P1-08: 连续空 padding 记录超过上限 (16) → Format 错误 fail-closed。
+    #[tokio::test]
+    async fn too_many_consecutive_empty_records_rejected() {
+        let master = [34u8; 32];
+        let (a, b) = duplex(64 * 1024);
+        // 17 条 (1,1) → 17 条连续空记录 (> 上限 16), 之后才是数据记录。
+        let mut writer = padded_writer(a, &master, vec![(1, 1); 17]);
+        let mut reader = CryptoReader::new(b, &master, false);
+
+        let mut frame = [0u8; 10];
+        frame[0] = 0x01; // type = TIME_SYNC
+        frame[1] = crate::crypto::cipher::PROTO_VER_LEGACY;
+        frame[2..10].copy_from_slice(&1_700_000_000u64.to_be_bytes());
+        writer.send_data(&frame).await.unwrap();
+
+        let err = recv_exact_control_frame(&mut reader, 10, Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RecvControlError::Format(_)),
+            ">16 条连续空记录必须报 Format 错误, 实际: {err:?}"
+        );
+    }
+
+    /// 边界: 恰好 16 条连续空记录 (上限内) + 数据记录 → 应正常重组成功。
+    #[tokio::test]
+    async fn exactly_16_consecutive_empty_records_ok() {
+        let master = [35u8; 32];
+        let (a, b) = duplex(64 * 1024);
+        let mut writer = padded_writer(a, &master, vec![(1, 1); 16]);
+        let mut reader = CryptoReader::new(b, &master, false);
+
+        let mut frame = [0u8; 10];
+        frame[0] = 0x01; // type = TIME_SYNC
+        frame[1] = crate::crypto::cipher::PROTO_VER_LEGACY;
+        frame[2..10].copy_from_slice(&1_700_000_000u64.to_be_bytes());
+        writer.send_data(&frame).await.unwrap();
+
+        let got = recv_exact_control_frame(&mut reader, 10, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(got, frame);
+    }
+
+    #[test]
+    fn control_frame_timeout_jitter_within_8_to_12s_and_covers_server_tail() {
+        let min = Duration::from_millis(CONTROL_FRAME_TIMEOUT_MIN_MS);
+        let max = Duration::from_millis(CONTROL_FRAME_TIMEOUT_MIN_MS + CONTROL_FRAME_TIMEOUT_JITTER_MS);
+        assert_eq!(CONTROL_FRAME_TIMEOUT_BASE, Duration::from_secs(10));
+        assert_eq!(min, Duration::from_secs(8));
+        assert_eq!(max, Duration::from_secs(12));
+        // 关键不变量: 客户端等待 TIME_SYNC 的下界不得短于服务端认证后等 fake tail 的预算,
+        // 杜绝旧版 (客户端 3s < 服务端 5s) 在弱网下客户端先放弃的倒挂。
+        assert!(
+            min >= crate::proxy::mirage_server::FAKE_CLIENT_TAIL_TIMEOUT,
+            "client TIME_SYNC min ({min:?}) must cover server tail timeout"
+        );
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let d = control_frame_timeout();
+            assert!(d >= min && d <= max, "timeout out of range: {d:?}");
+            seen.insert(d.as_millis());
+        }
+        assert!(seen.len() > 1, "control_frame_timeout should jitter across connections");
     }
 }

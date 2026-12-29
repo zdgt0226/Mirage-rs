@@ -1,0 +1,8 @@
+# eBPF BPF 字节码指令数基线 (name=insns)
+# 生成/更新: scripts/check-ebpf-insns.sh --update
+# 更新流程: 确认指令数变化为预期 (审查 ebpf-src/ 改动) 后重写本文件并提交。
+cgroup_connect=64
+dns_xdp=1371
+sockmap=92
+tc_divert=429
+transparent=32

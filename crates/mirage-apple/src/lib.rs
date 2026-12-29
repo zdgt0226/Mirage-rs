@@ -1172,12 +1172,18 @@ mod tests {
             ],
         );
         assert_eq!(plan.tun_routes.len(), 2);
-        assert_eq!(plan.tun_routes[0].destination, "0.0.0.0/1");
-        assert_eq!(plan.tun_routes[1].destination, "128.0.0.0/1");
+        assert_eq!(plan.tun_routes[0].destination.to_string(), "0.0.0.0/1");
+        assert_eq!(plan.tun_routes[1].destination.to_string(), "128.0.0.0/1");
         assert_eq!(plan.bypass_routes.len(), 2);
-        assert_eq!(plan.bypass_routes[0].destination, "203.0.113.42/32");
-        assert_eq!(plan.bypass_routes[0].via, "192.168.1.1");
-        assert_eq!(plan.bypass_routes[1].destination, "198.51.100.0/24");
+        assert_eq!(
+            plan.bypass_routes[0].destination.to_string(),
+            "203.0.113.42/32"
+        );
+        assert_eq!(plan.bypass_routes[0].gateway.to_string(), "192.168.1.1");
+        assert_eq!(
+            plan.bypass_routes[1].destination.to_string(),
+            "198.51.100.0/24"
+        );
 
         // Constant-time helper token check & JSON request parse
         assert!(validate_helper_token(

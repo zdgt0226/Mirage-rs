@@ -164,6 +164,55 @@ pub(crate) fn rebinding_host_ok(host_header: &str, listen_ip: Option<std::net::I
     raw.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok()
 }
 
+/// 计算有效客户端 IP (P1-03, 防 X-Forwarded-For 伪造):
+/// - 直连源 IP **不在** trusted_proxies 内 → 直接返回直连源 IP, XFF 一律不采信
+///   (XFF 可被客户端任意伪造, 采信它等于让攻击者伪造“客户端 IP”绕过 per-IP 认证锁定)。
+/// - 在 trusted_proxies 内 (请求确实经反向代理到达) → 解析 X-Forwarded-For, **从右向左**
+///   (离服务端最近的第一跳开始) 取第一个不受信任的 IP —— 即原始客户端。最左边的条目是
+///   客户端自己写进来的, 绝不能直接用。
+///
+/// 无 XFF / 全部条目可信 / 无合法条目 → 回退直连源 IP。
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+pub(crate) fn effective_client_ip(
+    peer: std::net::IpAddr,
+    trusted_proxies: &[ipnet::IpNet],
+    headers: &HeaderMap,
+) -> std::net::IpAddr {
+    let peer = normalize_ip(peer);
+    if !trusted_proxies.iter().any(|net| net.contains(&peer)) {
+        return peer;
+    }
+    let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return peer;
+    };
+    for part in xff.split(',').rev() {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Ok(ip) = part.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        let ip = normalize_ip(ip);
+        if !trusted_proxies.iter().any(|net| net.contains(&ip)) {
+            return ip;
+        }
+    }
+    peer
+}
+
 /// 鉴权 + CSRF + DNS Rebinding 防护中间件。
 /// - **DNS Rebinding**: 未配 gui.token 时校验 Host header (见 `rebinding_host_ok`), 否则 403 (包括 GET)。
 ///   不校验的话, 恶意网页让 evil.tld 解析到网关地址后 Host 与 Origin 都是 evil.tld, same_origin 被直接
@@ -201,7 +250,9 @@ async fn auth_mw(
     let auth_src: Option<TokenSrc> = match app.gui_token.as_ref() {
         None => None, // 未启用鉴权 (无 token = 无暴力面, 不限流)
         Some(expected) => {
-            let ip = peer.ip();
+            // 有效客户端 IP: 仅直连源为可信反代时才采信 XFF, 且从右向左取最右非可信 IP
+            // (最左侧可被客户端伪造, 见 effective_client_ip)。限流按此 IP 聚合。
+            let ip = effective_client_ip(peer.ip(), &app.trusted_proxies, req.headers());
             let now = std::time::Instant::now();
             // 先看该 IP 是否已因反复失败被锁定 → 429, 挡在 token 比较之前 (省 CPU + 明确信号)。
             if app
@@ -258,11 +309,22 @@ async fn auth_mw(
     next.run(req).await
 }
 
-/// 请求是否经 HTTPS 到达: URI scheme 为 https, 或反向代理 (nginx 等) 终止 TLS 后透传
-/// `X-Forwarded-Proto: https` (取逗号分隔列表的**第一个** token, 去首尾空白, 大小写不敏感)。
-fn request_is_https(uri: &Uri, headers: &HeaderMap) -> bool {
+/// 请求是否经 HTTPS 到达: URI scheme 为 https, 或 (仅当直连源 IP 在 trusted_proxies 内)
+/// 反向代理终止 TLS 后透传 `X-Forwarded-Proto: https` (取逗号分隔列表的第一个 token,
+/// 去首尾空白, 大小写不敏感)。XFP 可被客户端伪造, 不经可信代理到达时一律不采信 ——
+/// 否则攻击者可伪造 XFP 让认证 cookie 带上 Secure 标志 (HTTP 下浏览器拒收 → 登不上)。
+fn request_is_https(
+    uri: &Uri,
+    headers: &HeaderMap,
+    peer: std::net::IpAddr,
+    trusted_proxies: &[ipnet::IpNet],
+) -> bool {
     if uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("https")) {
         return true;
+    }
+    let peer = normalize_ip(peer);
+    if !trusted_proxies.iter().any(|net| net.contains(&peer)) {
+        return false;
     }
     headers
         .get("x-forwarded-proto")
@@ -284,8 +346,11 @@ fn build_auth_cookie(token: &str, is_https: bool) -> String {
 
 /// 根路由: 服务 SPA。若带合法 ?token= 则顺手种 HttpOnly cookie, 之后 SPA 的 fetch 自动带,
 /// 无需改前端。(能走到这里说明 auth_mw 已放行, 即 token 合法或未启用鉴权。)
+/// 种 cookie 的响应用 **303 See Other + Location: /** 把浏览器重定向回 `/`: cookie 在 303
+/// 响应上生效, 重定向后 URL 栏/历史记录不再含 ?token= (token 不进 Referer/历史/日志)。
 async fn serve_root(
     State(app): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
@@ -295,14 +360,51 @@ async fn serve_root(
             if let Some(t) = kv.strip_prefix("token=") {
                 if ct_eq(t.as_bytes(), expected.as_bytes()) {
                     // SameSite=Strict + HttpOnly: 防 CSRF 自动带 cookie 到跨站 + 防 JS 读取。
-                    // Secure 按请求是否 HTTPS 条件追加 (见 build_auth_cookie)。
-                    let cookie = build_auth_cookie(t, request_is_https(&uri, &headers));
-                    return ([(header::SET_COOKIE, cookie)], html).into_response();
+                    // Secure 按请求是否 HTTPS 条件追加 (见 build_auth_cookie); XFP 仅在直连源
+                    // 为可信反代时才采信 (见 request_is_https)。
+                    let cookie = build_auth_cookie(
+                        t,
+                        request_is_https(&uri, &headers, peer.ip(), &app.trusted_proxies),
+                    );
+                    if let Ok(cookie_val) = axum::http::HeaderValue::from_str(&cookie) {
+                        let mut res = StatusCode::SEE_OTHER.into_response();
+                        let h = res.headers_mut();
+                        h.insert(header::SET_COOKIE, cookie_val);
+                        h.insert(header::LOCATION, axum::http::HeaderValue::from_static("/"));
+                        return res;
+                    }
+                    // cookie 值含非法 header 字符 (病态 token) → 不重定向, 按普通 SPA 响应处理。
                 }
             }
         }
     }
     html.into_response()
+}
+
+/// 给所有 API/GUI 响应注入安全 header (P1-03):
+/// - `Referrer-Policy: no-referrer`: 不把完整 URL (可能含敏感参数) 经 Referer 泄给第三方。
+/// - `X-Frame-Options: DENY`: 禁 iframe 嵌套, 防点击劫持/UI 重绘。
+/// - `X-Content-Type-Options: nosniff`: 禁浏览器 MIME 嗅探。
+fn with_security_headers(mut res: Response) -> Response {
+    use axum::http::HeaderValue;
+    let h = res.headers_mut();
+    h.insert(
+        axum::http::HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        axum::http::HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        axum::http::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    res
+}
+
+async fn security_headers_mw(req: Request, next: Next) -> Response {
+    with_security_headers(next.run(req).await)
 }
 
 /// 标准错误响应 (契约 §03): `{status:"error", code, message, issues}` + 正确 HTTP 状态码。
@@ -420,6 +522,22 @@ fn build_cors(origins: &[String]) -> tower_http::cors::CorsLayer {
     }
 }
 
+/// 装配完整路由栈 (从 start_server 抽出, 保持 start_server 精简)。
+/// 层次 (由外到内): security_headers_mw → CorsLayer → 路由 (auth_mw 为 route_layer,
+/// 只对已匹配路由生效, 不含 404)。安全响应 header 在最外层, 覆盖所有响应 (含 404/
+/// CORS 预检/auth 早退)。返回 Router<()> (状态已 with_state 固化)。
+fn build_router(app_state: AppState, cors_origins: &[String]) -> Router {
+    Router::new()
+        .nest("/api", api_routes())
+        .nest("/api/v1", api_routes())
+        .route("/", get(serve_root))
+        .route_layer(middleware::from_fn_with_state(app_state.clone(), auth_mw))
+        .layer(build_cors(cors_origins))
+        .layer(middleware::from_fn(security_headers_mw))
+        .with_state(app_state)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn start_server(
     listen_addr: &str,
     state: Arc<ArcSwap<CoreState>>,
@@ -429,6 +547,7 @@ pub async fn start_server(
     token: Option<String>,
     is_server: bool,
     cors_origins: Vec<String>,
+    trusted_proxies: Vec<ipnet::IpNet>,
 ) {
     // 1. 初始化历史数据结构，窗口大小设定为 120 (即记录过去 120 秒 / 2分钟 的数据)
     // 预先填充 0 以避免前端在数据不足时渲染异常
@@ -459,21 +578,16 @@ pub async fn start_server(
         rate_limiter: Arc::new(std::sync::Mutex::new(ratelimit::RateLimiter::new())),
         is_server,
         gui_listen_ip,
+        trusted_proxies,
     };
 
     // 2. 启动 1Hz 采样后台 task
     sampler::spawn(app_state.clone());
 
-    // 3. 装配 axum 路由 + 鉴权中间件 (route_layer: 只对已匹配路由跑, 不含 404)。
-    // 路由挂在 /api 与 /api/v1 两个前缀 (裸 /api 保内置 WebUI 向后兼容; /api/v1 给独立前端冻契约)。
-    // CorsLayer 在最外层: 预检 OPTIONS 由它直接应答 (在 auth 之前), 跨源实际请求过它再进 auth。
-    let app = Router::new()
-        .nest("/api", api_routes())
-        .nest("/api/v1", api_routes())
-        .route("/", get(serve_root))
-        .route_layer(middleware::from_fn_with_state(app_state.clone(), auth_mw))
-        .layer(build_cors(&cors_origins))
-        .with_state(app_state);
+    // 3. 装配 axum 路由 + 鉴权中间件 (见 build_router: auth 为 route_layer 只对已匹配路由跑,
+    // 不含 404; 路由挂在 /api 与 /api/v1 两个前缀 —— 裸 /api 保内置 WebUI 向后兼容,
+    // /api/v1 给独立前端冻契约; CorsLayer + 安全响应 header 在更外层)。
+    let app = build_router(app_state, &cors_origins);
 
     if auth_enabled {
         tracing::info!("GUI Server listening on http://{} (API auth enabled; access in browser via /?token=XXX)", addr);
@@ -661,27 +775,219 @@ mod tests {
         // 否则 LAN http://192.0.2.10:9090 下浏览器拒收 cookie, 登录永远失败。
         let uri: Uri = "/?token=t".parse().unwrap();
         let h = HeaderMap::new();
-        assert!(!request_is_https(&uri, &h));
-        let cookie = build_auth_cookie("tok", request_is_https(&uri, &h));
+        let peer: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+        assert!(!request_is_https(&uri, &h, peer, &[]));
+        let cookie = build_auth_cookie("tok", request_is_https(&uri, &h, peer, &[]));
         assert_eq!(cookie, "mirage_token=tok; HttpOnly; SameSite=Strict; Path=/");
         assert!(!cookie.contains("Secure"), "HTTP 下 cookie 不得带 Secure");
 
         // 直连 https:// scheme → Secure。
         let uri_tls: Uri = "https://192.0.2.10:9090/?token=t".parse().unwrap();
-        assert!(request_is_https(&uri_tls, &HeaderMap::new()));
-        let cookie_tls = build_auth_cookie("tok", request_is_https(&uri_tls, &HeaderMap::new()));
+        assert!(request_is_https(&uri_tls, &HeaderMap::new(), peer, &[]));
+        let cookie_tls = build_auth_cookie("tok", request_is_https(&uri_tls, &HeaderMap::new(), peer, &[]));
         assert!(cookie_tls.ends_with("; Secure"), "HTTPS 下 cookie 必须带 Secure");
 
-        // 反代终止 TLS: X-Forwarded-Proto: https (含大小写/空白/逗号列表变体)。
+        // 反代终止 TLS: **仅当直连源在 trusted_proxies 内**才采信 X-Forwarded-Proto: https
+        // (含大小写/空白/逗号列表变体)。
+        let trusted: Vec<ipnet::IpNet> = ["203.0.113.0/24"].iter().map(|s| s.parse().unwrap()).collect();
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-proto", "https".parse().unwrap());
-        assert!(request_is_https(&uri, &h));
+        assert!(request_is_https(&uri, &h, peer, &trusted));
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-proto", " HTTPS , http".parse().unwrap());
-        assert!(request_is_https(&uri, &h), "首个 token 为 https (含空白/大小写) 应识别");
+        assert!(request_is_https(&uri, &h, peer, &trusted), "首个 token 为 https (含空白/大小写) 应识别");
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-proto", "http, https".parse().unwrap());
-        assert!(!request_is_https(&uri, &h), "首个 token 为 http → 非 https");
+        assert!(!request_is_https(&uri, &h, peer, &trusted), "首个 token 为 http → 非 https");
+
+        // 直连源不在 trusted_proxies 内 → XFP 不采信 (可被客户端伪造)。
+        let other: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(!request_is_https(&uri, &h, other, &trusted), "直连源非可信代理不应采信 XFP");
+        assert!(!request_is_https(&uri, &h, other, &[]), "trusted_proxies 为空不应采信 XFP");
+    }
+
+    #[test]
+    fn effective_client_ip_ignores_xff_from_untrusted_peer() {
+        let peer_untrusted: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        let trusted: Vec<ipnet::IpNet> = ["10.0.0.0/8"].iter().map(|s| s.parse().unwrap()).collect();
+        // 客户端伪造 XFF: 直连源不是可信代理 → 整个 header 忽略, 用直连源 IP。
+        let h = headers_with(header::HeaderName::from_static("x-forwarded-for"), "192.0.2.99, 198.51.100.254");
+        assert_eq!(effective_client_ip(peer_untrusted, &trusted, &h), peer_untrusted);
+        // 未配任何可信代理 → 同样不采信 XFF。
+        assert_eq!(effective_client_ip(peer_untrusted, &[], &h), peer_untrusted);
+        // 无 XFF → 直连源 IP。
+        assert_eq!(effective_client_ip(peer_untrusted, &trusted, &HeaderMap::new()), peer_untrusted);
+    }
+
+    #[test]
+    fn effective_client_ip_trusted_peer_takes_rightmost_untrusted() {
+        let peer: std::net::IpAddr = "10.0.0.1".parse().unwrap(); // 直连源 = 可信反代
+        let trusted: Vec<ipnet::IpNet> =
+            ["10.0.0.0/8", "192.0.2.0/24"].iter().map(|s| s.parse().unwrap()).collect();
+        let xff = |v: &str| headers_with(header::HeaderName::from_static("x-forwarded-for"), v);
+
+        // XFF = "客户端伪造, 真实客户端, 代理跳": 从右向左扫, 第一个非可信 = 198.51.100.1。
+        // 最左侧 (客户端自己写的 1.2.3.4) 绝不能直接采用。
+        assert_eq!(
+            effective_client_ip(peer, &trusted, &xff("1.2.3.4, 198.51.100.1, 10.0.0.9")),
+            "198.51.100.1".parse::<std::net::IpAddr>().unwrap(),
+            "应取最右非可信 IP, 而非最左 (可伪造) 条目"
+        );
+        // 全部条目可信 → 回退直连源 IP。
+        assert_eq!(effective_client_ip(peer, &trusted, &xff("10.0.0.2, 192.0.2.1")), peer);
+        // 无 XFF → 直连源 IP。
+        assert_eq!(effective_client_ip(peer, &trusted, &HeaderMap::new()), peer);
+        // 非法条目跳过, 继续从右向左扫。
+        assert_eq!(
+            effective_client_ip(peer, &trusted, &xff("garbage, 2001:db8::9")),
+            "2001:db8::9".parse::<std::net::IpAddr>().unwrap()
+        );
+        // 最右非法、次右非可信 → 取次右。
+        assert_eq!(
+            effective_client_ip(peer, &trusted, &xff("203.0.113.5, not-an-ip")),
+            "203.0.113.5".parse::<std::net::IpAddr>().unwrap()
+        );
+    }
+
+    /// 构造最小可用 AppState (仅供 serve_root 等不碰 state 的单元测试用)。
+    fn test_app_state(token: Option<&str>, trusted: Vec<ipnet::IpNet>) -> AppState {
+        let cfg_parsed: crate::config::Config = serde_json::from_str(
+            r#"{"schema_version":1,"inbounds":[{"type":"mirage_server","tag":"srv1","listen":"127.0.0.1","port":443,"password":"pass1","users":[{"name":"alice","password":"pa"}]}],"outbounds":[{"type":"direct","tag":"direct"}],"routing":{"default_outbound":"direct","rules":[]}}"#,
+        )
+        .unwrap();
+        let router = crate::router::RouterEngine::new(
+            Vec::new(),
+            "direct".into(),
+            ".",
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        let core = Arc::new(arc_swap::ArcSwap::from_pointee(crate::config_watcher::CoreState {
+            router: Arc::new(router),
+            outbounds: Arc::new(crate::proxy::outbound::OutboundManager::new(&cfg_parsed).unwrap()),
+            advanced_dns: None,
+            auto_classify: None,
+            rate_limiter: Arc::new(crate::proxy::rate_limit::RateLimiter::from_device_profiles(&[])),
+        }));
+        AppState {
+            state: core,
+            ebpf_engine: None,
+            xdp_engine: None,
+            config_path: String::new(),
+            history: Arc::new(std::sync::RwLock::new(state::HistoryData {
+                up: std::collections::VecDeque::new(),
+                down: std::collections::VecDeque::new(),
+                bpf: std::collections::VecDeque::new(),
+            })),
+            gui_token: token.map(|t| Arc::new(t.to_string())),
+            rate_limiter: Arc::new(std::sync::Mutex::new(ratelimit::RateLimiter::new())),
+            is_server: true,
+            gui_listen_ip: None,
+            trusted_proxies: trusted,
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_root_valid_token_redirects_303_with_cookie_and_security_headers() {
+        let app = test_app_state(Some("secret-token"), Vec::new());
+        let uri: Uri = "/?token=secret-token&next=%2Fadmin".parse().unwrap();
+        // 与实际路由栈一致: 安全 header 层包在 serve_root 响应外层。
+        let resp = with_security_headers(
+            serve_root(
+                State(app),
+                axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))),
+                HeaderMap::new(),
+                uri,
+            )
+            .await,
+        );
+        // 303 See Other + Location: / → 浏览器跟随后 URL 栏/历史不再含 ?token=。
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+        let cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(cookie.contains("mirage_token=secret-token"), "应种 cookie: {cookie}");
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        assert!(!cookie.contains("Secure"), "纯 HTTP 不应带 Secure");
+        // 安全响应 header。
+        assert_eq!(
+            resp.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            resp.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_root_wrong_token_serves_spa_without_cookie() {
+        let app = test_app_state(Some("secret-token"), Vec::new());
+        let uri: Uri = "/?token=wrong".parse().unwrap();
+        let resp = serve_root(
+            State(app),
+            axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))),
+            HeaderMap::new(),
+            uri,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::SET_COOKIE).is_none(), "非法 token 不应种 cookie");
+    }
+
+    #[tokio::test]
+    async fn serve_root_cookie_secure_gated_by_trusted_proxy_xfp() {
+        // 直连源为可信反代 + X-Forwarded-Proto: https → cookie 带 Secure。
+        let trusted: Vec<ipnet::IpNet> = ["203.0.113.0/24"].iter().map(|s| s.parse().unwrap()).collect();
+        let app = test_app_state(Some("secret-token"), trusted);
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        let resp = serve_root(
+            State(app),
+            axum::extract::ConnectInfo("203.0.113.5:54321".parse().unwrap()),
+            h,
+            "/?token=secret-token".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert!(cookie.ends_with("; Secure"), "可信反代透传 XFP: https 应带 Secure: {cookie}");
+
+        // 同样请求但直连源非可信代理 → XFP 不采信 → 不带 Secure (防客户端伪造)。
+        let app2 = test_app_state(Some("secret-token"), Vec::new());
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-forwarded-proto", "https".parse().unwrap());
+        let resp2 = serve_root(
+            State(app2),
+            axum::extract::ConnectInfo("198.51.100.7:1".parse().unwrap()),
+            h2,
+            "/?token=secret-token".parse().unwrap(),
+        )
+        .await;
+        let cookie2 = resp2
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert!(!cookie2.contains("Secure"), "直连源非可信代理不应采信 XFP: {cookie2}");
     }
 
     #[test]

@@ -28,6 +28,7 @@ struct DivertCfg {
     mtu: u32,
     fakeip_net: u32,
     fakeip_mask: u32,
+    dns_hijack: u32, // 与 src/ebpf/tc_divert.rs::DivertCfg / ebpf-src/tc_divert.c 同步 (20 字节)
 }
 unsafe impl aya::Pod for DivertCfg {}
 
@@ -57,7 +58,7 @@ fn recv_origdst(
     let mut cmsg = nix::cmsg_space!(libc::sockaddr_in);
     let msg = recvmsg::<SockaddrIn>(fd, &mut iov, Some(&mut cmsg), MsgFlags::empty())?;
     let client = msg.address.ok_or(nix::errno::Errno::EINVAL)?;
-    let client = SocketAddrV4::new(Ipv4Addr::from(client.ip()), client.port());
+    let client = SocketAddrV4::new(client.ip(), client.port());
     let mut orig = None;
     for c in msg.cmsgs()? {
         if let ControlMessageOwned::Ipv4OrigDstAddr(sa) = c {

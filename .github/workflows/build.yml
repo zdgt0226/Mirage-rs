@@ -24,6 +24,12 @@ jobs:
       run: cargo build --verbose
     - name: Check with ebpf feature
       run: cargo check --features ebpf --verbose
+    # eBPF 指令数回归门禁: 与 build.rs 同参数编译 ebpf-src/ 全部程序, 反汇编计数对比
+    # scripts/ebpf-insns-baseline.txt 基线 (相对增长 + 硬上限)。防循环展开炸指令数
+    # (历史: #pragma unroll 把 dns_xdp 炸到 26,819 条)。纯静态, 无需 root, 与 netns
+    # verifier (ebpf-verify job) 解耦。
+    - name: eBPF instruction-count regression gate
+      run: bash scripts/check-ebpf-insns.sh
     # 发布门禁: clippy warning 一律硬拦 (clippy-cleanup 已清零, 刻意/组织性模式在源码里逐条
     # #[allow] 带理由)。新增 warning 会红 CI, 逼提交时处理。
     - name: Clippy

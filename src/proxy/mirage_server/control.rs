@@ -44,13 +44,28 @@ enum RecvControlErr {
 /// 在共享 deadline 内接收首条**非空**记录: `tls_padding` 开启时发端可能发出 target=1 整形的
 /// 空内容记录 (`recv_data` 返回 `Ok(空)` 不是 EOF), 须跳过继续收, 直到出现有内容的记录。
 /// 超时与 reader 错误分开返回, 由调用方保留各自的诊断/处置语义。
+///
+/// 审计 P2: 连续空记录数封顶 [`MAX_CONSECUTIVE_EMPTY_RECORDS`] —— 已认证对端不得用
+/// 空记录无限占用 60s deadline (正常整形最多前导几条空记录, 现有测试发 2 条)。
+const MAX_CONSECUTIVE_EMPTY_RECORDS: usize = 16;
+
 async fn recv_non_empty_until<R: AsyncReadExt + Unpin>(
     reader: &mut crate::crypto::aead::CryptoReader<R>,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, RecvControlErr> {
+    let mut consecutive_empty = 0usize;
     loop {
         match tokio::time::timeout_at(deadline, reader.recv_data()).await {
-            Ok(Ok(v)) if v.is_empty() => continue, // 空内容记录 (padding 整形), 跳过
+            Ok(Ok(v)) if v.is_empty() => {
+                // 空内容记录 (padding 整形), 跳过; 连续超过封顶则按协议违反处理。
+                consecutive_empty += 1;
+                if consecutive_empty > MAX_CONSECUTIVE_EMPTY_RECORDS {
+                    return Err(RecvControlErr::Reader(anyhow::anyhow!(
+                        "too many consecutive empty padding records (>{MAX_CONSECUTIVE_EMPTY_RECORDS})"
+                    )));
+                }
+                continue;
+            }
             Ok(Ok(v)) => return Ok(v),
             Ok(Err(e)) => return Err(RecvControlErr::Reader(e)),
             Err(_) => return Err(RecvControlErr::Timeout),
@@ -106,7 +121,7 @@ pub(super) async fn dispatch_authenticated(
     read_half: crate::proxy::tunnel::TunnelRead,
     write_half: crate::proxy::tunnel::TunnelWrite,
     client_ip: Option<std::net::IpAddr>,
-    password: String,
+    mut password: String,
     user: String, // 命中的用户名 (多用户统计维度); 单用户 config 恒为 "default"
     cred_revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     client_random: [u8; 32],
@@ -116,17 +131,25 @@ pub(super) async fn dispatch_authenticated(
     allow_local_targets: bool,
     inbound_tag: Option<std::sync::Arc<str>>,
 ) {
+    // 审计 P2: 早期吊销检查 —— 凭据可能在进入本函数前已被吊销 (握手后刚被删除/热重载吊销),
+    // 此时不必再建立加密会话, 直接 fail-closed。保留下方预热后的检查 (预热期间凭据仍可能被吊销)。
+    if cred_revoked.load(std::sync::atomic::Ordering::Relaxed) {
+        tracing::debug!("Mirage Server: credentials revoked before session setup, refusing");
+        return;
+    }
+
     // 3. Setup Crypto Stream。PFS 开时 (ecdh=Some) 走混入 ecdh 的 master 派生。
     // read_half/write_half 已是传输无关的 TunnelRead/Write (TCP=Tcp 变体, QUIC=Boxed);
     // client_ip 由握手层从底层连接的 peer 地址传入。
-    let (mut reader, mut writer) = match ecdh {
-        Some(ecdh) => crate::crypto::aead::create_crypto_pair_pfs(
+    let mut ecdh = ecdh;
+    let (mut reader, mut writer) = match ecdh.as_mut() {
+        Some(e) => crate::crypto::aead::create_crypto_pair_pfs(
             read_half,
             write_half,
             &password,
             &client_random,
             &server_random,
-            &ecdh,
+            e,
             false, // is_initiator = false (Server)
         ),
         None => crate::crypto::aead::create_crypto_pair(
@@ -138,6 +161,13 @@ pub(super) async fn dispatch_authenticated(
             false, // is_initiator = false (Server)
         ),
     };
+
+    // 审计 P2: password / ecdh 共享秘密仅用于上方 master 派生, 用后立即易失性清零,
+    // 不在连接存活期内保留明文密钥材料。
+    crate::crypto::aead::zeroize_string(&mut password);
+    if let Some(e) = ecdh.as_mut() {
+        crate::crypto::aead::zeroize_bytes(e);
+    }
 
     // 3.5 v0.4 协议: 通过加密 channel 主动下发服务器时间, 让客户端无需 NTP/HTTP 探测.
     //     帧格式: [0x01 type=TIME_SYNC][0x01 proto_ver][8B u64 BE server unix sec] = 10 字节
@@ -236,8 +266,15 @@ pub(super) async fn dispatch_authenticated(
                     return;
                 }
                 if final_cipher != writer.cipher() {
-                    writer.rekey(final_cipher);
-                    reader.rekey(final_cipher);
+                    // 审计 P2: rekey fail-closed (二次调用/已清零会报错), 出错记日志并断开,
+                    // 不得带着不同步的密钥继续收发。
+                    if let Err(e) = writer
+                        .rekey(final_cipher)
+                        .and_then(|()| reader.rekey(final_cipher))
+                    {
+                        tracing::error!("Mirage Server: cipher agility rekey failed: {:?}", e);
+                        return;
+                    }
                 }
                 tracing::debug!("Mirage Server: cipher agility negotiated as {:?}", final_cipher);
                 // 读 rekey 后的真首帧; 3 字节之外的残余 (守规矩客户端不会有) 视作下一帧开头。
@@ -462,6 +499,41 @@ mod tests {
             read_tcp_target_streaming(&mut reader, Vec::new(), deadline).await.unwrap();
         assert_eq!(got_target, target);
         assert_eq!(got_payload.as_deref(), Some(payload.as_slice()));
+    }
+
+    /// 审计 P2: recv_non_empty_until 对连续空填充记录 > 16 必须报错
+    /// (已认证对端不得用空记录无限占用 60s deadline)。
+    #[tokio::test]
+    async fn recv_non_empty_until_caps_consecutive_empty_records() {
+        let master = [24u8; 32];
+        let (a, b) = duplex(64 * 1024);
+        // 20 条 (1,1) 记录: 每条内容均为空; 第 21 条携带真实数据。
+        let mut writer = padded_writer(a, &master, vec![(1, 1); 20]);
+        let mut reader = CryptoReader::new(b, &master, false);
+        writer.send_data(b"real-payload").await.unwrap();
+
+        // 前 16 条空记录照常跳过, 第 17 条触发封顶错误。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let err = recv_non_empty_until(&mut reader, deadline).await.unwrap_err();
+        assert!(
+            matches!(err, RecvControlErr::Reader(_)),
+            "超过 16 条连续空记录必须报 Reader 错误, 实际: {:?}",
+            err
+        );
+    }
+
+    /// 边界: 恰好 16 条连续空记录仍须照常跳过并返回首条非空记录。
+    #[tokio::test]
+    async fn recv_non_empty_until_allows_up_to_16_empty_records() {
+        let master = [25u8; 32];
+        let (a, b) = duplex(64 * 1024);
+        let mut writer = padded_writer(a, &master, vec![(1, 1); 16]);
+        let mut reader = CryptoReader::new(b, &master, false);
+        writer.send_data(b"real-payload").await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let v = recv_non_empty_until(&mut reader, deadline).await.unwrap();
+        assert_eq!(v, b"real-payload", "16 条空记录后必须正常返回首条非空记录");
     }
 
     /// target_len == 0 或 > 512 必须立即拒绝 (防恶意客户端用超大长度迫使服务端大量读)。

@@ -19,8 +19,9 @@
 //! 不能 await), 而 UDP 收发与 `Tunn` 定时器是异步的。队列把两边解耦 —— Device 侧纯同步操作
 //! VecDeque, 异步 pump 侧负责真正的加解密与网络 IO。
 //!
-//! 队列有上限: 隧道拥塞或对端不回时无限堆积会 OOM。满了丢最老的包 —— IP 层本就尽力而为,
-//! 丢包由上层 TCP 重传兜住 (UDP 则本就允许丢)。
+//! 队列有上限: 隧道拥塞或对端不回时无限堆积会 OOM。满了丢**最新**的包 (tail-drop,
+//! 与网络设备队列的默认行为一致): 新到包的丢失能立即被上层重传兜住; 而 head-drop
+//! 在持续拥塞下永远淘汰等得最久、最接近超时的老包, 新包反而源源不断挤进来。
 
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
@@ -43,10 +44,10 @@ impl WgDevice {
         Self { rx: VecDeque::new(), tx: VecDeque::new(), mtu }
     }
 
-    /// pump 侧: 塞一个解密后的入站 IP 包给 smoltcp。队列满则丢最老的。
+    /// pump 侧: 塞一个解密后的入站 IP 包给 smoltcp。队列满则丢**最新**的包 (tail-drop)。
     pub fn push_rx(&mut self, pkt: Vec<u8>) {
         if self.rx.len() >= QUEUE_CAP {
-            self.rx.pop_front();
+            return;
         }
         self.rx.push_back(pkt);
     }
@@ -77,11 +78,10 @@ impl phy::TxToken for WgTxToken<'_> {
     {
         let mut buf = vec![0u8; len];
         let r = f(&mut buf);
-        // 与 rx 同样的上限保护: 隧道堵住时别把出站队列撑爆。
-        if self.0.len() >= QUEUE_CAP {
-            self.0.pop_front();
+        // 与 rx 同样的上限保护: 隧道堵住时别把出站队列撑爆。满则丢本包 (tail-drop)。
+        if self.0.len() < QUEUE_CAP {
+            self.0.push_back(buf);
         }
-        self.0.push_back(buf);
         r
     }
 }
@@ -144,22 +144,44 @@ mod tests {
         assert!(d.pop_tx().is_none());
     }
 
+    /// 有界队列用 tail-drop: 满了丢**最新**的包, 最老的保留。
     #[test]
-    fn queues_are_bounded_dropping_oldest() {
+    fn queues_are_bounded_dropping_newest() {
         let mut d = WgDevice::new(1420);
         // 灌满 + 溢出: 队列不能无限涨 (隧道堵住时会 OOM)
         for i in 0..(QUEUE_CAP + 10) {
             d.push_rx(vec![i as u8]);
         }
+        let mut first = None;
         let mut n = 0;
         while let Some((rxt, _)) = d.receive(Instant::from_millis(0)) {
-            let first = rxt.consume(|b| b[0]);
             if n == 0 {
-                // 丢的是最老的 10 个, 首包应是第 10 个
-                assert_eq!(first, 10, "满队列应丢最老的包");
+                first = Some(rxt.consume(|b| b[0]));
             }
             n += 1;
         }
         assert_eq!(n, QUEUE_CAP, "队列长度必须封顶在 QUEUE_CAP");
+        assert_eq!(
+            first,
+            Some(0),
+            "tail-drop 应保留最老的包 (第 0 个)、丢掉最新的 10 个"
+        );
+
+        // tx 侧同样 tail-drop: 满后新包不入队, 最老的保留
+        let mut d = WgDevice::new(1420);
+        for i in 0..(QUEUE_CAP + 10) {
+            let t = d.transmit(Instant::from_millis(0)).unwrap();
+            t.consume(1, |b| b[0] = i as u8);
+        }
+        let mut first = None;
+        let mut n = 0;
+        while let Some(p) = d.pop_tx() {
+            if n == 0 {
+                first = Some(p[0]);
+            }
+            n += 1;
+        }
+        assert_eq!(n, QUEUE_CAP, "tx 队列同样必须封顶");
+        assert_eq!(first, Some(0), "tx 队列 tail-drop 也应保留最老的包");
     }
 }

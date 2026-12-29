@@ -62,14 +62,17 @@ fn bind_client_socket(is_ipv6: bool, dst_port: u16, low_src_port: bool) -> std::
 fn make_client_endpoint(server_addr: SocketAddr, low_src_port: bool, pre_packet: bool, obfs: Option<&str>) -> Result<quinn::Endpoint> {
     let sock = bind_client_socket(server_addr.is_ipv6(), server_addr.port(), low_src_port)
         .context("QUIC: failed to bind client UDP socket")?;
-    if pre_packet {
+    // P0-04: pre_packet 严格门控在 `pre_packet && obfs.is_none()` —— obfs 开时裸 pre-packet 不混淆,
+    // 本身就是反常流量 (会被服务端 obfs socket 当无效包丢), 故 obfs 存在时一律不发。
+    if pre_packet && obfs.is_none() {
         // 随机长度 (8~64B) 随机内容, 在同一 4-tuple 上先发, 让 GFW 对该四元组的 QUIC 追踪失准。
-        // 到达我们的 QUIC 服务端会被当无效包丢弃, 无副作用。⚠️ obfs 开时这个裸包不混淆, 会被服务端
-        // obfs socket 去混淆后丢 (无副作用); 但也别在 obfs 下用 pre_packet (裸包本身反常), 二选一。
+        // 到达我们的 QUIC 服务端会被当无效包丢弃, 无副作用。
         let n = 8 + fastrand::usize(0..=56);
         let junk: Vec<u8> = (0..n).map(|_| fastrand::u8(..)).collect();
         let _ = sock.send_to(&junk, server_addr);
         tracing::debug!("QUIC: sending {}B pre-packet to {} (GFW 4-tuple desync)", n, server_addr);
+    } else if pre_packet {
+        tracing::debug!("QUIC: pre-packet suppressed (quic_obfs enabled; raw un-obfuscated packet would be anomalous)");
     }
     let runtime = quinn::default_runtime().context("QUIC: missing tokio runtime")?;
     match obfs {
@@ -116,6 +119,21 @@ impl QuicCc {
     }
 }
 
+/// RFC 9114 §6.2: HTTP/3 端点必须支持单向流 —— ALPN=h3 却通告
+/// `initial_max_streams_uni = 0` 自相矛盾 (部分实现对端会直接拒连/报错)。
+/// 取小非零值 (4): 控制面语义 (如 QUIC datagram/扩展) 够用, 同时给未认证的
+/// uni-stream 内存封顶 (P0-04)。
+const MAX_CONCURRENT_UNI_STREAMS: u32 = 4;
+
+/// 解析 `MIRAGE_QUIC_WND` (MB) 并钳制到 1..=256 (P1-10): 防离谱值打爆流控窗口
+/// (u64 溢出 / 内存放大)。缺失或非法值回落 config 默认值。
+fn wnd_mb_from_env(raw: Option<&str>, default_mb: u64) -> u64 {
+    match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(v) => v.clamp(1, 256),
+        None => default_mb.clamp(1, 256),
+    }
+}
+
 /// QUIC TransportConfig。`window_mb`/`cc` 来自 config, 环境变量 `MIRAGE_QUIC_WND` (MB) /
 /// `MIRAGE_QUIC_CC=off|erasure` 优先覆盖 (供真机 A/B 调参; 覆盖时不走定速)。
 fn transport_config(window_mb: u64, cc: QuicCc) -> Arc<quinn::TransportConfig> {
@@ -126,8 +144,8 @@ fn transport_config(window_mb: u64, cc: QuicCc) -> Arc<quinn::TransportConfig> {
     // 上游 quinn MAX_CHUNKS=1024 时大窗口在丢包/重排序线路会因乱序 gap 超限被关连接 (真机实证 4MB 仍切、
     // 2MB 稳); 本仓库已补丁到 8192 (third_party/quinn-proto), 8MB 在 20% 丢包下实验室验证不断连, 见
     // quic_cc.rs GAP_SAFE_CHUNKS + docs §5.5 / §5.9。干净长肥路径可调大 (16-64)。过大 (128+) 在并发+丢包下会过冲。
-    let wnd_mb: u64 = std::env::var("MIRAGE_QUIC_WND").ok().and_then(|v| v.parse().ok()).unwrap_or(window_mb);
-    let stream_wnd = wnd_mb.max(1) * 1024 * 1024;
+    let wnd_mb: u64 = wnd_mb_from_env(std::env::var("MIRAGE_QUIC_WND").ok().as_deref(), window_mb);
+    let stream_wnd = wnd_mb * 1024 * 1024;
     let conn_wnd = stream_wnd.saturating_mul(4);
     tc.stream_receive_window(quinn::VarInt::from_u64(stream_wnd).unwrap_or(quinn::VarInt::MAX));
     tc.receive_window(quinn::VarInt::from_u64(conn_wnd).unwrap_or(quinn::VarInt::MAX));
@@ -135,7 +153,7 @@ fn transport_config(window_mb: u64, cc: QuicCc) -> Arc<quinn::TransportConfig> {
     // mux 架构: 一个连接承载多条流 (每条=一条隧道), 服务端须允许客户端开足够多的并发双向流
     // (quinn 默认 ~100, 高并发代理不够)。这是对端向本端advertise的上限, 故 client+server 都设。
     tc.max_concurrent_bidi_streams(quinn::VarInt::from_u32(2048));
-    tc.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    tc.max_concurrent_uni_streams(quinn::VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS));
     if let Ok(idle) = std::time::Duration::from_secs(60).try_into() {
         tc.max_idle_timeout(Some(idle));
     }
@@ -205,6 +223,10 @@ struct MuxInner {
     conn: Option<quinn::Connection>,
     /// 正在进行中的单飞建连广播通道: Follower 订阅此 Receiver 共享同一次建连结果 (含失败结果)。
     dialing: Option<DialWatchRx>,
+    /// 代号 (P1-10): `reset_on_network_change` 时 +1。在途拨号持有发起时的代号,
+    /// 完成时若代号已变 (期间发生过网络重置) → 结果是陈旧的: 显式关闭陈旧连接,
+    /// 不写回 conn/endpoint/last_failure, 也不占用新代号的 dialing 槽位。
+    generation: u64,
     /// 最近一次建连失败的时间戳与错误消息 (供 DIAL_FAIL_BACKOFF 退避窗口快速失败)。
     last_failure: Option<(std::time::Instant, String)>,
     /// 当前连接的建立时刻; 连接被观察到关闭并结算后清空 (防同一连接被重复计入拒绝)。
@@ -270,13 +292,18 @@ impl MuxInner {
 struct DialLeaderGuard<'a> {
     mux: &'a QuicMux,
     tx: Option<DialWatchTx>,
+    /// 发起拨号时的代号 (P1-10): drop 时仅当代号未变才清 `dialing` 槽位 ——
+    /// 防止网络重置后旧 Leader 的迟到清理误清新代号 Leader 的槽位。
+    gen: u64,
 }
 
 impl Drop for DialLeaderGuard<'_> {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
             let mut g = self.mux.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.dialing = None;
+            if g.generation == self.gen {
+                g.dialing = None;
+            }
             drop(g);
             let _ = tx.send(Some(DialOutcome::Cancelled));
         }
@@ -285,7 +312,8 @@ impl Drop for DialLeaderGuard<'_> {
 
 enum MuxAcquireAction {
     Wait(DialWatchRx),
-    Dial(DialWatchTx),
+    /// (广播通道, 发起拨号时的代号)
+    Dial(DialWatchTx, u64),
 }
 
 impl QuicMux {
@@ -368,7 +396,7 @@ impl QuicMux {
                     }
                     let (tx, rx) = tokio::sync::watch::channel(None);
                     g.dialing = Some(rx);
-                    MuxAcquireAction::Dial(tx)
+                    MuxAcquireAction::Dial(tx, g.generation)
                 }
             };
 
@@ -385,10 +413,11 @@ impl QuicMux {
                         break; // 通道关闭，重新循环竞争新 Leader
                     }
                 },
-                MuxAcquireAction::Dial(tx) => {
+                MuxAcquireAction::Dial(tx, my_gen) => {
                     let mut leader_guard = DialLeaderGuard {
                         mux: self,
                         tx: Some(tx),
+                        gen: my_gen,
                     };
 
                     let dial_res: Result<(quinn::Endpoint, quinn::Connection)> = async {
@@ -415,6 +444,15 @@ impl QuicMux {
                     return match dial_res {
                         Ok((ep, conn)) => {
                             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.generation != my_gen {
+                                // P1-10: 拨号在途时发生过网络重置 —— 本连接/endpoint 已陈旧。
+                                // 显式关闭陈旧连接 (只 drop 句柄不保证发出 close 帧, 会在服务端
+                                // 占到闲置超时), 不写回任何缓存状态, 并通知旧 Follower 重新选 Leader。
+                                drop(g);
+                                conn.close(quinn::VarInt::from_u32(0), b"superseded");
+                                let _ = tx.send(Some(DialOutcome::Cancelled));
+                                return Err(anyhow::anyhow!("QUIC: dial superseded by network change, please retry"));
+                            }
                             g.endpoint = Some(ep);
                             g.conn = Some(conn.clone());
                             g.conn_since = Some(std::time::Instant::now());
@@ -442,8 +480,15 @@ impl QuicMux {
                             Ok((conn, false))
                         }
                         Err(e) => {
-                            let msg = format!("{e:#}");
                             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.generation != my_gen {
+                                // P1-10: 拨号在途时发生过网络重置, 失败结果已陈旧 ——
+                                // 不写回 last_failure (否则新接口上的首次拨号被旧错误退避误伤)。
+                                drop(g);
+                                let _ = tx.send(Some(DialOutcome::Cancelled));
+                                return Err(e);
+                            }
+                            let msg = format!("{e:#}");
                             g.last_failure = Some((std::time::Instant::now(), msg.clone()));
                             g.dialing = None;
                             drop(g);
@@ -510,6 +555,10 @@ impl QuicMux {
         g.last_failure = None;
         g.reject_streak = 0;
         g.reject_until = None;
+        // P1-10: 代号 +1 使所有在途拨号的结果失效 (完成时显式关闭陈旧连接、不写回状态);
+        // 清空 dialing 槽位让下一次 open_stream 在新接口上立即重新选 Leader 建连。
+        g.generation = g.generation.wrapping_add(1);
+        g.dialing = None;
     }
 
     /// 连续被服务端拒绝的次数 (供测试与状态断言)。
@@ -556,91 +605,186 @@ pub fn spki_pin(spki_der: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
-/// 以 0600 权限原子写入私钥 (.tmp + rename)。
+/// 生成与目标私钥文件同目录的唯一随机 `.tmp` 路径 (P1-10):
+/// 固定名 tmp 会被预测/预占 (符号链接攻击、并发互踩), 随机后缀 + O_EXCL 彻底封死。
+fn key_tmp_path(key_path: &std::path::Path, nonce: u64) -> std::path::PathBuf {
+    let name = key_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("quic_key"));
+    let mut tmp_name = name;
+    tmp_name.push(format!(".{nonce:016x}.tmp"));
+    key_path.with_file_name(tmp_name)
+}
+
+/// 以 O_CREAT|O_EXCL|O_NOFOLLOW + 0600 新建临时私钥文件 (P1-10):
+/// O_EXCL 拒绝打开已存在的文件 (含攻击者预铺的符号链接), O_NOFOLLOW 拒绝跟随符号链接。
+#[cfg(unix)]
+fn create_key_tmp_file(tmp: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true) // = O_CREAT | O_EXCL
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(tmp)
+}
+
+/// 以 0600 权限原子写入私钥 (唯一随机 .tmp + O_CREAT|O_EXCL|O_NOFOLLOW + fsync + rename, P1-10)。
 fn write_key_atomic_0600(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let tmp_path = match path.file_name() {
-        Some(name) => {
-            let mut tmp_name = name.to_os_string();
-            tmp_name.push(".tmp");
-            path.with_file_name(tmp_name)
-        }
-        None => std::path::PathBuf::from(format!("{}.tmp", path.display())),
-    };
+    let tmp_path = key_tmp_path(path, fastrand::u64(..));
 
     #[cfg(unix)]
     {
-        use std::fs::OpenOptions;
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::fs::PermissionsExt;
-
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
+        let mut f = create_key_tmp_file(&tmp_path)?;
         f.write_all(content.as_bytes())?;
         f.flush()?;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        // 先落盘再 rename: 防掉电后 rename 成功但内容是空/截断的私钥。
+        f.sync_all()?;
+        drop(f);
     }
     #[cfg(not(unix))]
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp_path)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
         f.write_all(content.as_bytes())?;
         f.flush()?;
+        let _ = f.sync_all();
     }
 
-    std::fs::rename(&tmp_path, path)?;
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path); // 失败时清掉临时私钥, 不留 0600 残片
+        return Err(e);
+    }
     Ok(())
 }
 
 /// 加载已有的 QUIC 私钥 (PEM), 或新生成一把并以 0600 原子写入。
 /// 关键: 若文件已存在但读取/解析失败, 必须返回错误, 绝不静默重新生成!
+/// PEM 明文用后 volatile 清零, 缩小私钥明文在内存中的存活窗口 (P1-10)。
 pub fn load_or_generate_key(path: &std::path::Path) -> Result<rcgen::KeyPair> {
+    use zeroize::Zeroize;
     if path.exists() {
-        let pem = std::fs::read_to_string(path)
+        let mut pem = std::fs::read_to_string(path)
             .with_context(|| format!("QUIC: failed to read private key file `{}`", path.display()))?;
-        let key_pair = rcgen::KeyPair::from_pem(&pem)
+        let parsed = rcgen::KeyPair::from_pem(&pem);
+        pem.zeroize();
+        let key_pair = parsed
             .with_context(|| format!("QUIC: failed to parse private key file `{}` (corrupted PEM or format error)", path.display()))?;
         Ok(key_pair)
     } else {
         let key_pair = rcgen::KeyPair::generate()
             .context("QUIC: failed to generate ECDSA P-256 private key")?;
-        let pem = key_pair.serialize_pem();
-        write_key_atomic_0600(path, &pem)
-            .with_context(|| format!("QUIC: failed to save private key to `{}`", path.display()))?;
+        let mut pem = key_pair.serialize_pem();
+        let res = write_key_atomic_0600(path, &pem);
+        pem.zeroize();
+        res.with_context(|| format!("QUIC: failed to save private key to `{}`", path.display()))?;
         Ok(key_pair)
     }
+}
+
+/// 解析 PEM 证书链: 提取每个 `-----BEGIN CERTIFICATE-----`...`-----END CERTIFICATE-----`
+/// 块的 base64 体并 DER 解码 (首证书 = 末端实体证书, 后续为中间证书)。
+/// 其它 PEM 块 (如 PRIVATE KEY) 被忽略。手写解析以免新增依赖 (P0-04)。
+fn parse_pem_cert_chain(pem: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
+    use base64::Engine;
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certs = Vec::new();
+    let mut rest = pem;
+    while let Some(s) = rest.find(BEGIN) {
+        rest = &rest[s + BEGIN.len()..];
+        let Some(e) = rest.find(END) else {
+            anyhow::bail!("QUIC: PEM certificate block is missing its END marker (truncated/corrupted file?)");
+        };
+        let body: String = rest[..e].chars().filter(|c| !c.is_whitespace()).collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .context("QUIC: PEM certificate block is not valid base64")?;
+        certs.push(rustls::pki_types::CertificateDer::from(der));
+        rest = &rest[e + END.len()..];
+    }
+    Ok(certs)
 }
 
 // ───────────────────────── 服务端 ─────────────────────────
 
 /// 建一个 QUIC 服务端 endpoint, 监听 UDP `listen_addr`。
-/// 私钥持久化于 `key_path` (默认 "quic_key.pem"), 证书自签并通过 SPKI Pinning 认证。
+/// 私钥持久化于 `key_path` (默认 "quic_key.pem", 见下: 未配时 CWD 回落有警告)。
+/// `cert_path` 配了则读真实 PEM 证书链 (首证书为末端实体证书, 可含中间证书);
+/// 未配则沿用自签 `localhost` 证书, 并通过 SPKI Pinning 认证客户端。
 pub fn server_endpoint(
     listen_addr: SocketAddr,
     window_mb: u64,
     cc: QuicCc,
     obfs: Option<&str>,
     key_path: Option<&str>,
+    cert_path: Option<&str>,
 ) -> Result<quinn::Endpoint> {
-    let key_path_str = key_path.unwrap_or("quic_key.pem");
+    let key_path_str = match key_path {
+        Some(p) => p,
+        None => {
+            // 向后兼容默认 "quic_key.pem", 但 CWD 回落意味着换工作目录 = 换密钥 = 换 pin =
+            // 全体客户端断连, 必须显式警告 (P1-10)。
+            tracing::warn!(
+                "QUIC: quic_key_path 未配置, 回落到当前工作目录的 `quic_key.pem` (若重启时工作目录变化, \n\
+                 私钥/pin 会变导致全体客户端断连; 生产环境请显式配置绝对路径)"
+            );
+            "quic_key.pem"
+        }
+    };
     let key_pair = load_or_generate_key(std::path::Path::new(key_path_str))?;
     let pin = spki_pin(&key_pair.public_key_der());
     tracing::info!("QUIC server certificate fingerprint (quic_pin): {pin}");
 
-    let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-        .context("QUIC: failed to construct certificate params")?;
-    let cert = params.self_signed(&key_pair)
-        .context("QUIC: failed to self-sign certificate")?;
-    let cert_der = cert.der().clone();
+    // 证书链 (P0-04): 配了 quic_cert_path 用真实证书, 否则自签 localhost (实验默认)。
+    let cert_chain: Vec<rustls::pki_types::CertificateDer<'static>> = match cert_path {
+        Some(cp) => {
+            let text = std::fs::read_to_string(cp)
+                .with_context(|| format!("QUIC: failed to read certificate chain file `{cp}`"))?;
+            let chain = parse_pem_cert_chain(&text)
+                .with_context(|| format!("QUIC: failed to parse certificate chain `{cp}`"))?;
+            let Some(end_entity) = chain.first() else {
+                anyhow::bail!(
+                    "QUIC: certificate chain file `{cp}` contains no certificates (expected PEM -----BEGIN CERTIFICATE----- blocks)"
+                );
+            };
+            // 末端实体证书公钥必须与私钥匹配, 否则全体客户端 quic_pin 校验必败 —— 启动即失败快报错。
+            let ee = webpki::EndEntityCert::try_from(end_entity)
+                .with_context(|| format!("QUIC: end-entity certificate in `{cp}` is malformed"))?;
+            let ee_pin = spki_pin(ee.subject_public_key_info().as_ref());
+            if ee_pin != pin {
+                anyhow::bail!(
+                    "QUIC: end-entity certificate in `{cp}` does not match private key at `{key_path_str}` (cert pin {ee_pin} != key pin {pin})"
+                );
+            }
+            tracing::info!("QUIC server: using configured certificate chain `{cp}` ({} certificate(s), end-entity pin matches private key)", chain.len());
+            chain
+        }
+        None => {
+            if obfs.is_none() {
+                // P0-04: 自签 localhost 证书 + obfs 关闭 = 裸奔模式, 必须响铃警告。
+                tracing::warn!(
+                    "QUIC server: 正在以自签 `localhost` 证书运行且 quic_obfs 已关闭 —— \n\
+                     ALPN h3 只能 camouflage 握手, 流量本身仍是中间盒可读/可测的明文 UDP; \n\
+                     客户端认证完全依赖 quic_pin (自签证书无公共信任链)。\n\
+                     生产环境请配 quic_cert_path 使用真实证书链, 或开启 quic_obfs。见 docs/quic-transport-design.md"
+                );
+            }
+            let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+                .context("QUIC: failed to construct certificate params")?;
+            let cert = params.self_signed(&key_pair)
+                .context("QUIC: failed to self-sign certificate")?;
+            vec![cert.der().clone()]
+        }
+    };
     let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der());
 
     let mut crypto = rustls::ServerConfig::builder_with_provider(
@@ -649,8 +793,8 @@ pub fn server_endpoint(
     .with_protocol_versions(&[&rustls::version::TLS13])
     .context("QUIC: rustls server builder failed")?
     .with_no_client_auth()
-    .with_single_cert(vec![cert_der], key_der.into())
-    .context("QUIC: failed to configure self-signed certificate")?;
+    .with_single_cert(cert_chain, key_der.into())
+    .context("QUIC: failed to configure certificate chain")?;
     crypto.alpn_protocols = vec![ALPN.to_vec()];
 
     let qsc = quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
@@ -713,12 +857,16 @@ impl AsyncWrite for QuicBiStream {
 // ───────────────────────── 辅助与验证器 ─────────────────────────
 
 async fn resolve(host: &str, port: u16) -> Result<SocketAddr> {
-    use tokio::net::lookup_host;
-    lookup_host((host, port))
+    // P1-10: 走全局 DNS 缓存 (60s TTL, IPv4 优先, 并发封顶, 可选 DNS-over-TCP 上游),
+    // 不再每次重拨都做一次裸 getaddrinfo (阻塞池占用 + 无缓存重复解析)。
+    let ips = crate::proxy::resolver::resolve_cached(host, port)
         .await
-        .context("QUIC: DNS resolution failed")?
-        .next()
-        .with_context(|| format!("QUIC: {host}:{port} resolved to no addresses"))
+        .map_err(|e| anyhow::anyhow!("QUIC: DNS resolution failed: {e}"))?;
+    let ip = ips
+        .first()
+        .copied()
+        .with_context(|| format!("QUIC: {host}:{port} resolved to no addresses"))?;
+    Ok(SocketAddr::new(ip, port))
 }
 
 /// 基于 SPKI 指纹的服务端证书验证器 (替换原 NoVerify)。
@@ -1016,7 +1164,7 @@ mod tests {
         let key_path_str = key_path.to_str().unwrap();
 
         let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let ep_server = server_endpoint(listen_addr, 2, QuicCc::Stock, None, Some(key_path_str)).unwrap();
+        let ep_server = server_endpoint(listen_addr, 2, QuicCc::Stock, None, Some(key_path_str), None).unwrap();
         let server_addr = ep_server.local_addr().unwrap();
 
         // 读回服务端的正确 pin
@@ -1143,7 +1291,7 @@ mod tests {
         let key_path_str = key_path.to_str().unwrap();
 
         let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let ep_server = server_endpoint(listen_addr, 2, QuicCc::Stock, None, Some(key_path_str)).unwrap();
+        let ep_server = server_endpoint(listen_addr, 2, QuicCc::Stock, None, Some(key_path_str), None).unwrap();
         let server_addr = ep_server.local_addr().unwrap();
         let server_key = load_or_generate_key(&key_path).unwrap();
         let correct_pin = spki_pin(&server_key.public_key_der());
@@ -1229,9 +1377,11 @@ mod tests {
         }
         tokio::task::yield_now().await;
         {
+            let gen = cancel_mux.inner.lock().unwrap().generation;
             let guard = DialLeaderGuard {
                 mux: &cancel_mux,
                 tx: Some(tx),
+                gen,
             };
             drop(guard); // 触发 DialOutcome::Cancelled
         }
@@ -1288,7 +1438,7 @@ mod tests {
         let key_path_str = key_path.to_str().unwrap();
 
         let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let ep_server = server_endpoint(listen_addr, 2, QuicCc::Stock, None, Some(key_path_str)).unwrap();
+        let ep_server = server_endpoint(listen_addr, 2, QuicCc::Stock, None, Some(key_path_str), None).unwrap();
         let server_addr = ep_server.local_addr().unwrap();
         let pin = spki_pin(&load_or_generate_key(&key_path).unwrap().public_key_der());
 
@@ -1352,7 +1502,7 @@ mod tests {
         let key_path_str = key_path.to_str().unwrap();
 
         let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let ep_server = server_endpoint(listen_addr, 2, QuicCc::Stock, None, Some(key_path_str)).unwrap();
+        let ep_server = server_endpoint(listen_addr, 2, QuicCc::Stock, None, Some(key_path_str), None).unwrap();
         let server_addr = ep_server.local_addr().unwrap();
         let pin = spki_pin(&load_or_generate_key(&key_path).unwrap().public_key_der());
 
@@ -1455,7 +1605,7 @@ mod tests {
         let key_path_str = key_path.to_str().unwrap();
 
         let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let ep_server = server_endpoint(listen_addr, 2, QuicCc::Stock, None, Some(key_path_str)).unwrap();
+        let ep_server = server_endpoint(listen_addr, 2, QuicCc::Stock, None, Some(key_path_str), None).unwrap();
         let server_addr = ep_server.local_addr().unwrap();
         let pin = spki_pin(&load_or_generate_key(&key_path).unwrap().public_key_der());
 
@@ -1495,5 +1645,187 @@ mod tests {
 
         srv_handle.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_max_concurrent_uni_streams_is_nonzero() {
+        // P0-04 / RFC 9114 §6.2: ALPN=h3 的端点必须支持单向流, 通告 initial_max_streams_uni=0
+        // 与协议自相矛盾; 同时上限必须小 —— 未认证 uni-stream 的内存要有界。
+        const {
+            assert!(MAX_CONCURRENT_UNI_STREAMS > 0, "ALPN=h3 要求通告非零的 max_concurrent_uni_streams");
+            assert!(MAX_CONCURRENT_UNI_STREAMS <= 8, "上限必须小: 未认证 uni-stream 内存须有界");
+        };
+    }
+
+    #[tokio::test]
+    async fn test_quic_uni_stream_limit_enforced_by_server() {
+        // 服务端通告的 uni-stream 上限被真实执行: 前 MAX 条可开, 第 MAX+1 条因预算耗尽而挂起
+        // (quinn 对超额 open_uni 不报错而是等待服务端 MAX_STREAMS 补额 —— 超时未返回即上限生效)。
+        let temp_dir = std::env::temp_dir().join(format!("mirage_quic_uni_{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let key_path = temp_dir.join("quic_key.pem");
+        let key_path_str = key_path.to_str().unwrap();
+
+        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let ep_server = server_endpoint(listen_addr, 2, QuicCc::Stock, None, Some(key_path_str), None).unwrap();
+        let server_addr = ep_server.local_addr().unwrap();
+        let pin = spki_pin(&load_or_generate_key(&key_path).unwrap().public_key_der());
+
+        let srv_handle = tokio::spawn(async move {
+            while let Some(incoming) = ep_server.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        let _ = conn.closed().await; // 保持连接存活至客户端结束, 无需读流
+                    }
+                });
+            }
+        });
+
+        let client_cfg = client_config(2, QuicCc::Stock, &pin).unwrap();
+        let mut ep_client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep_client.set_default_client_config(client_cfg);
+        let conn = ep_client.connect(server_addr, "localhost").unwrap().await.unwrap();
+
+        let mut streams = Vec::new();
+        for i in 0..MAX_CONCURRENT_UNI_STREAMS {
+            streams.push(
+                conn.open_uni()
+                    .await
+                    .unwrap_or_else(|e| panic!("uni stream #{i} 应可打开: {e}")),
+            );
+        }
+        let overflow = tokio::time::timeout(std::time::Duration::from_millis(400), conn.open_uni()).await;
+        assert!(
+            overflow.is_err(),
+            "超出通告的 max_concurrent_uni_streams 时 open_uni 应因预算耗尽而挂起 (无 MAX_STREAMS 补额)"
+        );
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_wnd_mb_from_env_clamped() {
+        // P1-10: MIRAGE_QUIC_WND 鈐制到 1..=256; 缺失/非法值回落 config 默认。
+        assert_eq!(wnd_mb_from_env(None, 8), 8);
+        assert_eq!(wnd_mb_from_env(Some(""), 8), 8);
+        assert_eq!(wnd_mb_from_env(Some("abc"), 8), 8);
+        assert_eq!(wnd_mb_from_env(Some("0"), 8), 1, "0 鈐到下限 1");
+        assert_eq!(wnd_mb_from_env(Some("-1"), 8), 8, "u64 解析失败 → 默认值");
+        assert_eq!(wnd_mb_from_env(Some("4"), 8), 4);
+        assert_eq!(wnd_mb_from_env(Some("256"), 8), 256);
+        assert_eq!(wnd_mb_from_env(Some("999999"), 8), 256, "鈐到上限 256");
+        assert_eq!(wnd_mb_from_env(Some("18446744073709551615"), 8), 256, "u64::MAX 鈐到 256 (防窗口溢出)");
+    }
+
+    #[test]
+    fn test_write_key_atomic_0600_and_tmp_hardening() {
+        // P1-10: 0600 权限; 唯一随机 tmp; tmp 创建助手拒绝符号链接与已存在文件 (O_EXCL|O_NOFOLLOW)。
+        let temp_dir = std::env::temp_dir().join(format!("mirage_keyw_{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let key_path = temp_dir.join("quic_key.pem");
+
+        write_key_atomic_0600(&key_path, "PEM-CONTENT").unwrap();
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "PEM-CONTENT");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "私钥文件必须是 0600 权限");
+
+            // 写入后不得有任何 .tmp 残留 (rename 成功路径)。
+            let leftovers: Vec<String> = std::fs::read_dir(&temp_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "写入后不得有 .tmp 残留: {leftovers:?}");
+
+            // tmp 路径唯一且同目录。
+            let t1 = key_tmp_path(&key_path, 1);
+            let t2 = key_tmp_path(&key_path, 2);
+            assert_ne!(t1, t2, "tmp 路径必须随 nonce 唯一");
+            assert_eq!(t1.parent(), Some(key_path.parent().unwrap()), "tmp 必须与目标同目录");
+
+            // O_EXCL: 打开已存在的 tmp 路径必须失败。
+            let existing = temp_dir.join("exist.tmp");
+            std::fs::write(&existing, b"x").unwrap();
+            assert!(create_key_tmp_file(&existing).is_err(), "O_EXCL 必须拒绝已存在文件");
+
+            // O_NOFOLLOW: 把符号链接当 tmp 打开必须失败 (绝不写入链接目标)。
+            let link = temp_dir.join("link.tmp");
+            std::os::unix::fs::symlink(&key_path, &link).unwrap();
+            assert!(create_key_tmp_file(&link).is_err(), "O_NOFOLLOW 必须拒绝符号链接");
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_mux_generation_invalidates_stale_dial_state() {
+        // P1-10: reset_on_network_change 升代号并清 dialing; 旧代号 guard 的迟到清理
+        // 不得误清新代号的 dialing 槽位。
+        let mux = QuicMux::new("127.0.0.1", 1, "localhost", false, false, None, 2, QuicCc::Stock, None);
+        let gen0 = mux.inner.lock().unwrap().generation;
+
+        // 模拟旧代号 Leader 占用 dialing 槽位。
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        {
+            let mut g = mux.inner.lock().unwrap();
+            g.dialing = Some(rx);
+        }
+        let stale_guard = DialLeaderGuard { mux: &mux, tx: Some(tx), gen: gen0 };
+
+        // 网络切换: 代号 +1, dialing 清空, 其余缓存状态照旧清空。
+        mux.reset_on_network_change();
+        {
+            let g = mux.inner.lock().unwrap();
+            assert_eq!(g.generation, gen0 + 1);
+            assert!(g.dialing.is_none());
+            assert!(g.conn.is_none() && g.endpoint.is_none() && g.last_failure.is_none());
+        }
+
+        // 新代号 Leader 重新占用槽位。
+        let (_tx2, rx2) = tokio::sync::watch::channel(None);
+        {
+            let mut g = mux.inner.lock().unwrap();
+            g.dialing = Some(rx2);
+        }
+
+        // 旧 Leader 的 guard 迟到 drop: 不得清掉新代号的 dialing 槽位。
+        drop(stale_guard);
+        {
+            let g = mux.inner.lock().unwrap();
+            assert!(g.dialing.is_some(), "旧代号 guard 不得清除新代号的 dialing 槽位");
+            assert_eq!(g.generation, gen0 + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pre_packet_suppressed_when_obfs_enabled() {
+        // P0-04: pre_packet 严格门控在 obfs.is_none() —— obfs 开时不得发裸包。
+        let recv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = recv.local_addr().unwrap();
+        recv.set_read_timeout(Some(std::time::Duration::from_millis(400))).unwrap();
+
+        // obfs 开: pre_packet=true 也不应有包到达。
+        {
+            let ep = make_client_endpoint(addr, false, true, Some("test-obfs-pw")).unwrap();
+            let mut buf = [0u8; 128];
+            let r = recv.recv_from(&mut buf);
+            assert!(r.is_err(), "obfs 开启时不得发送 pre-packet: {:?}", r.map(|(_, n)| n));
+            drop(ep);
+        }
+
+        // obfs 关: pre_packet=true 应有包到达 (8~64B 随机长度)。
+        {
+            let ep = make_client_endpoint(addr, false, true, None).unwrap();
+            let mut buf = [0u8; 128];
+            let r = recv.recv_from(&mut buf);
+            assert!(r.is_ok(), "obfs 关闭时应发送 pre-packet");
+            assert!((8..=64).contains(&r.unwrap().0), "pre-packet 长度须为 8~64B");
+            drop(ep);
+        }
     }
 }

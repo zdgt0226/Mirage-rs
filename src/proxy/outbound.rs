@@ -2,6 +2,7 @@ use crate::proxy::pool::{WarmPool, PoolConfig};
 use std::sync::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{info, warn};
 use crate::config::{Config, OutboundConfig};
 
@@ -242,34 +243,53 @@ impl OutboundNode {
                     .collect();
 
                 if with_lat.is_empty() {
-                    let mut curr_guard = current.write().unwrap_or_else(|e| e.into_inner());
-                    if let Some(c) = curr_guard.as_ref() {
-                        if c.is_healthy() && (allow_penalized_current || !c.is_penalized()) {
-                            return c.resolve_leaf();
+                    // P2: 锁内只克隆要递归的节点 Arc, 出锁后再递归 —— 不持 RwLock 守卫跨 resolve_leaf。
+                    let chosen = {
+                        let mut curr_guard = current.write().unwrap_or_else(|e| e.into_inner());
+                        let keep = curr_guard.as_ref().and_then(|c| {
+                            (c.is_healthy() && (allow_penalized_current || !c.is_penalized())).then(|| c.clone())
+                        });
+                        match keep {
+                            Some(c) => c,
+                            None => {
+                                let next = (*candidates[0]).clone();
+                                *curr_guard = Some(next.clone());
+                                next
+                            }
                         }
-                    }
-                    *curr_guard = Some((*candidates[0]).clone());
-                    return candidates[0].resolve_leaf();
+                    };
+                    return chosen.resolve_leaf();
                 }
 
                 let best = with_lat.into_iter()
                     .min_by_key(|&(_, lat)| lat)
                     .unwrap();
 
-                let mut curr_guard = current.write().unwrap_or_else(|e| e.into_inner());
                 // 迟滞只保护健康且未罚分的当前节点 (若全部罚分则回退保护健康节点):
-                // 死节点或被罚分的当前节点不享受 tolerance 保护, 直接切到最优候选
-                if let Some(curr) = curr_guard.as_ref().filter(|c| c.is_healthy() && (allow_penalized_current || !c.is_penalized())) {
-                    if let Some(curr_lat) = curr.latency_ms(test_type) {
-                        if curr_lat <= best.1 + *tolerance_ms {
-                            return curr.resolve_leaf();
-                        }
+                // 死节点或被罚分的当前节点不享受 tolerance 保护, 直接切到最优候选。
+                // P2: 锁内只做判断并克隆 Arc, 出锁后再递归 —— 不持 RwLock 守卫跨 resolve_leaf。
+                let keep = {
+                    let curr_guard = current.write().unwrap_or_else(|e| e.into_inner());
+                    curr_guard
+                        .as_ref()
+                        .filter(|c| c.is_healthy() && (allow_penalized_current || !c.is_penalized()))
+                        .and_then(|c| {
+                            c.latency_ms(test_type)
+                                .filter(|&lat| lat <= best.1 + *tolerance_ms)
+                                .map(|_| c.clone())
+                        })
+                };
+                let next = match keep {
+                    Some(c) => c,
+                    None => {
+                        info!("Urltest '{}' switched to {}", tag, best.0.tag());
+                        let mut curr_guard = current.write().unwrap_or_else(|e| e.into_inner());
+                        let next = (*best.0).clone();
+                        *curr_guard = Some(next.clone());
+                        next
                     }
-                }
-
-                info!("Urltest '{}' switched to {}", tag, best.0.tag());
-                *curr_guard = Some((*best.0).clone());
-                best.0.resolve_leaf()
+                };
+                next.resolve_leaf()
             }
             Self::Fallback { children, .. } => {
                 for c in children {
@@ -289,14 +309,15 @@ impl OutboundNode {
                 }
             }
             Self::Selector { children, current, .. } => {
-                let curr_guard = current.read().unwrap_or_else(|e| e.into_inner());
-                if let Some(c) = curr_guard.as_ref() {
-                    return c.resolve_leaf();
+                // P2: 锁内克隆选中的 Arc, 出锁后再递归 —— 不持 RwLock 读守卫跨 resolve_leaf。
+                let chosen = {
+                    let curr_guard = current.read().unwrap_or_else(|e| e.into_inner());
+                    curr_guard.as_ref().cloned().or_else(|| children.first().cloned())
+                };
+                match chosen {
+                    Some(c) => c.resolve_leaf(),
+                    None => self.clone(),
                 }
-                if let Some(c) = children.first() {
-                    return c.resolve_leaf();
-                }
-                self.clone()
             }
             Self::LoadBalance { children, next, .. } => {
                 // round-robin: 只在健康成员里分摊, 原子游标递增取模。
@@ -334,10 +355,12 @@ impl OutboundNode {
         let leaf = self.resolve_leaf();
         match &*leaf {
             OutboundNode::Direct { .. } => {
-                // Socket 直连 (免解析); Domain 交给 tokio 解析。
-                let s = match target {
-                    Address::Socket(sa) => tokio::net::TcpStream::connect(sa).await?,
-                    Address::Domain(h, p) => tokio::net::TcpStream::connect((h.as_str(), *p)).await?,
+                // P1-08: 经 connect_smart 拨号 (IP 直连; 域名走缓存解析 + IPv4 优先 + 每尝试 3s 超时),
+                // 外套 15s 总超时兜底 (DNS 解析阶段也可能耗时)。
+                let hp = target.host_port();
+                let s = match tokio::time::timeout(Duration::from_secs(15), crate::proxy::resolver::connect_smart(&hp)).await {
+                    Ok(r) => r?,
+                    Err(_) => anyhow::bail!("connect to {hp} timed out (15s)"),
                 };
                 let _ = s.set_nodelay(true);
                 Ok(OutStream::Direct(s))
@@ -394,7 +417,12 @@ impl OutboundNode {
                             (Box::new(r), Box::new(w))
                         }
                         None => {
-                            let s = tokio::net::TcpStream::connect((cfg.server.as_str(), cfg.port)).await?;
+                            // P1-08: 经 connect_smart 拨 SS 服务器 (同 Direct: 缓存解析 + 每尝试超时 + 15s 总超时)。
+                            let hp = crate::net_util::join_host_port(&cfg.server, cfg.port);
+                            let s = match tokio::time::timeout(Duration::from_secs(15), crate::proxy::resolver::connect_smart(&hp)).await {
+                                Ok(r) => r?,
+                                Err(_) => anyhow::bail!("connect to SS server {hp} timed out (15s)"),
+                            };
                             let _ = s.set_nodelay(true);
                             let (r, w) = s.into_split();
                             (Box::new(r), Box::new(w))
@@ -437,6 +465,11 @@ impl Address {
         };
         if host.is_empty() {
             anyhow::bail!("target host is empty: {s}");
+        }
+        // P2: 域名 host 不得含 ASCII 控制字符或空白 —— 防日志注入 / 头走私 / 解析歧义
+        // (如 "evil.com\r\nX: 1" 或内嵌 NBSP 的 host 被当合法目标转发)。
+        if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            anyhow::bail!("target host contains control or whitespace characters: {s}");
         }
         Ok(Address::Domain(host.to_string(), port.parse()?))
     }
@@ -568,7 +601,7 @@ impl OutboundManager {
             quic_obfs: quic_obfs.clone(),
             quic_pin: quic_pin.clone(),
         });
-        let bytes_per_sec = brutal_rate_mbps.map(|m| m * 125_000);
+        let bytes_per_sec = brutal_rate_mbps.map(|m| m.saturating_mul(125_000));
         let brutal_state = Arc::new(crate::proxy::pool::BrutalState {
             configured_rate: bytes_per_sec,
             current_rate: Arc::new(std::sync::atomic::AtomicU64::new(bytes_per_sec.unwrap_or(8_000_000))),
@@ -620,10 +653,13 @@ impl OutboundManager {
             outbounds: &cfg.outbounds,
             selector_persist_path: &selector_persist_path,
         };
-        let json = serde_json::to_string(&payload).unwrap_or_default();
+        let mut json = serde_json::to_string(&payload).unwrap_or_default();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         json.hash(&mut hasher);
-        hasher.finish()
+        let fingerprint = hasher.finish();
+        // P2: 序列化 JSON 可能含 password/PSK 等敏感字段, 哈希后易失性清零, 缩短明文驻留窗口。
+        crate::crypto::aead::zeroize_string(&mut json);
+        fingerprint
     }
 
     pub fn new(cfg: &Config) -> anyhow::Result<Self> {
@@ -1066,6 +1102,23 @@ mod connect_tests {
         // 缺端口 / 空 host 报错
         assert!(Address::parse("noport").is_err());
         assert!(Address::parse(":80").is_err());
+    }
+
+    /// P2: 域名 host 含控制字符/空白必须被拒绝 (防注入), 合法目标不受影响。
+    #[test]
+    fn address_parse_rejects_control_and_whitespace() {
+        // 控制字符 (C0 / DEL)
+        assert!(Address::parse("evil.com\r\nX-Injected: 1:443").is_err());
+        assert!(Address::parse("evil\u{7}com:443").is_err());
+        assert!(Address::parse("evil\u{1}com:443").is_err());
+        // 空白 (ASCII + Unicode NBSP)
+        assert!(Address::parse("evil .com:443").is_err());
+        assert!(Address::parse("evil.com\t:443").is_err());
+        assert!(Address::parse("evil.com :443").is_err());
+        assert!(Address::parse("evil.\u{00a0}com:443").is_err());
+        // 合法目标不受影响 (RFC 5737 文档地址 + 保留域名)
+        assert!(matches!(Address::parse("203.0.113.7:443").unwrap(), Address::Socket(_)));
+        assert!(matches!(Address::parse("example.com:443").unwrap(), Address::Domain(_, 443)));
     }
 
     /// SS 出站端到端: connect() 经 SS 出站连一个 loopback SS 服务端, 验证目标解出 + 双向往返。

@@ -58,7 +58,7 @@ fn recv_origdst(fd: RawFd, buf: &mut [u8]) -> nix::Result<(usize, SocketAddrV4, 
     let mut cmsg = nix::cmsg_space!(libc::sockaddr_in);
     let msg = recvmsg::<SockaddrIn>(fd, &mut iov, Some(&mut cmsg), MsgFlags::empty())?;
     let client = msg.address.ok_or(nix::errno::Errno::EINVAL)?;
-    let client = SocketAddrV4::new(Ipv4Addr::from(client.ip()), client.port());
+    let client = SocketAddrV4::new(client.ip(), client.port());
     let mut orig = None;
     for c in msg.cmsgs()? {
         if let ControlMessageOwned::Ipv4OrigDstAddr(sa) = c {

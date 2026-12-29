@@ -54,13 +54,14 @@ quinn-proto = { version = "0.11", optional = true } # erasure-aware CC 需要 Rt
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
 rustls-webpki = { version = "0.103", optional = true }
 rcgen = { version = "0.13", optional = true }
+zeroize = { version = "1", optional = true } # QUIC 私钥 PEM 用后 volatile 清零 (P1-10)
 
 [features]
 default = ["gui"]
 ebpf = ["dep:aya"]
 gui = ["dep:axum", "dep:tower-http", "dep:async-stream"]
 # QUIC 传输 (实验)。cargo 默认不编; release 二进制已带 (release.yml 加 --features quic), 运行时 transport: "quic" 才启用。
-quic = ["dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:rcgen", "dep:rustls-webpki"]
+quic = ["dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:rcgen", "dep:rustls-webpki", "dep:zeroize"]
 
 # Debug examples (require ebpf feature so they don't break default cargo check)
 [[example]]

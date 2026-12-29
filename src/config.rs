@@ -49,6 +49,14 @@ pub struct GuiConfig {
     /// 任意 origin (API 用 Bearer 鉴权非 cookie, 故 `*` 不配 credentials, 无 cookie 泄露面)。
     #[serde(default)]
     pub cors_origins: Vec<String>,
+    /// 可选: 可信反向代理列表 (IP 或 CIDR, 如 `["10.0.0.1", "10.0.0.0/8", "2001:db8::/32"]`; 裸 IP
+    /// 按 /32、/128 处理, 与 `routing` 的 ip_cidr 同语义)。仅当请求的**直连源 IP** 落在其中一段
+    /// 网络内时, 才采信其 `X-Forwarded-For` (认证限流按真实客户端 IP 聚合) 与
+    /// `X-Forwarded-Proto` (判定 HTTPS / cookie Secure 标志); 否则这两个 header 一律忽略 ——
+    /// 它们可被客户端任意伪造, 直接采信会让攻击者伪造源 IP 绕过 per-IP 锁定、或伪造 Secure
+    /// cookie。默认空 = 不信任任何 X-Forwarded-* header (向后兼容)。
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 fn default_gui_listen() -> String {
@@ -344,6 +352,7 @@ impl std::fmt::Debug for GuiConfig {
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("stats_persist_path", &self.stats_persist_path)
             .field("cors_origins", &self.cors_origins)
+            .field("trusted_proxies", &self.trusted_proxies)
             .finish()
     }
 }
@@ -438,6 +447,12 @@ pub enum InboundConfig {
         /// QUIC 服务端私钥路径 (PEM 格式, 默认 "quic_key.pem")。存在则读取, 不存在则生成并以 0600 保存。仅 transport=quic。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quic_key_path: Option<String>,
+        /// QUIC 服务端证书链路径 (PEM): 首块 `-----BEGIN CERTIFICATE-----` 为末端实体证书,
+        /// 可附中间证书。配置后替代默认自签 `localhost` 证书 (客户端 quic_pin 须对应此证书
+        /// 的 SPKI 指纹; 末端实体证书公钥与 quic_key_path 私钥不匹配时启动即报错)。
+        /// 仅 transport=quic。未配 = 原自签行为。见 docs/quic-transport-design.md。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quic_cert_path: Option<String>,
         /// 是否允许服务端直连回环与链路本地目标 (默认 false, 拒绝 SSRF)。
         /// 为 true 时放开回环 (127.0.0.0/8, ::1)、链路本地 (169.254.0.0/16, fe80::/10) 及云元数据地址。
         /// ⚠️ 安全风险警告: 开启后认证客户端可直连本机管理 API (如 :9090) 或偷取云元数据凭据。
@@ -553,6 +568,7 @@ impl std::fmt::Debug for InboundConfig {
                 quic_erasure_cc,
                 quic_obfs,
                 quic_key_path,
+                quic_cert_path,
                 allow_local_targets,
             } => {
                 let obfs_redacted = quic_obfs.as_ref().map(|_| "[REDACTED]");
@@ -572,6 +588,7 @@ impl std::fmt::Debug for InboundConfig {
                     .field("quic_erasure_cc", quic_erasure_cc)
                     .field("quic_obfs", &obfs_redacted)
                     .field("quic_key_path", quic_key_path)
+                    .field("quic_cert_path", quic_cert_path)
                     .field("allow_local_targets", allow_local_targets)
                     .finish()
             }
@@ -1684,6 +1701,68 @@ pub fn geo_source_name_ok(name: &str) -> bool {
     !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..")
 }
 
+/// 判断 (已转小写的) URL 是否为回环地址的 http:// 源 —— 与 geo_updater 的
+/// validate_download_url 同口径: 127.0.0.1 / localhost / [::1]。
+/// 拒绝 userinfo (`@`) 与 `[::1]` 后非端口尾缀, 防 `http://[::1]@evil.example/...` 绕过。
+fn is_loopback_http_url(lower: &str) -> bool {
+    let Some(rest) = lower.strip_prefix("http://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else { return false };
+        let h = &authority[..=close_idx + 1];
+        let trailing = &after_open[close_idx + 1..];
+        let port = if trailing.is_empty() {
+            None
+        } else if let Some(p) = trailing.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (h, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if let Some(p) = port_opt {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}
+
+/// 低熵口令检测 (审计 P1-09): 全同字符重复 / 不同字符种类过少 / 常见弱口令片段。
+/// 只补 "字符数" 检查的盲区 —— 已被字符数检查拦下的口令不会重复报 (每口令至多 1 条)。
+fn is_low_entropy_password(pw: &str) -> bool {
+    let chars: Vec<char> = pw.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return false;
+    }
+    // 全同字符重复 ("aaaaaaaa")
+    if n >= 4 && chars.iter().all(|c| *c == chars[0]) {
+        return true;
+    }
+    // 不同字符种类过少 ("abcdabcdabcd", "passwordpassword" 类重复模式)
+    if n >= 8 {
+        let uniq: std::collections::HashSet<char> = chars.iter().copied().collect();
+        if uniq.len() <= 4 {
+            return true;
+        }
+    }
+    // 常见弱口令片段 (小写包含匹配)
+    let lower = pw.to_lowercase();
+    const WEAK: [&str; 8] = [
+        "password", "qwerty", "letmein", "welcome", "admin123", "abc123", "123123", "654321",
+    ];
+    WEAK.iter().any(|w| lower.contains(w))
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct GeoSource {
     /// 文件名 (不含 .dat 后缀, 自动加). 必须在 geo_sources 内唯一.
@@ -1846,6 +1925,7 @@ impl Config {
         let mut sem_issues = config.semantic_issues();
         if let Ok(raw) = serde_json::from_str::<serde_json::Value>(content) {
             Self::check_group_unknown_fields(&raw, &config, &mut sem_issues);
+            Self::check_variant_unknown_fields(&raw, &mut sem_issues);
         }
         issues.extend(sem_issues);
         Ok((config, issues))
@@ -1946,6 +2026,128 @@ fn check_group_unknown_fields(
     }
 }
 
+    /// 内部标签枚举里的未知字段检测 (审计 P1-09): `#[serde(tag = "type")]` 枚举的
+    /// variant 对象内拼错的键会被 serde 吞掉 (serde_ignored 也不覆盖该场景), 用户永远
+    /// 不知道自己配了个寂寞。这里拿原始 JSON 逐键对照每个 variant 的允许字段表,
+    /// 报告拼错的键 (如 `pfss`、把 `quic_pin` 放在 shadowsocks 出站上等)。只产告警
+    /// 不报错 (与 parse_with_diagnostics 的整体语义一致)。
+    fn check_variant_unknown_fields(raw: &serde_json::Value, issues: &mut Vec<Issue>) {
+        fn inbound_allowed(t: &str) -> Option<&'static [&'static str]> {
+            Some(match t {
+                "socks" => &["type", "tag", "listen", "port", "auth"],
+                "shadowsocks" => &["type", "tag", "listen", "port", "method", "password"],
+                "dns" => &["type", "tag", "listen", "port"],
+                "mirage_server" => &[
+                    "type", "tag", "listen", "port", "password", "users", "camouflage_host",
+                    "brutal_rate_mbps", "auth_ts_tolerance_secs", "upstream", "pfs", "transport",
+                    "quic_window_mb", "quic_erasure_cc", "quic_obfs", "quic_key_path",
+                    "quic_cert_path", "allow_local_targets",
+                ],
+                "mixed" => &["type", "tag", "listen", "port", "auth"],
+                "transparent" => &[
+                    "type", "tag", "listen", "port", "interface", "proxy_local", "dns_hijack",
+                ],
+                _ => return None,
+            })
+        }
+
+        fn outbound_allowed(t: &str) -> Option<&'static [&'static str]> {
+            Some(match t {
+                "mirage" | "pyreality" => &[
+                    "type", "tag", "server", "server_port", "password", "camouflage_host",
+                    "pool_size", "brutal_rate_mbps", "brutal_base_rtt_ms", "underlying", "pfs",
+                    "transport", "quic_window_mb", "quic_erasure_cc", "quic_sni",
+                    "quic_low_src_port", "quic_pre_packet", "quic_obfs", "quic_pin",
+                ],
+                "shadowsocks" => &[
+                    "type", "tag", "server", "server_port", "method", "password", "underlying", "udp",
+                ],
+                "wireguard" => &[
+                    "type", "tag", "private_key", "peer_public_key", "preshared_key", "endpoint",
+                    "address", "mtu", "persistent_keepalive", "dns", "udp",
+                ],
+                "direct" | "block" => &["type", "tag"],
+                "urltest" => &["type", "tag", "outbounds", "filter", "url", "interval", "tolerance", "test_type"],
+                "fallback" => &["type", "tag", "outbounds", "filter", "url", "interval"],
+                "selector" => &["type", "tag", "outbounds", "filter"],
+                "load_balance" => &["type", "tag", "outbounds", "filter", "strategy", "url", "interval"],
+                _ => return None,
+            })
+        }
+
+        fn upstream_allowed(t: &str) -> Option<&'static [&'static str]> {
+            Some(match t {
+                "shadowsocks" => &["type", "server", "server_port", "password", "method", "udp"],
+                "wireguard" => &[
+                    "type", "private_key", "peer_public_key", "preshared_key", "endpoint",
+                    "address", "mtu", "persistent_keepalive", "dns", "udp",
+                ],
+                _ => return None,
+            })
+        }
+
+        const USER_ALLOWED: &[&str] = &["name", "password", "rate_limit_kbps", "quota_gb", "quota_reset_day"];
+        const AUTH_ALLOWED: &[&str] = &["username", "password"];
+
+        fn report(
+            where_: &str,
+            typ: &str,
+            obj: &serde_json::Map<String, serde_json::Value>,
+            allowed: &[&str],
+            issues: &mut Vec<Issue>,
+        ) {
+            let mut unknown: Vec<&str> = obj
+                .keys()
+                .map(|s| s.as_str())
+                .filter(|k| !allowed.contains(k))
+                .collect();
+            unknown.sort();
+            for k in unknown {
+                issues.push(Issue::new(
+                    format!("{where_} (type=`{typ}`) 含未知字段 `{k}` (拼写错误? 已被忽略, 不会生效)"),
+                    format!("{where_} (type=`{typ}`) has unknown field `{k}` (misspelled? ignored, will not take effect)"),
+                ));
+            }
+        }
+
+        if let Some(arr) = raw.get("inbounds").and_then(|v| v.as_array()) {
+            for (i, ib) in arr.iter().enumerate() {
+                let Some(obj) = ib.as_object() else { continue };
+                let Some(typ) = obj.get("type").and_then(|v| v.as_str()) else { continue };
+                let Some(allowed) = inbound_allowed(typ) else { continue };
+                let where_zh = format!("inbounds[{i}]");
+                report(&where_zh, typ, obj, allowed, issues);
+                if typ == "mirage_server" {
+                    if let Some(up) = obj.get("upstream").and_then(|v| v.as_object()) {
+                        let ut = up.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Some(ua) = upstream_allowed(ut) {
+                            report(&format!("{where_zh}.upstream"), ut, up, ua, issues);
+                        }
+                    }
+                    if let Some(users) = obj.get("users").and_then(|v| v.as_array()) {
+                        for (j, u) in users.iter().enumerate() {
+                            if let Some(uo) = u.as_object() {
+                                report(&format!("{where_zh}.users[{j}]"), "user", uo, USER_ALLOWED, issues);
+                            }
+                        }
+                    }
+                }
+                if let Some(auth) = obj.get("auth").and_then(|v| v.as_object()) {
+                    report(&format!("{where_zh}.auth"), "auth", auth, AUTH_ALLOWED, issues);
+                }
+            }
+        }
+
+        if let Some(arr) = raw.get("outbounds").and_then(|v| v.as_array()) {
+            for (i, ob) in arr.iter().enumerate() {
+                let Some(obj) = ob.as_object() else { continue };
+                let Some(typ) = obj.get("type").and_then(|v| v.as_str()) else { continue };
+                let Some(allowed) = outbound_allowed(typ) else { continue };
+                report(&format!("outbounds[{i}]"), typ, obj, allowed, issues);
+            }
+        }
+    }
+
     /// 校验用户硬错误 (空名、重名/撞保留名 default、空口令、重复口令)。
     /// 仅返回必须拒写的硬错误, 不包含跨入站限额不一致等普通 issue。
     pub fn user_hard_errors(&self) -> Vec<Issue> {
@@ -2009,7 +2211,10 @@ fn check_group_unknown_fields(
                 let named = std::iter::once(("default", password.as_str()))
                     .chain(users.iter().map(|u| (u.name.as_str(), u.password.as_str())));
                 for (name, pw) in named {
-                    if !pw.is_empty() && pw.chars().count() < MIN_PASSWORD_CHARS {
+                    if pw.is_empty() {
+                        continue;
+                    }
+                    if pw.chars().count() < MIN_PASSWORD_CHARS {
                         out.push(Issue::new(
                             format!(
                                 "mirage_server 入站 `{tag}` 的口令 ({name}) 少于 {MIN_PASSWORD_CHARS} 个字符, \
@@ -2018,6 +2223,20 @@ fn check_group_unknown_fields(
                             format!(
                                 "mirage_server inbound `{tag}` password ({name}) is shorter than {MIN_PASSWORD_CHARS} characters, \
                                  vulnerable to offline cracking; consider using a long random password (e.g. `openssl rand -hex 16`)"
+                            ),
+                        ));
+                        continue; // 每口令至多 1 条, 避免字符数+低熵双重告警
+                    }
+                    // 审计 P1-09: 长度够但低熵 (重复字符/弱模式) 的口令同样可被字典猜解。
+                    if is_low_entropy_password(pw) {
+                        out.push(Issue::new(
+                            format!(
+                                "mirage_server 入站 `{tag}` 的口令 ({name}) 熵过低 (重复字符/弱口令模式), \
+                                 可被字典攻击猜解; 建议换成随机长口令 (如 `openssl rand -hex 16`)"
+                            ),
+                            format!(
+                                "mirage_server inbound `{tag}` password ({name}) has low entropy (repeated characters or weak patterns), \
+                                 vulnerable to dictionary attacks; consider using a long random password (e.g. `openssl rand -hex 16`)"
                             ),
                         ));
                     }
@@ -2107,6 +2326,76 @@ fn check_group_unknown_fields(
             }
         }
         warnings
+    }
+
+    /// 安全姿态告警 (审计 P1-09): 开放代理 / 无鉴权 GUI 等部署级风险 —— 只告警,
+    /// 不进 [`Self::semantic_issues`] (后者会让 `mirage-rs config` 拒绝写回, 而这些
+    /// 组合在知情后可合法存在, 如纯可信 LAN)。
+    pub fn security_warnings(&self) -> Vec<Issue> {
+        let mut out = Vec::new();
+        let is_loopback_host = |host: &str| {
+            let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+            if clean.eq_ignore_ascii_case("localhost") {
+                return true;
+            }
+            clean
+                .parse::<std::net::IpAddr>()
+                .map(|ip| match ip {
+                    std::net::IpAddr::V6(v6) => {
+                        v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(std::net::IpAddr::V6(v6))
+                    }
+                    v4 => v4,
+                })
+                .is_ok_and(|ip| ip.is_loopback())
+        };
+        for ib in &self.inbounds {
+            let (tag, listen, has_auth) = match ib {
+                InboundConfig::Socks { tag, listen, auth, .. } => (tag, listen, auth.is_some()),
+                InboundConfig::Mixed { tag, listen, auth, .. } => (tag, listen, auth.is_some()),
+                _ => continue,
+            };
+            // listen 是纯地址 (端口在 port 字段), 直接判回环。
+            if !has_auth && !is_loopback_host(listen) {
+                out.push(Issue::new(
+                    format!(
+                        "socks/mixed 入站 `{tag}` 监听非回环地址 {listen} 且未设认证 = 开放代理 \
+                         (任何能连到的人都能借你的隧道出网, 出口 IP 会被滥用/拉黑); \
+                         建议设 auth 或改监听 127.0.0.1"
+                    ),
+                    format!(
+                        "socks/mixed inbound `{tag}` listens on non-loopback {listen} without auth = open proxy; \
+                         set auth or listen on 127.0.0.1 instead"
+                    ),
+                ));
+            }
+        }
+        if let Some(gui) = &self.gui {
+            if gui.enabled {
+                let no_token = gui.token.as_ref().map(|t| t.trim().is_empty()).unwrap_or(true);
+                let host = gui.listen.rsplit_once(':').map(|(h, _)| h).unwrap_or(gui.listen.as_str());
+                if no_token && !is_loopback_host(host) {
+                    out.push(Issue::new(
+                        format!(
+                            "Web GUI 监听非回环地址 {} 且未设 API token: 任何可达者可读日志/配置并改路由规则; \
+                             强烈建议设随机 token (如 `openssl rand -hex 16`)",
+                            gui.listen
+                        ),
+                        format!(
+                            "Web GUI listens on non-loopback {} without an API token: any reachable client can read logs/config and modify rules; set a random token (e.g. `openssl rand -hex 16`)",
+                            gui.listen
+                        ),
+                    ));
+                }
+                if no_token && gui.cors_origins.iter().any(|o| o == "*") {
+                    out.push(Issue::new(
+                        "Web GUI 未设 token 且 cors_origins 为 [\"*\"]: 任意站点都能跨源调你的 API; \
+                         请设 token 或收紧 cors_origins",
+                        "Web GUI has no token and cors_origins is [\"*\"]: any website can call your API cross-origin; set a token or narrow cors_origins",
+                    ));
+                }
+            }
+        }
+        out
     }
 
     /// 语义校验: 语法没问题但逻辑不成立的配置。
@@ -2348,6 +2637,16 @@ fn check_group_unknown_fields(
                         ),
                     ));
                 }
+                // 审计 P1-09: profile 规则里的 CIDR 同样必须合法 —— 非法项在 build_state
+                // 会令整次重载被拒 (fail closed), 提前在 check 阶段报清楚。
+                for (field, list) in [("ip_cidr", &rule.ip_cidr), ("source_ip_cidr", &rule.source_ip_cidr)] {
+                    if let Err(bad) = crate::router::parse_ip_nets(list) {
+                        issues.push(Issue::new(
+                            format!("routing.profiles[{pname}][{i}].{field} 含非法项 `{bad}` (应为 CIDR 或 IP)"),
+                            format!("routing.profiles[{pname}][{i}].{field} contains invalid entry `{bad}` (must be CIDR or IP)"),
+                        ));
+                    }
+                }
             }
         }
         // 设备分配引用的 profile 必须存在, 否则该设备的分配形同虚设 (静默不生效)。
@@ -2361,6 +2660,41 @@ fn check_group_unknown_fields(
                     format!(
                         "routing.device_profiles[{i}].profile = `{}` does not exist in routing.profiles (this device assignment will not take effect)",
                         dp.profile
+                    ),
+                ));
+            }
+            // 审计 P1-09: source_ip_cidr 必须非空且合法 —— 空源网段会让 profile 规则
+            // 退化成全局匹配 (所有源都命中), 静默破坏"不同设备不同规则"语义。
+            if dp.source_ip_cidr.is_empty() {
+                issues.push(Issue::new(
+                    format!(
+                        "routing.device_profiles[{i}].source_ip_cidr 为空 (会把 profile `{}` 的规则退化成全局匹配)",
+                        dp.profile
+                    ),
+                    format!(
+                        "routing.device_profiles[{i}].source_ip_cidr is empty (profile `{}` rules would degrade to a global match)",
+                        dp.profile
+                    ),
+                ));
+            } else if let Err(bad) = crate::router::parse_ip_nets(&dp.source_ip_cidr) {
+                issues.push(Issue::new(
+                    format!("routing.device_profiles[{i}].source_ip_cidr 含非法项 `{bad}` (应为 CIDR 或 IP)"),
+                    format!("routing.device_profiles[{i}].source_ip_cidr contains invalid entry `{bad}` (must be CIDR or IP)"),
+                ));
+            }
+        }
+
+        // gui.trusted_proxies (可信反向代理名单) 同样必须全部合法: 非法项在运行期只能
+        // 整段跳过 (fail-closed, 见 lib.rs), 静默削弱 X-Forwarded-* 信任语义 —— 必须在
+        // check/写回阶段拦死, 与 routing 的 ip_cidr 校验同款。
+        if let Some(gui) = &self.gui {
+            if let Err(bad) = crate::router::parse_ip_nets(&gui.trusted_proxies) {
+                issues.push(Issue::new(
+                    format!(
+                        "gui.trusted_proxies 含非法项 `{bad}` (应为 CIDR 或 IP, 如 10.0.0.0/8、2001:db8::/32)"
+                    ),
+                    format!(
+                        "gui.trusted_proxies contains invalid entry `{bad}` (must be CIDR or IP, e.g. 10.0.0.0/8, 2001:db8::/32)"
                     ),
                 ));
             }
@@ -2808,12 +3142,13 @@ fn check_group_unknown_fields(
                         }
                     }
                 }
-                // 容忍窗口直接推导 replay 去重桶数, 极大值会放大内存。3600s (1h) 已远超时钟漂移
-                // 与 TIME_SYNC bootstrap 所需, 上不封顶等于给配置错留个内存放大口。
-                if *auth_ts_tolerance_secs > 3600 {
+                // 容忍窗口直接推导 replay 去重桶数, 极大值会放大内存。审计 P1-09 收紧到
+                // 10..=300: 小于 10s 盖不住未同步时钟的首次 TIME_SYNC bootstrap (会锁死),
+                // 大于 300s 纯内存放大 —— 更大偏差应靠 NTP 压住, 不靠拉宽窗口。
+                if *auth_ts_tolerance_secs < 10 || *auth_ts_tolerance_secs > 300 {
                     issues.push(Issue::new(
-                        format!("mirage_server 入站 `{tag}` 的 auth_ts_tolerance_secs={auth_ts_tolerance_secs} 过大 (上限 3600s; 越大 replay 去重桶越占内存)"),
-                        format!("mirage_server inbound `{tag}` auth_ts_tolerance_secs={auth_ts_tolerance_secs} is too large (max 3600s; larger window consumes more replay cache memory)"),
+                        format!("mirage_server 入站 `{tag}` 的 auth_ts_tolerance_secs={auth_ts_tolerance_secs} 超出安全范围 (须为 10..=300; 过小盖不住首次握手时钟 bootstrap, 过大放大 replay 去重桶内存)"),
+                        format!("mirage_server inbound `{tag}` auth_ts_tolerance_secs={auth_ts_tolerance_secs} is out of safe range (must be 10..=300; too small breaks TIME_SYNC bootstrap on unsynced clocks, too large amplifies replay cache memory)"),
                     ));
                 }
                 #[cfg(not(feature = "quic"))]
@@ -3030,7 +3365,7 @@ fn check_group_unknown_fields(
                     ));
                 }
             }
-            for s in &t.geo_sources {
+            for (si, s) in t.geo_sources.iter().enumerate() {
                 if !geo_source_name_ok(&s.name) {
                     issues.push(Issue::new(
                         format!(
@@ -3041,6 +3376,61 @@ fn check_group_unknown_fields(
                             "tuning.geo_sources.name `{}` is invalid: must not be empty or contain path separators or \"..\" (could escape geodata_dir)",
                             s.name
                         ),
+                    ));
+                }
+                // 审计 P1-09: URL 必须 https (与 geo_updater 的 validate_download_url 同口径);
+                // http 仅回环地址或显式 allow_insecure_http 放行 —— 明文 http 下载 geo 规则
+                // 等于把"规则被篡改/投毒"的口子直接敞开。
+                for url in &s.url {
+                    let lower = url.to_ascii_lowercase();
+                    let ok = lower.starts_with("https://")
+                        || (s.allow_insecure_http && lower.starts_with("http://"))
+                        || is_loopback_http_url(&lower);
+                    if !ok {
+                        issues.push(Issue::new(
+                            format!(
+                                "tuning.geo_sources[{si}] (`{}`) 的 URL `{url}` 非 https: 明文 http 可被篡改/投毒; 请用 https://, 仅本地测试才设 allow_insecure_http=true",
+                                s.name
+                            ),
+                            format!(
+                                "tuning.geo_sources[{si}] (`{}`) URL `{url}` is not https: insecure http can be tampered with; use https://, or set allow_insecure_http=true for local testing only",
+                                s.name
+                            ),
+                        ));
+                    }
+                }
+            }
+            // 审计 P1-09: 填充整形方案校验 —— 格式错误运行时只回落默认 (仅 WARN),
+            // 但"区间覆盖 target=2"是协议级冲突 (1 字节 UDP/MUX 哨兵帧会被整形
+            // 撑大误判), 必须在 check 阶段拦下。(1,1) 空填充不在冲突范围, 仍允许。
+            // 注: parse_padding_scheme (cipher 层, 审计 P2) 现在对覆盖 target=2 的区间
+            // 直接整串拒绝, 故"覆盖 target=2"的精确提示需先经宽松预扫描单独识别,
+            // 不能依赖解析器返回值。
+            if let Some(scheme_str) = &t.tls_padding_scheme {
+                let mut covers_target_two = false;
+                for part in scheme_str.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+                    if let Some((lo_s, hi_s)) = part.split_once('-') {
+                        let (Ok(lo), Ok(hi)) = (
+                            lo_s.trim().parse::<usize>(),
+                            hi_s.trim().parse::<usize>(),
+                        ) else {
+                            continue;
+                        };
+                        if lo <= 2 && hi >= 2 {
+                            covers_target_two = true;
+                            issues.push(Issue::new(
+                                format!("tuning.tls_padding_scheme 区间 {lo}-{hi} 覆盖 target=2: 与 1 字节 UDP/MUX 哨兵帧冲突 (哨兵帧会被填充撑大误判); (1,1) 空填充允许"),
+                                format!("tuning.tls_padding_scheme range {lo}-{hi} covers target=2: collides with the 1-byte UDP/MUX sentinel frame; (1,1) empty padding is allowed"),
+                            ));
+                        }
+                    }
+                }
+                if !covers_target_two
+                    && crate::crypto::cipher::parse_padding_scheme(scheme_str).is_none()
+                {
+                    issues.push(Issue::new(
+                        format!("tuning.tls_padding_scheme `{scheme_str}` 格式非法 (格式 `lo-hi;lo-hi;...`, 1<=lo<=hi<=16384)"),
+                        format!("tuning.tls_padding_scheme `{scheme_str}` is invalid (format `lo-hi;lo-hi;...`, 1<=lo<=hi<=16384)"),
                     ));
                 }
             }
@@ -3393,6 +3783,225 @@ mod validation_tests {
         assert!(has(&is, "routing.defalut_outbound"), "应带嵌套路径, 实际: {is:?}");
     }
 
+    // ── 审计 P1-09: 标签枚举 variant 内未知字段检测 ──────────────────────────
+
+    /// `#[serde(tag="type")]` 枚举的 variant 对象内拼错的键会被 serde 静默吞掉
+    /// (serde_ignored 也不下钻内部标签枚举), 用户永远不知道自己配了个寂寞。
+    /// check_variant_unknown_fields 拿原始 JSON 逐键对照允许字段表报告拼错的键。
+    #[test]
+    fn variant_unknown_field_inside_tagged_enum_is_reported() {
+        // inbound variant: pfss (应为 pfs)
+        let mut v = base();
+        v["inbounds"] = serde_json::json!([
+            { "type": "socks", "tag": "in", "listen": "127.0.0.1", "port": 1080, "pfss": true }
+        ]);
+        let is = issues_of(&v);
+        assert!(has(&is, "pfss") && has(&is, "含未知字段"), "inbound variant 内拼错字段应被报: {is:?}");
+
+        // outbound variant: quic_pinn (应为 quic_pin)
+        v["inbounds"] = serde_json::json!([
+            { "type": "socks", "tag": "in", "listen": "127.0.0.1", "port": 1080 }
+        ]);
+        v["outbounds"] = serde_json::json!([
+            { "type": "direct", "tag": "direct" },
+            { "type": "mirage", "tag": "proxy", "server": "203.0.113.10", "server_port": 443,
+              "password": "pw", "camouflage_host": "www.example.com", "quic_pinn": "x" }
+        ]);
+        v["routing"]["default_outbound"] = serde_json::json!("direct");
+        let is = issues_of(&v);
+        assert!(has(&is, "quic_pinn"), "outbound variant 内拼错字段应被报: {is:?}");
+
+        // upstream variant: udp_polocy (应为 udp)
+        v["outbounds"] = serde_json::json!([
+            { "type": "direct", "tag": "direct" }
+        ]);
+        v["inbounds"] = serde_json::json!([
+            { "type": "mirage_server", "tag": "srv", "listen": "0.0.0.0", "port": 443,
+              "password": "pw",
+              "upstream": { "type": "shadowsocks", "server": "203.0.113.11", "server_port": 8388,
+                            "method": "aes-256-gcm", "password": "up", "udp_polocy": "block" } }
+        ]);
+        let is = issues_of(&v);
+        assert!(has(&is, "udp_polocy") && has(&is, "upstream"), "upstream 内拼错字段应被报: {is:?}");
+    }
+
+    /// 允许字段表必须与 serde 结构体字段同步: 覆盖全部变体的合法全字段配置
+    /// 不得产生任何 "未知字段" 误报 (防 false positive 撞合法存量配置)。
+    #[test]
+    fn variant_check_no_false_positive_on_valid_full_config() {
+        let mut v = base();
+        v["inbounds"] = serde_json::json!([
+            { "type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "port": 1080,
+              "auth": { "username": "u1", "password": "p1" } },
+            { "type": "shadowsocks", "tag": "ss-in", "listen": "127.0.0.1", "port": 1081,
+              "method": "aes-256-gcm", "password": "pw" },
+            { "type": "dns", "tag": "dns-in", "listen": "127.0.0.1", "port": 5353 },
+            { "type": "mirage_server", "tag": "srv", "listen": "0.0.0.0", "port": 443,
+              "password": "pw", "camouflage_host": "www.example.com",
+              "users": [{ "name": "alice", "password": "apw", "rate_limit_kbps": 1000,
+                          "quota_gb": 100.0, "quota_reset_day": 1 }],
+              "brutal_rate_mbps": 100, "auth_ts_tolerance_secs": 60, "pfs": true,
+              "upstream": { "type": "shadowsocks", "server": "203.0.113.11", "server_port": 8388,
+                            "method": "aes-256-gcm", "password": "up", "udp": "block" },
+              "transport": "tcp", "quic_window_mb": 8, "quic_erasure_cc": true,
+              "quic_obfs": "obfs-key", "quic_key_path": "/etc/mirage/quic_key.pem",
+              "allow_local_targets": false },
+            { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "port": 1082,
+              "auth": { "username": "u2", "password": "p2" } },
+            { "type": "transparent", "tag": "tr-in", "listen": "0.0.0.0", "port": 12345,
+              "interface": "eth0", "proxy_local": false, "dns_hijack": false }
+        ]);
+        v["outbounds"] = serde_json::json!([
+            { "type": "mirage", "tag": "proxy", "server": "203.0.113.10", "server_port": 443,
+              "password": "pw", "camouflage_host": "www.example.com", "pool_size": 8,
+              "brutal_rate_mbps": 50, "brutal_base_rtt_ms": 80, "pfs": true,
+              "transport": "tcp", "quic_window_mb": 8, "quic_erasure_cc": true,
+              "quic_sni": "www.example.com", "quic_low_src_port": true,
+              "quic_pre_packet": true, "quic_obfs": "obfs-key", "quic_pin": "pin" },
+            { "type": "shadowsocks", "tag": "ss-out", "server": "203.0.113.12", "server_port": 8388,
+              "method": "aes-256-gcm", "password": "pw", "udp": "block" },
+            { "type": "wireguard", "tag": "wg-out",
+              "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+              "peer_public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+              "endpoint": "203.0.113.13:51820", "address": "10.0.0.2", "mtu": 1420,
+              "persistent_keepalive": 25, "dns": "10.0.0.1", "udp": "tunnel" },
+            { "type": "direct", "tag": "direct" },
+            { "type": "block", "tag": "block" },
+            { "type": "urltest", "tag": "auto", "outbounds": ["proxy", "ss-out"],
+              "url": "http://www.msftconnecttest.com/connecttest.txt", "interval": 300,
+              "tolerance": 50, "test_type": "handshake" },
+            { "type": "selector", "tag": "sel", "outbounds": ["proxy", "direct"] },
+            { "type": "fallback", "tag": "fb", "outbounds": ["proxy"], "interval": 300 },
+            { "type": "load_balance", "tag": "lb", "outbounds": ["proxy", "ss-out"],
+              "strategy": "round-robin", "interval": 300 }
+        ]);
+        v["routing"]["default_outbound"] = serde_json::json!("direct");
+        let is = issues_of(&v);
+        assert!(
+            !is.iter().any(|i| i.contains("未知字段")),
+            "合法全字段配置不得报未知字段 (允许表与 serde 字段失配?): {is:?}"
+        );
+    }
+
+    /// 审计 P1-09 收紧: auth_ts_tolerance_secs 须在 10..=300 —— 小于 10s 盖不住
+    /// 未同步时钟的首次 TIME_SYNC bootstrap (会锁死), 大于 300s 纯 replay 去重桶内存放大。
+    #[test]
+    fn auth_ts_tolerance_secs_range_is_10_to_300() {
+        let srv = |tol: u64| {
+            let mut v = base();
+            v["inbounds"] = serde_json::json!([
+                { "type": "mirage_server", "tag": "srv", "listen": "0.0.0.0",
+                  "port": 443, "password": "pw", "auth_ts_tolerance_secs": tol }
+            ]);
+            v
+        };
+        for bad in [5u64, 9, 301, 3600, 99999] {
+            assert!(
+                has(&issues_of(&srv(bad)), "auth_ts_tolerance_secs"),
+                "{bad} 超出 10..=300 应被拒"
+            );
+        }
+        for ok in [10u64, 60, 300] {
+            assert!(
+                !has(&issues_of(&srv(ok)), "auth_ts_tolerance_secs"),
+                "{ok} 在 10..=300 内不该被拒"
+            );
+        }
+    }
+
+    /// 审计 P1-09: tls_padding_scheme 区间覆盖 target=2 与 1 字节 UDP/MUX 哨兵帧冲突,
+    /// 必须 check 阶段拦下; (1,1) 空填充与正常区间放行; 格式错误单独报。
+    #[test]
+    fn tls_padding_scheme_target_two_rejected_valid_ranges_ok() {
+        let scheme = |s: &str| {
+            let mut v = base();
+            v["tuning"] = serde_json::json!({ "tls_padding_scheme": s });
+            issues_of(&v)
+        };
+        for bad in ["2-4", "1-3", "2-2", "64-256;1-2"] {
+            assert!(has(&scheme(bad), "覆盖 target=2"), "`{bad}` 覆盖 target=2 应被拒");
+        }
+        for ok in ["1-1", "64-256", "1-1;64-256"] {
+            assert!(!has(&scheme(ok), "覆盖 target=2"), "`{ok}` 不该被拒");
+        }
+        assert!(has(&scheme("not-a-scheme"), "格式非法"), "格式非法应报");
+    }
+
+    /// 审计 P1-09: geo_sources 的 URL 必须 https —— 明文 http 下载 geo 规则等于把
+    /// "规则被篡改/投毒"的口子直接敞开; 仅 allow_insecure_http=true 或回环地址放行。
+    #[test]
+    fn geo_source_non_https_rejected_unless_allowed_or_loopback() {
+        let geo = |url: serde_json::Value, allow_insecure_http: bool| {
+            let mut v = base();
+            v["tuning"] = serde_json::json!({
+                "geo_sources": [{
+                    "name": "geoip", "kind": "geoip", "url": url,
+                    "allow_insecure_http": allow_insecure_http
+                }]
+            });
+            issues_of(&v)
+        };
+        // 公网地址 (RFC 5737 文档段) 明文 http: 默认拒
+        let is = geo(serde_json::json!("http://203.0.113.10/geoip.dat"), false);
+        assert!(has(&is, "非 https"), "http 源默认应被拒: {is:?}");
+        // allow_insecure_http=true: 放行
+        assert!(
+            !has(&geo(serde_json::json!("http://203.0.113.10/geoip.dat"), true), "非 https"),
+            "allow_insecure_http=true 应放行"
+        );
+        // 回环 http: 始终放行 (本地测试)
+        assert!(
+            !has(&geo(serde_json::json!("http://127.0.0.1/geoip.dat"), false), "非 https"),
+            "回环 http 应放行"
+        );
+        assert!(
+            !has(&geo(serde_json::json!("http://localhost/geoip.dat"), false), "非 https"),
+            "localhost http 应放行"
+        );
+        // https: 放行
+        assert!(
+            !has(&geo(serde_json::json!("https://203.0.113.10/geoip.dat"), false), "非 https"),
+            "https 应放行"
+        );
+    }
+
+    /// 审计 P1-09: 长度够但低熵 (重复字符/弱口令模式) 的口令同样可被字典猜解。
+    /// weak_password_warnings 须报 "熵过低", 且与字符数检查不重复 (每口令至多 1 条)。
+    #[test]
+    fn low_entropy_password_warning_fires_on_weak_patterns() {
+        // 单元级判定
+        assert!(super::is_low_entropy_password("aaaaaaaa"), "全同字符重复");
+        assert!(super::is_low_entropy_password("password123"), "含弱口令片段");
+        assert!(super::is_low_entropy_password("QWERTYUIOP"), "片段匹配应不区分大小写");
+        assert!(super::is_low_entropy_password("abcdabcd"), "8 字符仅 4 种字符");
+        assert!(!super::is_low_entropy_password(""), "空口令由字符数检查负责, 不在此重复报");
+        assert!(!super::is_low_entropy_password("aaa"), "3 个同字符不触发 (>=4 才算)");
+        assert!(!super::is_low_entropy_password("0123456789abcdef"), "16 字符 16 种字符不算低熵");
+        assert!(!super::is_low_entropy_password("correct-horse-battery-staple"), "正常长口令不算低熵");
+
+        // 集成级: 长但低熵的主口令 → 恰好 1 条 "熵过低" 告警
+        let mut v = base();
+        v["inbounds"] = serde_json::json!([
+            { "type": "mirage_server", "tag": "srv", "listen": "0.0.0.0", "port": 443,
+              "password": "passwordpasswordpassword" }
+        ]);
+        let cfg: Config = serde_json::from_value(v).unwrap();
+        let w = cfg.weak_password_warnings();
+        assert_eq!(w.len(), 1, "24 字符但含 password 片段的口令应恰报 1 条: {w:?}");
+        assert!(w[0].contains("熵过低"), "应报低熵而非字符数: {:?}", w[0]);
+
+        // 16 字符仅 4 种字符: 字符数过关但低熵 → 同样报
+        let mut v = base();
+        v["inbounds"] = serde_json::json!([
+            { "type": "mirage_server", "tag": "srv", "listen": "0.0.0.0", "port": 443,
+              "password": "abcdabcdabcdabcd" }
+        ]);
+        let cfg: Config = serde_json::from_value(v).unwrap();
+        let w = cfg.weak_password_warnings();
+        assert_eq!(w.len(), 1, "16 字符 4 种字符的口令应报 1 条低熵: {w:?}");
+        assert!(w[0].contains("熵过低"));
+    }
+
     #[test]
     fn rule_referencing_missing_outbound() {
         let mut v = base();
@@ -3728,6 +4337,37 @@ mod validation_tests {
         let dbg = format!("{g:?}");
         assert!(!dbg.contains("s3cret-token-value"), "Debug 不得输出 token 明文: {dbg}");
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn gui_trusted_proxies_defaults_and_cidr_validation() {
+        // 缺省: 不写 = 空列表 (不信任任何 X-Forwarded-* header)。
+        let mut v = base();
+        v["gui"] = serde_json::json!({ "enabled": true, "listen": "127.0.0.1:9090" });
+        let (cfg, issues) = Config::parse_with_diagnostics(&v.to_string()).unwrap();
+        let gui = cfg.gui.expect("gui 应存在");
+        assert!(gui.trusted_proxies.is_empty(), "缺省应为空列表");
+        assert!(!has(&issues, "trusted_proxies"), "合法配置不该报: {issues:?}");
+
+        // 合法 CIDR 与裸 IP (裸 IP 按 /32、/128, 与 parse_ip_nets 同语义): 无 issue + 字段真解析到。
+        v["gui"] = serde_json::json!({
+            "enabled": true, "listen": "127.0.0.1:9090",
+            "trusted_proxies": ["10.0.0.1", "10.0.0.0/8", "2001:db8::/32"]
+        });
+        let (cfg, issues) = Config::parse_with_diagnostics(&v.to_string()).unwrap();
+        let gui = cfg.gui.unwrap();
+        assert_eq!(gui.trusted_proxies, vec!["10.0.0.1", "10.0.0.0/8", "2001:db8::/32"]);
+        assert!(!has(&issues, "trusted_proxies"), "合法 IP/CIDR 不该报: {issues:?}");
+
+        // 非法 CIDR: 应被 semantic_issues 拦 (check 失败, config 写回被拒)。
+        for bad in ["10.0.0.0/999", "not-an-ip", "300.0.0.1/8"] {
+            v["gui"] = serde_json::json!({
+                "enabled": true, "listen": "127.0.0.1:9090",
+                "trusted_proxies": ["10.0.0.0/8", bad]
+            });
+            let issues = issues_of(&v);
+            assert!(has(&issues, "trusted_proxies"), "非法项 `{bad}` 应被拦: {issues:?}");
+        }
     }
 
     #[test]
@@ -4273,6 +4913,43 @@ mod profile_tests {
         assert!(
             c.semantic_issues().iter().any(|i| i.contains("nope") && i.contains("profiles")),
             "profile 规则未知出站未被拦: {:?}", c.semantic_issues()
+        );
+    }
+
+    /// 审计 P1-09: profile 规则与 device_profiles 里的 CIDR 必须合法 ——
+    /// 非法项在 build_state 会令整次重载被拒 (fail closed), 提前在 check 阶段报清楚。
+    #[test]
+    fn invalid_cidr_in_profiles_and_device_profiles_is_caught() {
+        // profile 规则的 ip_cidr 非法
+        let c = cfg(
+            r#"{ "kids": [{ "outbound": "block", "ip_cidr": ["not-a-cidr"] }] }"#,
+            r#"[]"#,
+        );
+        assert!(
+            c.semantic_issues()
+                .iter()
+                .any(|i| i.contains("profiles") && i.contains("ip_cidr") && i.contains("not-a-cidr")),
+            "profile 规则非法 ip_cidr 未被拦: {:?}", c.semantic_issues()
+        );
+        // device_profiles 的 source_ip_cidr 非法 (v4 前缀长度越界)
+        let c2 = cfg(
+            r#"{ "kids": [{ "outbound": "block" }] }"#,
+            r#"[{ "source_ip_cidr": "10.0.0.0/33", "profile": "kids" }]"#,
+        );
+        assert!(
+            c2.semantic_issues()
+                .iter()
+                .any(|i| i.contains("device_profiles") && i.contains("source_ip_cidr") && i.contains("10.0.0.0/33")),
+            "device_profiles 非法 source_ip_cidr 未被拦: {:?}", c2.semantic_issues()
+        );
+        // 合法 CIDR / 裸 IP: 不误报
+        let ok = cfg(
+            r#"{ "kids": [{ "outbound": "block", "ip_cidr": ["203.0.113.0/24", "198.51.100.7"] }] }"#,
+            r#"[{ "source_ip_cidr": "192.0.2.20/32", "profile": "kids" }]"#,
+        );
+        assert!(
+            !ok.semantic_issues().iter().any(|i| i.contains("非法项")),
+            "合法 CIDR/裸 IP 不该误报: {:?}", ok.semantic_issues()
         );
     }
 

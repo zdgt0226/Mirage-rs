@@ -635,7 +635,17 @@ async fn run_import(path: &str, uri: &str, test: bool, require_live: bool, group
         use std::io::Write;
         let _ = std::io::stdout().flush();
         // import 测活只做握手+认证 (http_probe=None), 不产生穿隧道出口流量。
-        match probe_mirage(&node.host, node.port, &node.password, &node.sni, timeout_secs, None).await {
+        match probe_mirage(
+            &node.host,
+            node.port,
+            &node.password,
+            &node.sni,
+            node.pfs.unwrap_or(false),
+            timeout_secs,
+            None,
+        )
+        .await
+        {
             ProbeOutcome::Ok { handshake_ms, .. } => println!("✓ 可用 (握手+认证 {handshake_ms}ms)"),
             ProbeOutcome::Unconfirmed { note, .. } => println!("⚠ 可达但未确认认证 —— {note}"),
             ProbeOutcome::Fail(reason) => {
@@ -977,9 +987,9 @@ async fn mixed_region_warning(root: &serde_json::Value, geoip: &GeoIpDb) -> Opti
     ))
 }
 
-/// 从配置 root 里抽出全部 mirage 出站的连接参数 (tag, host, port, password, sni)。
+/// 从配置 root 里抽出全部 mirage 出站的连接参数 (tag, host, port, password, sni, pfs)。
 /// 缺字段的条目跳过 (不是完整 mirage 出站)。供 test / import --test 复用。
-fn mirage_outbounds(root: &serde_json::Value) -> Vec<(String, String, u16, String, String)> {
+fn mirage_outbounds(root: &serde_json::Value) -> Vec<(String, String, u16, String, String, bool)> {
     let Some(arr) = root.get("outbounds").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
@@ -992,6 +1002,7 @@ fn mirage_outbounds(root: &serde_json::Value) -> Vec<(String, String, u16, Strin
                 u16::try_from(o.get("server_port")?.as_u64()?).ok()?, // 越界端口跳过, 不截断
                 o.get("password")?.as_str()?.to_string(),
                 o.get("camouflage_host")?.as_str()?.to_string(),
+                o.get("pfs").and_then(|v| v.as_bool()).unwrap_or(false),
             ))
         })
         .collect()
@@ -1040,12 +1051,13 @@ async fn run_test(path: &str, only_tag: Option<&str>, timeout_secs: u64, http_pr
     // 结果按原顺序收集后统一打印, 输出稳定。
     let http_owned = http_probe.map(|s| s.to_string());
     let mut set = tokio::task::JoinSet::new();
-    for (i, (_tag, server, port, password, sni)) in nodes.iter().enumerate() {
+    for (i, (_tag, server, port, password, sni, pfs)) in nodes.iter().enumerate() {
         let (server, password, sni) = (server.clone(), password.clone(), sni.clone());
         let port = *port;
+        let pfs = *pfs;
         let http = http_owned.clone();
         set.spawn(async move {
-            (i, probe_mirage(&server, port, &password, &sni, timeout_secs, http.as_deref()).await)
+            (i, probe_mirage(&server, port, &password, &sni, pfs, timeout_secs, http.as_deref()).await)
         });
     }
     let mut results: Vec<Option<ProbeOutcome>> =
@@ -1870,7 +1882,7 @@ mod tests {
     fn extracts_only_complete_mirage_outbounds() {
         let root = serde_json::json!({
             "outbounds": [
-                { "type": "mirage", "tag": "a", "server": "h1", "server_port": 443, "password": "p", "camouflage_host": "s1" },
+                { "type": "mirage", "tag": "a", "server": "h1", "server_port": 443, "password": "p", "camouflage_host": "s1", "pfs": true },
                 { "type": "direct", "tag": "direct" },                       // 非 mirage → 跳过
                 { "type": "mirage", "tag": "incomplete", "server": "h2" },   // 缺字段 → 跳过
                 { "type": "mirage", "tag": "b", "server": "h3", "server_port": 8443, "password": "q", "camouflage_host": "s2" }
@@ -1878,8 +1890,8 @@ mod tests {
         });
         let got = mirage_outbounds(&root);
         assert_eq!(got.len(), 2, "只抽完整的 mirage 出站");
-        assert_eq!(got[0], ("a".into(), "h1".into(), 443, "p".into(), "s1".into()));
-        assert_eq!(got[1], ("b".into(), "h3".into(), 8443, "q".into(), "s2".into()));
+        assert_eq!(got[0], ("a".into(), "h1".into(), 443, "p".into(), "s1".into(), true));
+        assert_eq!(got[1], ("b".into(), "h3".into(), 8443, "q".into(), "s2".into(), false));
     }
 
     #[test]

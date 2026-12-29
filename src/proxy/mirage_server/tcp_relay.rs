@@ -39,6 +39,17 @@ use tracing::{debug, warn};
 /// (新老客户端收到该记录都会随即关隧道, 约一个 RTT), 最多等 `REJECT_LINGER` 后再 drop。
 const REJECT_LINGER: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// P1-07: 拒绝后残留数据排空上限。拒绝路径不计配额 (不走 session_auth.charge),
+/// 不能让被拒客户端借无界帧消耗 CPU 解密; 帧数或字节数任一达限即停,
+/// REJECT_LINGER 仍是最终兜底。
+const REJECT_DRAIN_MAX_FRAMES: usize = 16;
+const REJECT_DRAIN_MAX_BYTES: usize = 64 * 1024;
+
+/// P1-07 写超时 (同 udp_relay P1-13): 单次上游写 / 隧道发送超过该时长未完成即判路径异常。
+/// timeout 会中途丢弃写 future —— 与既有"写失败"处理一致: 所在方向 break 退出并按
+/// 各自异常路径收尾 (RST/裸 EOF), 不因此发 close_notify (见文件头)。
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn reject_with_signal(
     reader: &mut crate::crypto::aead::CryptoReader<crate::proxy::tunnel::TunnelRead>,
     writer: &mut crate::crypto::aead::CryptoWriter<crate::proxy::tunnel::TunnelWrite>,
@@ -48,8 +59,20 @@ async fn reject_with_signal(
         return;
     }
     let _ = writer.shutdown_transport().await;
+    // P1-07: 有界排空 (≤16 帧且 ≤64KB), 防被拒客户端烧无界 CPU。
+    let mut drained = 0usize;
     let _ = tokio::time::timeout(REJECT_LINGER, async {
-        while reader.recv_data_borrowed().await.is_ok() {}
+        for _ in 0..REJECT_DRAIN_MAX_FRAMES {
+            match reader.recv_data_borrowed().await {
+                Ok(frame) => {
+                    drained += frame.len();
+                    if drained >= REJECT_DRAIN_MAX_BYTES {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
     })
     .await;
 }
@@ -112,7 +135,7 @@ pub(super) async fn handle_tcp_relay(
             _ = async {
                 match &*outlet {
                     crate::proxy::upstream::UpstreamOutlet::Shadowsocks(ss) => {
-                        relay_via_shadowsocks(target, initial_payload, reader, writer, ss, limits, _conn.counter()).await;
+                        relay_via_shadowsocks(target, initial_payload, reader, writer, ss, limits, allow_local_targets, _conn.counter()).await;
                     }
                     crate::proxy::upstream::UpstreamOutlet::Wireguard(wg) => {
                         relay_via_wireguard(target, initial_payload, reader, writer, wg, limits, _conn.counter()).await;
@@ -123,9 +146,22 @@ pub(super) async fn handle_tcp_relay(
         return;
     }
     debug!("Mirage Server: Connecting to TCP target {}", target);
+    // P1-07 (DNS TOCTOU): 路由阶段已解析过域名 (NeedIp) 时, 拨号钉在该 IP 上 ——
+    // 连接时重新解析可能因 DNS 重绑定 / 缓存过期得到与命中路由规则不同的 IP。
+    // connect_smart_filtered 的 IP 字面量快车道仍会对钉住的 IP 强制 egress 过滤。
+    let dial_target = match decision.resolved_ip {
+        Some(ip) => {
+            let port = crate::proxy::resolver::split_host_port(&target).map(|(_, p)| p).unwrap_or(0);
+            match ip {
+                std::net::IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+                v4 => format!("{v4}:{port}"),
+            }
+        }
+        None => target.clone(),
+    };
     // connect_smart_filtered: 60s DNS 缓存 + IP 字面量零解析快车道 + 多候选 IP 逐一带超时 + 出站 SSRF 白名单过滤 ——
     // 既有缓存(免每连接重解析), 又保证首个 IP 丢包时跳到下一个, 且拒绝内网/链路本地/云元数据目标。
-    let mut upstream = match crate::proxy::resolver::connect_smart_filtered(&target, |ip| {
+    let mut upstream = match crate::proxy::resolver::connect_smart_filtered(&dial_target, |ip| {
         crate::net_util::egress_allowed(ip, allow_local_targets)
     }).await {
         Ok(s) => s,
@@ -157,13 +193,14 @@ pub(super) async fn handle_tcp_relay(
 
     if let Some(payload) = initial_payload {
         if !payload.is_empty() {
-            if let Some(b) = &dev_buckets {
-                b.up.consume(payload.len()).await;
-            }
+            // P1-07: 先计用户配额再扣共享 IP 桶 —— 超额/吊销会话不消耗共享令牌。
             if session_auth.charge(payload.len(), true).await {
                 return;
             }
-            if upstream.write_all(&payload).await.is_err() {
+            if let Some(b) = &dev_buckets {
+                b.up.consume(payload.len()).await;
+            }
+            if crate::proxy::write_timeout(WRITE_TIMEOUT, upstream.write_all(&payload)).await.is_err() {
                 reject_with_signal(&mut reader, &mut writer, crate::crypto::aead::TARGET_UNREACHABLE_CONNECT_FAILED).await;
                 return;
             }
@@ -226,15 +263,14 @@ pub(super) async fn handle_tcp_relay(
             match crate::proxy::idle_timeout_drain(&up_clock, crate::proxy::relay_idle(), crate::proxy::DRAIN_IDLE, &dn_done_up, reader.recv_data_borrowed()).await {
                 Ok(Ok(data)) => {
                     up_clock.touch();
-                    // 限速叠加: 客户端 IP 桶与用户桶同时扣 (取更严)
-                    if let Some(b) = &up_bkt {
-                        b.up.consume(data.len()).await; // 客户端上行限速整形
-                    }
-                    // 用户上行限速 + 配额计数; 越过配额或凭据吊销即断开
+                    // P1-07: 先计用户配额再扣共享 IP 桶 (取更严) —— 超额/吊销会话不消耗共享令牌
                     if up_auth.charge(data.len(), true).await {
                         break;
                     }
-                    if up_write.write_all(data).await.is_err() {
+                    if let Some(b) = &up_bkt {
+                        b.up.consume(data.len()).await; // 客户端上行限速整形
+                    }
+                    if crate::proxy::write_timeout(WRITE_TIMEOUT, up_write.write_all(data)).await.is_err() {
                         write_failed = true;
                         break;
                     }
@@ -311,15 +347,14 @@ pub(super) async fn handle_tcp_relay(
                             Err(_) => break,
                         }
                     }
-                    // 限速叠加: 客户端 IP 桶与用户桶同时扣 (取更严)
-                    if let Some(b) = &dn_bkt {
-                        b.down.consume(total).await; // 客户端下行限速整形
-                    }
-                    // 用户下行限速 + 配额计数; 越过配额或凭据吊销即断开
+                    // P1-07: 先计用户配额再扣共享 IP 桶 (取更严) —— 超额/吊销会话不消耗共享令牌
                     if dn_auth.charge(total, false).await {
                         break;
                     }
-                    if writer.send_data(&buf[..total]).await.is_err() {
+                    if let Some(b) = &dn_bkt {
+                        b.down.consume(total).await; // 客户端下行限速整形
+                    }
+                    if crate::proxy::write_timeout(WRITE_TIMEOUT, writer.send_data(&buf[..total])).await.is_err() {
                         break;
                     }
                     dn_clock.touch();
@@ -383,11 +418,15 @@ struct UpstreamLimits {
 
 impl UpstreamLimits {
     /// 扣限速 + 计配额; 返回 true = 用户已超额或凭据已吊销, 调用方断开。
+    /// P1-07: 先计用户配额再扣共享 IP 桶 —— 超额/吊销会话不消耗共享令牌。
     async fn charge(&self, n: usize, up: bool) -> bool {
+        if self.auth.charge(n, up).await {
+            return true;
+        }
         if let Some(b) = &self.ip {
             if up { b.up.consume(n).await } else { b.down.consume(n).await }
         }
-        self.auth.charge(n, up).await
+        false
     }
 
     fn exhausted(&self) -> bool {
@@ -402,8 +441,22 @@ async fn relay_via_shadowsocks(
     mut writer: crate::crypto::aead::CryptoWriter<crate::proxy::tunnel::TunnelWrite>,
     ss: &crate::proxy::shadowsocks::SsConfig,
     limits: UpstreamLimits,
+    allow_local_targets: bool,
     counter: crate::monitor::ConnCounter,
 ) {
+    // P1-07: SS 中转不得成为 SSRF 旁路 —— 目标是 IP 字面量且不允许本地/内网目标时直接拒绝。
+    // 只检查 IP 字面量: 域名目标不在本地解析 (解析交给 SS 服务端), 也不约束运营者配置的 ss.server 本身。
+    if !allow_local_targets {
+        if let Some(ip) = crate::proxy::resolver::split_host_port(&target)
+            .and_then(|(h, _)| h.parse::<std::net::IpAddr>().ok())
+        {
+            if !crate::net_util::egress_allowed(ip, allow_local_targets) {
+                warn!("Mirage Server: SS upstream target {} egress blocked (allow_local_targets=false)", target);
+                reject_with_signal(&mut reader, &mut writer, crate::crypto::aead::TARGET_UNREACHABLE_EGRESS_BLOCKED).await;
+                return;
+            }
+        }
+    }
     debug!("Mirage Server: via SS upstream {} forwarding to {}", ss.addr(), target);
     let (mut up_read, mut up_write, up_fd) =
         match crate::proxy::shadowsocks::connect(ss, &target).await {
@@ -420,7 +473,7 @@ async fn relay_via_shadowsocks(
             if limits.charge(payload.len(), true).await {
                 return;
             }
-            if up_write.write_all(&payload).await.is_err() {
+            if crate::proxy::write_timeout(WRITE_TIMEOUT, up_write.write_all(&payload)).await.is_err() {
                 reject_with_signal(&mut reader, &mut writer, crate::crypto::aead::TARGET_UNREACHABLE_CONNECT_FAILED).await;
                 return;
             }
@@ -472,7 +525,7 @@ async fn relay_via_shadowsocks(
                     if up_lim.charge(data.len(), true).await {
                         break; // 越过配额即断开
                     }
-                    if up_write.write_all(data).await.is_err() {
+                    if crate::proxy::write_timeout(WRITE_TIMEOUT, up_write.write_all(data)).await.is_err() {
                         write_failed = true;
                         break;
                     }
@@ -521,7 +574,7 @@ async fn relay_via_shadowsocks(
                     if limits.charge(chunk.len(), false).await {
                         break; // 越过配额即断开
                     }
-                    if writer.send_data(&chunk).await.is_err() {
+                    if crate::proxy::write_timeout(WRITE_TIMEOUT, writer.send_data(&chunk)).await.is_err() {
                         break;
                     }
                     dn_clock.touch();
@@ -624,7 +677,7 @@ async fn relay_via_wireguard(
             if limits.charge(payload.len(), true).await {
                 return;
             }
-            if up_write.write_all(&payload).await.is_err() {
+            if crate::proxy::write_timeout(WRITE_TIMEOUT, up_write.write_all(&payload)).await.is_err() {
                 reject_with_signal(&mut reader, &mut writer, crate::crypto::aead::TARGET_UNREACHABLE_CONNECT_FAILED).await;
                 return;
             }
@@ -658,7 +711,7 @@ async fn relay_via_wireguard(
                     if up_lim.charge(data.len(), true).await {
                         break; // 越过配额即断开
                     }
-                    if up_write.write_all(data).await.is_err() {
+                    if crate::proxy::write_timeout(WRITE_TIMEOUT, up_write.write_all(data)).await.is_err() {
                         break;
                     }
                     up_clock.touch();
@@ -707,7 +760,7 @@ async fn relay_via_wireguard(
                     if limits.charge(n, false).await {
                         break; // 越过配额即断开
                     }
-                    if writer.send_data(&buf[..n]).await.is_err() {
+                    if crate::proxy::write_timeout(WRITE_TIMEOUT, writer.send_data(&buf[..n])).await.is_err() {
                         break;
                     }
                     dn_clock.touch();
@@ -951,6 +1004,60 @@ mod tests {
             }
             Ok(d) => panic!("不应收到正常数据: {d:?}"),
         }
+    }
+
+    /// P1-07: 拒绝后残留数据排空必须有界 (≤16 帧且 ≤64KB), 不能一直解密客户端
+    /// 无限制发来的数据直到 REJECT_LINGER (5s) 超时 —— 拒绝路径不计配额,
+    /// 无界排空会被被拒客户端用来烧服务端 CPU。
+    #[tokio::test]
+    async fn reject_with_signal_stops_after_bounded_drain() {
+        let master = [0x42u8; 32];
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, w) = s.into_split();
+            let mut reader = CryptoReader::new(TunnelRead::Tcp(r), &master, false);
+            let mut writer = CryptoWriter::new(TunnelWrite::Tcp(w), &master, false);
+            let start = std::time::Instant::now();
+            reject_with_signal(&mut reader, &mut writer, crate::crypto::aead::TARGET_UNREACHABLE_CONNECT_FAILED).await;
+            start.elapsed()
+        });
+        let c = TcpStream::connect(addr).await.unwrap();
+        let (cr, cw) = c.into_split();
+        let mut cr = CryptoReader::new(cr, &master, true);
+        let mut cw = CryptoWriter::new(cw, &master, true);
+        // 1. 先收到 target_unreachable 信号
+        let err = tokio::time::timeout(Duration::from_secs(5), cr.recv_data())
+            .await
+            .expect("不应挂死")
+            .unwrap_err();
+        assert_eq!(
+            crate::crypto::aead::target_unreachable_reason(&err),
+            Some(crate::crypto::aead::TARGET_UNREACHABLE_CONNECT_FAILED)
+        );
+        // 2. 客户端不关隧道, 持续发 200 帧 × 4KB = 800KB, 远超排空上限。
+        //    无界排空时服务端会一直解密到 REJECT_LINGER (5s) 才返回;
+        //    有界 (16 帧 = 64KB) 应立即返回。
+        let flood = tokio::spawn(async move {
+            let payload = vec![0xABu8; 4096];
+            for _ in 0..200 {
+                if cw.send_data(&payload).await.is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let elapsed = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("reject_with_signal 应在有界排空后返回, 不应挂到 REJECT_LINGER")
+            .unwrap();
+        flood.abort();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "排空应在 ≤16 帧 / ≤64KB 后停止 (实际耗时 {:?}, REJECT_LINGER 为 5s)",
+            elapsed
+        );
     }
 
     /// 出口被禁止 (SSRF / allow_local_targets=false) 时, 服务端必须发送 target_unreachable (reason=0x02)

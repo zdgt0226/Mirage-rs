@@ -41,6 +41,7 @@ struct DivertCfg {
     mtu: u32,
     fakeip_net: u32,
     fakeip_mask: u32,
+    dns_hijack: u32, // 与 src/ebpf/tc_divert.rs::DivertCfg / ebpf-src/tc_divert.c 同步 (20 字节)
 }
 unsafe impl aya::Pod for DivertCfg {}
 

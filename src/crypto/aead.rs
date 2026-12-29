@@ -40,12 +40,20 @@ pub const SESSION_INFO_V2_PFS: &[u8] = b"mirage-session-v2-pfs";
 /// `write_volatile` 保证写真实落地; `compiler_fence` 防止把密钥的后续使用重排到清零之后。
 /// 零依赖 (不引 zeroize crate), 仅用于密钥材料销毁。
 #[inline(never)]
-fn zeroize_bytes(buf: &mut [u8]) {
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
         unsafe { std::ptr::write_volatile(b, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 对 String 内容做易失性清零 (销毁口令等字符串密钥材料用)。
+/// SAFETY: `as_mut_vec` 返回与 String 内容等长的可变切片; 清零不改 len/capacity,
+/// NUL 是合法 UTF-8 字节, String 仍有效 (内容已全零, 调用方不得再读取其语义内容)。
+pub(crate) fn zeroize_string(s: &mut String) {
+    // SAFETY: 见上文文档注释。
+    unsafe { zeroize_bytes(s.as_mut_vec()) };
 }
 
 /// 生成会话主密钥 (Session Master Key)。
@@ -97,6 +105,8 @@ pub struct CryptoWriter<W: AsyncWrite + Unpin> {
     /// 保存 master + cipher_kind 供 re-key (cipher agility) 重派生密钥。
     master: [u8; 32],
     cipher_kind: Cipher,
+    /// rekey 已执行 (master 已易失性清零): 二次 rekey 会从全零 master 派生密钥, 必须 fail-closed 拒绝。
+    rekeyed: bool,
     /// 加密临时区: [chunk_bytes, content_type=0x17] → seal_in_place 后附 tag
     buffer: Vec<u8>,
     is_initiator: bool,
@@ -126,6 +136,7 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
             nonce: 0,
             master: *master_key,
             cipher_kind: Cipher::ChaCha20Poly1305,
+            rekeyed: false,
             // 预分配最大容量，杜绝运行时内存分配开销
             buffer: Vec::with_capacity(MAX_RECORD_SIZE + TAG_SIZE),
             is_initiator,
@@ -147,15 +158,27 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
     ///
     /// 防呆: 只允许从 bootstrap (ChaCha20) 切到**别的** cipher。rekey 回 ChaCha20 (含同 cipher) 一律拒绝 ——
     /// ChaCha20 的 HKDF 后缀为空, 回切会重新派生出 bootstrap 密钥且 nonce 归零 = (key,nonce) 复用。
-    pub fn rekey(&mut self, cipher: Cipher) {
+    ///
+    /// 审计 P2: 返回 `Result`, fail-closed —— 二次调用 (master 已清零) 或非法 cipher 均报错,
+    /// 而非静默 no-op; 调用方必须传播错误, 不得带着不同步的密钥继续收发。
+    pub fn rekey(&mut self, cipher: Cipher) -> Result<()> {
+        // 审计 P2: master 在首次 rekey 后已易失性清零, 二次 rekey 会从全零 master 派生密钥
+        // (密钥流损坏), 必须拒绝。
+        if self.rekeyed {
+            return Err(anyhow!("rekey refused: already rekeyed, master zeroized"));
+        }
         if cipher == self.cipher_kind || cipher == Cipher::ChaCha20Poly1305 {
             debug_assert!(false, "rekey refused: identical/bootstrap cipher {:?}", cipher);
-            return;
+            return Err(anyhow!("rekey refused: identical/bootstrap cipher {:?}", cipher));
         }
         let info: &[u8] = if self.is_initiator { b"c2s" } else { b"s2c" };
         self.cipher = expand_key(&self.master, info, cipher);
         self.cipher_kind = cipher;
         self.nonce = 0;
+        // 审计 P2: master 重派生后即不再需要, 立即易失性清零, 缩短密钥材料驻留窗口。
+        zeroize_bytes(&mut self.master);
+        self.rekeyed = true;
+        Ok(())
     }
 
     /// 当前发送 nonce。
@@ -198,15 +221,12 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
                     self.buffer.resize(target, 0); // 零填充补满至 target (收端恒剥尾零)
                 }
             } else {
-                // 第 N 条之后 (或未开 padding): 吞吐分桶随机化帧大小, 不填充。
-                let r: f64 = self.rng.f64();
-                let limit = if r <= 0.50 {
-                    16384
-                } else if r <= 0.85 {
-                    8192
-                } else {
-                    4096
-                };
+                // 第 N 条之后 (或未开 padding): 吞吐帧大小**连续**随机化, 不填充。
+                // 审计 P2: 旧版为 3 个硬分桶 (50%=16384 / 35%=8192 / 15%=4096), 记录长度
+                // 序列呈 3 处尖峰、可被流量分析识别; 改为 [4096, MAX_RECORD_SIZE] 内连续
+                // 均匀采样, 长度分布平滑无尖峰 (worst-case 帧数/开销仍被 4KB 下界约束,
+                // BufWriter 68KB 预算不变)。
+                let limit = self.rng.usize(4096..=MAX_RECORD_SIZE);
                 let end = std::cmp::min(offset + limit, plaintext.len());
                 self.buffer.extend_from_slice(&plaintext[offset..end]);
                 offset = end;
@@ -343,6 +363,8 @@ pub struct CryptoReader<R> {
     nonce: u64,
     master: [u8; 32],
     cipher_kind: Cipher,
+    /// rekey 已执行 (master 已易失性清零): 二次 rekey 必须 fail-closed 拒绝 (与 CryptoWriter 一致)。
+    rekeyed: bool,
     is_initiator: bool,
     /// 解密复用缓冲: 构造时一次性分配到最大记录尺寸, 之后每帧 read+open_in_place 都复用它,
     /// 杜绝 recv 热路径的每帧 alloc + zero-fill (见 recv_data_borrowed)。
@@ -359,6 +381,7 @@ impl<R: AsyncRead + Unpin> CryptoReader<R> {
             nonce: 0,
             master: *master_key,
             cipher_kind: Cipher::ChaCha20Poly1305,
+            rekeyed: false,
             is_initiator,
             // 一次性预分配到最大记录尺寸; 之后每帧解密复用, 热路径零 alloc/zero-fill。
             scratch: vec![0u8; MAX_RECORD_SIZE + 1 + TAG_SIZE],
@@ -371,15 +394,23 @@ impl<R: AsyncRead + Unpin> CryptoReader<R> {
 
     /// 切换 AEAD 算法 (cipher agility 协商后, 与对端 writer 的 rekey 同步)。重派生密钥 + nonce 归零。
     /// 防呆同 CryptoWriter::rekey: 拒绝同 cipher 或回切 bootstrap ChaCha20 (会复用 bootstrap 密钥+归零 nonce)。
-    pub fn rekey(&mut self, cipher: Cipher) {
+    /// 审计 P2: 返回 `Result`, fail-closed (二次调用 / 非法 cipher 报错而非静默 no-op)。
+    pub fn rekey(&mut self, cipher: Cipher) -> Result<()> {
+        if self.rekeyed {
+            return Err(anyhow!("rekey refused: already rekeyed, master zeroized"));
+        }
         if cipher == self.cipher_kind || cipher == Cipher::ChaCha20Poly1305 {
             debug_assert!(false, "rekey refused: identical/bootstrap cipher {:?}", cipher);
-            return;
+            return Err(anyhow!("rekey refused: identical/bootstrap cipher {:?}", cipher));
         }
         let info: &[u8] = if self.is_initiator { b"s2c" } else { b"c2s" };
         self.cipher = expand_key(&self.master, info, cipher);
         self.cipher_kind = cipher;
         self.nonce = 0;
+        // 审计 P2: master 重派生后立即易失性清零 (与 CryptoWriter::rekey 一致)。
+        zeroize_bytes(&mut self.master);
+        self.rekeyed = true;
+        Ok(())
     }
 
     /// 当前接收 nonce。
@@ -497,11 +528,15 @@ pub fn create_crypto_pair<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     server_random: &[u8; 32],
     is_initiator: bool,
 ) -> (CryptoReader<R>, CryptoWriter<W>) {
-    let master = derive_master(password, client_random, server_random);
-    (
+    let mut master = derive_master(password, client_random, server_random);
+    let pair = (
         CryptoReader::new(reader, &master, is_initiator),
         CryptoWriter::new(writer, &master, is_initiator),
-    )
+    );
+    // 审计 P2: 栈上 master 仅用于两端派生密钥, 返回前易失性清零, 避免会话主密钥
+    // 随栈帧残留到连接结束。
+    zeroize_bytes(&mut master);
+    pair
 }
 
 /// 前向保密 (PFS) master: 在口令派生的基础上**混入临时 X25519 ECDH 共享秘密**。
@@ -538,11 +573,14 @@ pub fn create_crypto_pair_pfs<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     ecdh: &[u8; 32],
     is_initiator: bool,
 ) -> (CryptoReader<R>, CryptoWriter<W>) {
-    let master = derive_master_pfs(password, client_random, server_random, ecdh);
-    (
+    let mut master = derive_master_pfs(password, client_random, server_random, ecdh);
+    let pair = (
         CryptoReader::new(reader, &master, is_initiator),
         CryptoWriter::new(writer, &master, is_initiator),
-    )
+    );
+    // 审计 P2: 栈上 master 仅用于两端派生密钥, 返回前易失性清零 (同 create_crypto_pair)。
+    zeroize_bytes(&mut master);
+    pair
 }
 
 #[cfg(test)]
@@ -576,8 +614,8 @@ mod rekey_tests {
         let mut w = CryptoWriter::new(a, &master, true);
         let mut r = CryptoReader::new(b, &master, false);
         if let Some(c) = rekey_to {
-            w.rekey(c);
-            r.rekey(c);
+            w.rekey(c).unwrap();
+            r.rekey(c).unwrap();
         }
         let msg = b"hello cipher agility 1234567890 payload";
         w.send_data(msg).await.unwrap();
@@ -599,9 +637,9 @@ mod rekey_tests {
     fn rekey_back_to_bootstrap_chacha_refused() {
         let (a, _b) = duplex(1024);
         let mut w = CryptoWriter::new(a, &[7u8; 32], true);
-        w.rekey(Cipher::Aes256Gcm);
+        w.rekey(Cipher::Aes256Gcm).unwrap();
         w.nonce = 5;
-        w.rekey(Cipher::ChaCha20Poly1305);
+        assert!(w.rekey(Cipher::ChaCha20Poly1305).is_err(), "回切 ChaCha 必须被拒");
         assert_eq!(w.cipher(), Cipher::Aes256Gcm, "回切 ChaCha 必须被拒");
         assert_eq!(w.nonce(), 5, "被拒的 rekey 不得动 nonce");
     }
@@ -613,7 +651,7 @@ mod rekey_tests {
         let master = [9u8; 32];
         let mut w = CryptoWriter::new(a, &master, true);
         let mut r = CryptoReader::new(b, &master, false);
-        w.rekey(Cipher::Aes256Gcm);
+        w.rekey(Cipher::Aes256Gcm).unwrap();
         w.send_data(b"boom").await.unwrap();
         assert!(r.recv_data().await.is_err(), "cipher 不同步必须解密失败");
     }
@@ -631,8 +669,8 @@ mod rekey_tests {
         }
         assert_eq!(w.nonce, 5);
         assert_eq!(r.nonce, 5);
-        w.rekey(Cipher::Aes256Gcm);
-        r.rekey(Cipher::Aes256Gcm);
+        w.rekey(Cipher::Aes256Gcm).unwrap();
+        r.rekey(Cipher::Aes256Gcm).unwrap();
         assert_eq!(w.nonce, 0, "rekey 后 writer nonce 归零");
         assert_eq!(r.nonce, 0, "rekey 后 reader nonce 归零");
         w.send_data(b"post-rekey-payload").await.unwrap();
@@ -732,7 +770,33 @@ mod rekey_tests {
         let master = [7u8; 32];
         let mut w = CryptoWriter::new(a, &master, true);
         // 初始为 ChaCha20Poly1305, 传入相同 cipher 触发防呆 debug_assert!
-        w.rekey(Cipher::ChaCha20Poly1305);
+        let _ = w.rekey(Cipher::ChaCha20Poly1305);
+    }
+
+    /// 审计 P2: rekey 二次调用必须 fail-closed —— 报错且不触碰 cipher/nonce
+    /// (master 已易失性清零, 再派生会毁密钥流), 被拒后流仍可用。
+    #[tokio::test]
+    async fn rekey_second_call_fails_closed() {
+        let (a, b) = duplex(64 * 1024);
+        let master = [7u8; 32];
+        let mut w = CryptoWriter::new(a, &master, true);
+        let mut r = CryptoReader::new(b, &master, false);
+        w.rekey(Cipher::Aes256Gcm).unwrap();
+        r.rekey(Cipher::Aes256Gcm).unwrap();
+        assert!(
+            w.rekey(Cipher::Aes256Gcm).is_err(),
+            "writer 二次 rekey 必须 fail-closed (master 已清零)"
+        );
+        assert!(
+            r.rekey(Cipher::Aes256Gcm).is_err(),
+            "reader 二次 rekey 必须 fail-closed (master 已清零)"
+        );
+        assert_eq!(w.cipher(), Cipher::Aes256Gcm, "被拒的 rekey 不得改 cipher");
+        assert_eq!(r.cipher(), Cipher::Aes256Gcm);
+        assert_eq!(w.nonce(), 0, "被拒的 rekey 不得动 nonce");
+        // 被拒后密钥流仍正常 (master 清零未影响已派生 cipher)。
+        w.send_data(b"still-alive").await.unwrap();
+        assert_eq!(&r.recv_data().await.unwrap(), b"still-alive");
     }
 }
 

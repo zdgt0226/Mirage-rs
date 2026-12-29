@@ -15,7 +15,7 @@
 //! 发出去了, 得驱动 smoltcp 生成 IP 包、再叫醒 pump 加密发送。漏了这步表现为
 //! "写成功但对端半天收不到"。
 
-use super::tunnel::{lock_inner, WgTunnel};
+use super::tunnel::{lock_inner, WgTunnel, MAX_WG_SOCKETS};
 use anyhow::{anyhow, Result};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
@@ -82,14 +82,22 @@ impl WgTcpStream {
     ///
     /// 本地端口随机取 —— smoltcp 不像内核会自动分配, 得自己给。
     pub async fn connect(tunnel: Arc<WgTunnel>, remote: std::net::SocketAddr) -> Result<Self> {
+        // 单锁原子完成: is_alive 校验 + MAX_WG_SOCKETS 封顶 + alloc_port + add + connect,
+        // 消除并发 TOCTOU 以及与 AliveDrop 的漏扫竞态。
         let handle = {
             let mut g = lock_inner(&tunnel.inner);
+            if !tunnel.is_alive() {
+                anyhow::bail!("WireGuard: tunnel pump is not alive");
+            }
+            if g.sockets.iter().count() >= MAX_WG_SOCKETS {
+                anyhow::bail!("WireGuard: tunnel socket limit reached (max {MAX_WG_SOCKETS})");
+            }
+            let local_port = tunnel.alloc_port_locked(&g.sockets);
             let sock = tcp::Socket::new(
                 tcp::SocketBuffer::new(vec![0u8; SOCK_BUF]),
                 tcp::SocketBuffer::new(vec![0u8; SOCK_BUF]),
             );
             let handle = g.sockets.add(sock);
-            let local_port = tunnel.alloc_port();
             let g = &mut *g;
             let sock = g.sockets.get_mut::<tcp::Socket>(handle);
             if let Err(e) = sock.connect(g.iface.context(), remote, local_port) {
@@ -188,10 +196,18 @@ impl AsyncRead for WgTcpStream {
                     })?,
                 )
             } else if !sock.may_recv() {
-                // 收不到且不可能再收到 = 对端关闭 = EOF (返回 Ok 且不填数据)。
-                // 必须区分"暂时没数据"与"永远没数据了": 前者 Pending, 后者 EOF。
-                // 搞混了要么连接读不到 EOF 永远挂着, 要么正常连接被误判成断开。
-                None
+                // 收不到且不可能再收到。用 recv_slice 区分两种结局:
+                // - Finished: 对端优雅 FIN 且缓冲已排空 → EOF (返回 Ok 且不填数据);
+                // - InvalidState: 连接被重置 (RST) 或异常终结 → 报 ConnectionReset。
+                // 混淆两者要么把正常连接误判成断开, 要么让被重置的连接永远挂着装优雅 EOF。
+                match sock.recv_slice(&mut []) {
+                    Err(tcp::RecvError::Finished) => None,
+                    Err(tcp::RecvError::InvalidState) => {
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
+                    }
+                    // !may_recv() 时接收缓冲必空 (否则 may_recv 为真), Ok 不会出现; 防御性按 EOF。
+                    Ok(_) => None,
+                }
             } else {
                 sock.register_recv_waker(cx.waker());
                 return Poll::Pending;
@@ -434,8 +450,16 @@ const UDP_PAYLOAD: usize = 64 * 1024;
 impl WgUdpSocket {
     /// 在隧道内绑一个本地端口并返回 socket。
     pub fn bind(tunnel: Arc<WgTunnel>) -> Result<Self> {
+        // 单锁原子完成: is_alive 校验 + MAX_WG_SOCKETS 封顶 + alloc_port + bind + add。
         let handle = {
             let mut g = lock_inner(&tunnel.inner);
+            if !tunnel.is_alive() {
+                anyhow::bail!("WireGuard: tunnel pump is not alive");
+            }
+            if g.sockets.iter().count() >= MAX_WG_SOCKETS {
+                anyhow::bail!("WireGuard: tunnel socket limit reached (max {MAX_WG_SOCKETS})");
+            }
+            let local_port = tunnel.alloc_port_locked(&g.sockets);
             let mut sock = smoltcp::socket::udp::Socket::new(
                 smoltcp::socket::udp::PacketBuffer::new(
                     vec![smoltcp::socket::udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
@@ -446,7 +470,6 @@ impl WgUdpSocket {
                     vec![0u8; UDP_PAYLOAD],
                 ),
             );
-            let local_port = tunnel.alloc_port();
             sock.bind(local_port)
                 .map_err(|e| anyhow!("WireGuard: UDP 绑定本地端口失败: {e:?}"))?;
             g.sockets.add(sock)
@@ -477,6 +500,13 @@ impl WgUdpSocket {
             let sock = g
                 .sockets
                 .get_mut::<smoltcp::socket::udp::Socket>(self.handle);
+            // 隧道已死 (pump 退出) 或 socket 已关: 此时继续 Pending 会让调用方永远挂着,
+            // 必须给明确错误让调用方重建。
+            if !sock.is_open() || !self.tunnel.is_alive() {
+                return Poll::Ready(Err(anyhow!(
+                    "WireGuard: UDP socket unavailable (closed or tunnel dead)"
+                )));
+            }
             if sock.can_recv() {
                 return Poll::Ready(
                     sock.recv_slice(buf)

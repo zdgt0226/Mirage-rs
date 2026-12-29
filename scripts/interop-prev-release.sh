@@ -45,6 +45,9 @@ TMP_DIR=$(mktemp -d -t mirage-interop.XXXXXX)
 HTTP_PID=""
 SERVER_PID=""
 CLIENT_PID=""
+SERVER2_PID=""
+CLIENT2_PID=""
+UDP_ECHO_PID=""
 
 cleanup() {
     local ec=$?
@@ -53,9 +56,15 @@ cleanup() {
     [[ -n "$CLIENT_PID" ]] && kill "$CLIENT_PID" 2>/dev/null || true
     [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true
     [[ -n "$HTTP_PID" ]] && kill "$HTTP_PID" 2>/dev/null || true
+    [[ -n "$CLIENT2_PID" ]] && kill "$CLIENT2_PID" 2>/dev/null || true
+    [[ -n "$SERVER2_PID" ]] && kill "$SERVER2_PID" 2>/dev/null || true
+    [[ -n "$UDP_ECHO_PID" ]] && kill "$UDP_ECHO_PID" 2>/dev/null || true
     wait "$CLIENT_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
     wait "$HTTP_PID" 2>/dev/null || true
+    wait "$CLIENT2_PID" 2>/dev/null || true
+    wait "$SERVER2_PID" 2>/dev/null || true
+    wait "$UDP_ECHO_PID" 2>/dev/null || true
     if [[ -d "$TMP_DIR" ]]; then
         rm -rf "$TMP_DIR"
     fi
@@ -239,3 +248,207 @@ for i in 1 2 3; do
 done
 
 echo "[✓] 全部 3 次下载均成功且数据一致！当前服务端与 Release $PREV_TAG 客户端回环互通完全正常。"
+
+# ══════════════════════════════════════════════════════════════════════════
+# Phase 2: 跨版本 pfs=true + tls_padding=true TCP 校验 + SOCKS5 UDP 转发校验
+# (复用 Phase 1 的 8MB 测试文件与老版本客户端二进制; 另起一套服务端/客户端)
+# ══════════════════════════════════════════════════════════════════════════
+echo "[*] Phase 2: 启动 pfs+tls_padding 跨版本互通校验..."
+
+SERVER2_PORT=$(get_free_port)
+SOCKS2_PORT=$(get_free_port)
+UDP_ECHO_PORT=$(get_free_port)
+
+SERVER2_CFG="$TMP_DIR/server2_config.json"
+cat > "$SERVER2_CFG" <<EOF
+{
+    "schema_version": 1,
+    "log_level": "info",
+    "tuning": {
+        "tls_padding": true,
+        "block_private_targets": false
+    },
+    "inbounds": [
+        {
+            "type": "mirage_server",
+            "tag": "server2-in",
+            "listen": "127.0.0.1",
+            "port": ${SERVER2_PORT},
+            "password": "${RANDOM_PWD}",
+            "camouflage_host": "www.apple.com",
+            "pfs": true,
+            "allow_local_targets": true
+        }
+    ],
+    "outbounds": [
+        {
+            "type": "direct",
+            "tag": "direct"
+        }
+    ],
+    "routing": {
+        "default_outbound": "direct",
+        "rules": []
+    }
+}
+EOF
+
+CLIENT2_CFG="$TMP_DIR/client2_config.json"
+cat > "$CLIENT2_CFG" <<EOF
+{
+    "schema_version": 1,
+    "log_level": "info",
+    "tuning": {
+        "tls_padding": true
+    },
+    "inbounds": [
+        {
+            "type": "socks",
+            "tag": "socks2-in",
+            "listen": "127.0.0.1",
+            "port": ${SOCKS2_PORT}
+        }
+    ],
+    "outbounds": [
+        {
+            "type": "mirage",
+            "tag": "proxy2",
+            "server": "127.0.0.1",
+            "server_port": ${SERVER2_PORT},
+            "password": "${RANDOM_PWD}",
+            "camouflage_host": "www.apple.com",
+            "pfs": true,
+            "pool_size": 2
+        }
+    ],
+    "routing": {
+        "default_outbound": "proxy2",
+        "rules": []
+    }
+}
+EOF
+
+echo "[*] 启动 Phase 2 服务端 (pfs+tls_padding, 端口: 127.0.0.1:${SERVER2_PORT})..."
+"$SERVER_BIN" server -c "$SERVER2_CFG" > "$TMP_DIR/server2.log" 2>&1 &
+SERVER2_PID=$!
+
+for _ in {1..30}; do
+    if python3 -c "import socket; s=socket.socket(); s.connect(('127.0.0.1', ${SERVER2_PORT})); s.close()" 2>/dev/null; then
+        break
+    fi
+    sleep 0.2
+done
+
+echo "[*] 启动 Phase 2 老版本客户端 (SOCKS 端口: 127.0.0.1:${SOCKS2_PORT})..."
+"$CLIENT_BIN" client -c "$CLIENT2_CFG" > "$TMP_DIR/client2.log" 2>&1 &
+CLIENT2_PID=$!
+
+for _ in {1..30}; do
+    if python3 -c "import socket; s=socket.socket(); s.connect(('127.0.0.1', ${SOCKS2_PORT})); s.close()" 2>/dev/null; then
+        break
+    fi
+    sleep 0.2
+done
+
+# Phase 2 校验 1: 经 pfs+tls_padding 隧道 1 次 8MB TCP 下载, SHA256 一致。
+echo "[*] Phase 2 校验 1: pfs+tls_padding 隧道 8MB TCP 下载..."
+DL2_FILE="$TMP_DIR/download_pfs.bin"
+if ! curl -sS --fail --max-time 60 --socks5 "127.0.0.1:${SOCKS2_PORT}" \
+    "http://127.0.0.1:${HTTP_PORT}/payload.bin" -o "$DL2_FILE"; then
+    echo "[ERROR] Phase 2 pfs+tls_padding TCP 下载失败！" >&2
+    echo "=== Phase 2 服务端日志 ===" >&2
+    cat "$TMP_DIR/server2.log" >&2
+    echo "=== Phase 2 客户端日志 ===" >&2
+    cat "$TMP_DIR/client2.log" >&2
+    exit 1
+fi
+ACTUAL_SIZE2=$(stat -c%s "$DL2_FILE")
+ACTUAL_SHA2=$(sha256sum "$DL2_FILE" | awk '{print $1}')
+if [[ "$ACTUAL_SIZE2" != "$EXPECTED_SIZE" || "$ACTUAL_SHA2" != "$EXPECTED_SHA" ]]; then
+    echo "[ERROR] Phase 2 下载校验失败: 尺寸 $ACTUAL_SIZE2 (预期 $EXPECTED_SIZE), 哈希 $ACTUAL_SHA2 (预期 $EXPECTED_SHA)" >&2
+    exit 1
+fi
+echo "     [✓] Phase 2 8MB TCP 下载通过 (大小: $ACTUAL_SIZE2 字节, 哈希一致)"
+
+# Phase 2 校验 2: SOCKS5 UDP ASSOCIATE 转发 (本地 Python UDP echo 回环)。
+UDP_ECHO_PY="$TMP_DIR/udp_echo.py"
+cat > "$UDP_ECHO_PY" <<'EOF'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+while True:
+    data, addr = s.recvfrom(65536)
+    s.sendto(data, addr)
+EOF
+
+UDP_TEST_PY="$TMP_DIR/udp_socks5_test.py"
+cat > "$UDP_TEST_PY" <<'EOF'
+import socket, struct, sys
+
+socks_port = int(sys.argv[1])
+echo_port = int(sys.argv[2])
+payload = b"mirage-interop-udp-pfs-padding-probe" * 8
+
+def recvn(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise RuntimeError("connection closed")
+        buf += chunk
+    return buf
+
+tcp = socket.create_connection(("127.0.0.1", socks_port), timeout=15)
+tcp.sendall(b"\x05\x01\x00")
+assert recvn(tcp, 2) == b"\x05\x00", "SOCKS5 greeting failed"
+# UDP ASSOCIATE (BND 地址让服务端自选)
+tcp.sendall(b"\x05\x03\x00\x01" + b"\x00\x00\x00\x00" + b"\x00\x00")
+rep = recvn(tcp, 10)
+assert rep[0] == 5 and rep[1] == 0, f"UDP ASSOCIATE failed: REP={rep[1]}"
+assert rep[2] == 0, "RSV must be 0"
+assert rep[3] == 1, f"BND.ATYP must be 0x01 (IPv4), got {rep[3]}"
+# 兼容老版本客户端 (v0.17.13 及以前 UDP ASSOCIATE 可能返回 0.0.0.0) 与新版客户端 (127.0.0.1)
+assert rep[4:8] in (socket.inet_aton("127.0.0.1"), socket.inet_aton("0.0.0.0")), f"unexpected BND.ADDR: {rep[4:8].hex()}"
+relay_port = struct.unpack("!H", rep[8:10])[0]
+
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp.bind(("127.0.0.1", 0))
+udp.settimeout(15)
+dgram = b"\x00\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", echo_port) + payload
+udp.sendto(dgram, ("127.0.0.1", relay_port))
+resp, _ = udp.recvfrom(65536)
+assert len(resp) >= 10 + len(payload), f"UDP response too short: {len(resp)}"
+assert resp[0:2] == b"\x00\x00", "response RSV must be 0"
+assert resp[2] == 0, "response FRAG must be 0"
+assert resp[3] == 1, f"response ATYP must be 0x01, got {resp[3]}"
+assert resp[10:] == payload, "UDP payload echo mismatch"
+print("UDP-OK")
+EOF
+
+echo "[*] 启动本地 Python UDP echo 服务 (127.0.0.1:${UDP_ECHO_PORT})..."
+python3 "$UDP_ECHO_PY" "$UDP_ECHO_PORT" > "$TMP_DIR/udp_echo.log" 2>&1 &
+UDP_ECHO_PID=$!
+sleep 0.5
+
+udp_ok=false
+for attempt in 1 2 3 4 5; do
+    if UDP_OUT=$(python3 "$UDP_TEST_PY" "$SOCKS2_PORT" "$UDP_ECHO_PORT" 2>&1); then
+        udp_ok=true
+        break
+    fi
+    echo "  -> UDP 校验第 ${attempt} 次尝试失败, 重试... ($UDP_OUT)"
+    sleep 1
+done
+if [[ "$udp_ok" != true ]]; then
+    echo "[ERROR] Phase 2 SOCKS5 UDP 转发校验失败！" >&2
+    echo "=== Phase 2 服务端日志 ===" >&2
+    cat "$TMP_DIR/server2.log" >&2
+    echo "=== Phase 2 客户端日志 ===" >&2
+    cat "$TMP_DIR/client2.log" >&2
+    echo "=== UDP echo 日志 ===" >&2
+    cat "$TMP_DIR/udp_echo.log" >&2
+    exit 1
+fi
+echo "     [✓] Phase 2 SOCKS5 UDP ASSOCIATE 转发通过 (BND.ADDR=127.0.0.1, 载荷原样回环)"
+
+echo "[✓] Phase 2 全部通过: 跨版本 pfs=true + tls_padding=true TCP/UDP 互通正常。"

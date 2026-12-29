@@ -147,12 +147,76 @@ where
     }
 }
 
+/// 单层展平的写操作超时组合子: 底层写错误与超时统一收敛为 `std::io::Result<T>`
+/// (超时映射为 `ErrorKind::TimedOut`), 从类型上杜绝双层 `Result<Result<()>>` 误吞内层写错。
+pub(crate) async fn write_timeout<T, E>(
+    dur: std::time::Duration,
+    fut: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> std::io::Result<T>
+where
+    E: Into<anyhow::Error>,
+{
+    match tokio::time::timeout(dur, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(std::io::Error::other(e.into())),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("write timed out after {}ms", dur.as_millis()),
+        )),
+    }
+}
+
+/// 对 `Mutex<T>` 获取写锁并在 `dur` 预算内执行异步写闭包: 锁等待与实际写共享同一截止点
+/// (整体严格不超过 `dur`, 不会像"锁一段 + 写一段各 `dur`"那样变成两倍), 展平返回单层
+/// `std::io::Result<R>` (收敛语义同 [`write_timeout`])。
+pub(crate) async fn lock_write_timeout<T, R, E, F>(
+    dur: std::time::Duration,
+    mu: &tokio::sync::Mutex<T>,
+    f: F,
+) -> std::io::Result<R>
+where
+    F: for<'a> FnOnce(
+        &'a mut T,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<R, E>> + Send + 'a>>,
+    E: Into<anyhow::Error>,
+{
+    write_timeout(dur, async move {
+        let mut guard = mu.lock().await;
+        f(&mut guard).await
+    })
+    .await
+}
+
+/// 空闲读超时的显式结果: 命名枚举一眼区分"内层 future 正常完成"与"空闲到期",
+/// 杜绝把空闲到期误当普通错误 `Err(_) => continue` (或反之) 的写法。
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "handle IdleOutcome::Idle explicitly; do not silently ignore idle timeouts"]
+pub(crate) enum IdleOutcome<T> {
+    /// `dur` 内 inner future 完成, 携带其自身结果。
+    Value(T),
+    /// `dur` 到期且 inner future 仍未完成 (空闲到期)。
+    Idle,
+}
+
+/// 读空闲超时组合子: `dur` 内 inner future 完成则 [`IdleOutcome::Value`], 否则
+/// [`IdleOutcome::Idle`]。空闲到期不是错误值, 调用方须在 match 中显式两分支处理。
+pub(crate) async fn idle_read_timeout<T>(
+    dur: std::time::Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> IdleOutcome<T> {
+    match tokio::time::timeout(dur, fut).await {
+        Ok(v) => IdleOutcome::Value(v),
+        Err(_) => IdleOutcome::Idle,
+    }
+}
+
 async fn copy_one_direction<R, W>(
     mut rd: R,
     mut wr: W,
     clock: &IdleClock,
     idle: std::time::Duration,
     progress: &std::sync::atomic::AtomicU64,
+    bucket: Option<&crate::proxy::rate_limit::TokenBucket>,
 ) -> CopyResult
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -167,6 +231,12 @@ where
             let n = rd.read(&mut buf).await?;
             if n == 0 {
                 break;
+            }
+            // P1-08: 限速整形 —— 写前消费令牌, 不足则 await 等待 → TCP 背压拖慢对端。
+            // consume 前后各 touch 一次: 限速等待本身也是连接活跃 (避免慢速大传输被 idle 误杀)。
+            if let Some(b) = bucket {
+                clock.touch();
+                b.consume(n).await;
             }
             wr.write_all(&buf[..n]).await?;
             clock.touch();
@@ -201,6 +271,24 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    copy_bidirectional_with_drain_buckets(a, b, idle, drain, None).await
+}
+
+/// 同 `copy_bidirectional_with_drain`, 另加按方向的令牌桶限速 (P1-08/P1-14)。
+/// 方向语义与 handler 各出站路径一致: a→b 消费 `buckets.up` (客户端上传),
+/// b→a 消费 `buckets.down` (下行)。`None` = 不限速 (与无限速设备行为一致)。
+/// 配了 `rate_limit_kbps` 的设备走这里而非 splice 零拷贝 (splice 绕过令牌桶)。
+pub(crate) async fn copy_bidirectional_with_drain_buckets<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle: std::time::Duration,
+    drain: std::time::Duration,
+    buckets: Option<&crate::proxy::rate_limit::DeviceBuckets>,
+) -> std::io::Result<(u64, u64)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use std::sync::atomic::{AtomicU64, Ordering};
 
     let (mut a_r, mut a_w) = tokio::io::split(a);
@@ -210,8 +298,22 @@ where
     let a2b_progress = AtomicU64::new(0);
     let b2a_progress = AtomicU64::new(0);
 
-    let a2b = copy_one_direction(&mut a_r, &mut b_w, &clock, idle, &a2b_progress);
-    let b2a = copy_one_direction(&mut b_r, &mut a_w, &clock, idle, &b2a_progress);
+    let a2b = copy_one_direction(
+        &mut a_r,
+        &mut b_w,
+        &clock,
+        idle,
+        &a2b_progress,
+        buckets.map(|b| &b.up),
+    );
+    let b2a = copy_one_direction(
+        &mut b_r,
+        &mut a_w,
+        &clock,
+        idle,
+        &b2a_progress,
+        buckets.map(|b| &b.down),
+    );
 
     tokio::pin!(a2b);
     tokio::pin!(b2a);
@@ -730,5 +832,83 @@ mod tests {
         .expect("对侧结束后应在 drain 内返回, 不应等到 idle");
         assert_eq!(res, Err(IdleElapsed));
         assert_eq!(start.elapsed(), Duration::from_secs(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_timeout_flattens_ok_inner_err_and_elapsed() {
+        // 内层 Ok: 透传值
+        let ok = write_timeout(Duration::from_secs(5), async { Ok::<u32, std::io::Error>(7) }).await;
+        assert_eq!(ok.unwrap(), 7);
+
+        // 内层 Err (非 TimedOut): 收敛为 io::Error, 不得误映射为超时
+        let inner = write_timeout(Duration::from_secs(5), async {
+            Err::<(), _>(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "boom"))
+        })
+        .await;
+        let inner = inner.unwrap_err();
+        assert_ne!(inner.kind(), std::io::ErrorKind::TimedOut);
+        assert!(inner.to_string().contains("boom"));
+
+        // 超时: ErrorKind::TimedOut
+        let timed_out = write_timeout(
+            Duration::from_millis(50),
+            async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok::<(), std::io::Error>(())
+            },
+        )
+        .await;
+        assert_eq!(timed_out.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lock_write_timeout_enforces_deadline_when_mutex_held() {
+        let mu = tokio::sync::Mutex::new(0u32);
+        // 持锁不放: 锁等待耗尽 dur 预算 → TimedOut (闭包未执行)
+        let held = mu.lock().await;
+        let timed_out = lock_write_timeout(
+            Duration::from_millis(50),
+            &mu,
+            |g| {
+                Box::pin(async move {
+                    *g += 1;
+                    Ok::<(), std::io::Error>(())
+                })
+            },
+        )
+        .await;
+        assert_eq!(timed_out.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        drop(held);
+        // 释放锁后: 正常成功且闭包生效
+        let ok = lock_write_timeout(
+            Duration::from_secs(5),
+            &mu,
+            |g| {
+                Box::pin(async move {
+                    *g += 1;
+                    Ok::<(), std::io::Error>(())
+                })
+            },
+        )
+        .await;
+        assert!(ok.is_ok());
+        assert_eq!(*mu.lock().await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_read_timeout_distinguishes_value_and_idle() {
+        // dur 内完成 → Value
+        let v = idle_read_timeout(Duration::from_secs(5), async { 42u32 }).await;
+        assert_eq!(v, IdleOutcome::Value(42));
+        // dur 到期 → Idle
+        let idle = idle_read_timeout(
+            Duration::from_millis(50),
+            async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                42u32
+            },
+        )
+        .await;
+        assert_eq!(idle, IdleOutcome::Idle);
     }
 }

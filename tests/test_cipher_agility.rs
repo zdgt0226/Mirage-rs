@@ -33,8 +33,8 @@ async fn simulate(server_agility: bool, client_new: bool, client_aes: bool, serv
                 let fin = cipher::negotiate(reported, server_aes);
                 sw.send_data(&cipher::build_cipher_ack(fin)).await.unwrap();
                 if fin != sw.cipher() {
-                    sw.rekey(fin);
-                    sr.rekey(fin);
+                    sw.rekey(fin).unwrap();
+                    sr.rekey(fin).unwrap();
                 }
                 sr.recv_data().await.unwrap() // 真 target
             } else {
@@ -57,8 +57,8 @@ async fn simulate(server_agility: bool, client_new: bool, client_aes: bool, serv
         let ack = cr.recv_data().await.unwrap();
         let fin = cipher::parse_cipher_ack(&ack).unwrap();
         if fin != cw.cipher() {
-            cw.rekey(fin);
-            cr.rekey(fin);
+            cw.rekey(fin).unwrap();
+            cr.rekey(fin).unwrap();
         }
     }
     cw.send_data(b"TARGET-example.com:443").await.unwrap();

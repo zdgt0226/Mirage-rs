@@ -16,6 +16,10 @@ pub enum ServerOutboundTarget {
 pub struct ServerRouteDecision {
     pub tag: String,
     pub target: ServerOutboundTarget,
+    /// P1-07 (DNS TOCTOU): 路由阶段为匹配 IP 类规则 (NeedIp) 而解析域名时记下的 IP。
+    /// 直连路径须把拨号钉在该 IP 上 —— 连接时重新解析可能因 DNS 重绑定 / 缓存过期
+    /// 得到与命中路由规则不同的 IP。仍受 egress 过滤约束。
+    pub resolved_ip: Option<IpAddr>,
 }
 
 pub struct ServerRouterState {
@@ -83,6 +87,7 @@ impl ServerRouterState {
                 return ServerRouteDecision {
                     tag: tag.to_string(),
                     target: ServerOutboundTarget::Upstream(outlet.clone()),
+                    resolved_ip: None,
                 };
             }
         }
@@ -92,6 +97,7 @@ impl ServerRouterState {
             return ServerRouteDecision {
                 tag: "direct".to_string(),
                 target: ServerOutboundTarget::Direct,
+                resolved_ip: None,
             };
         };
 
@@ -113,6 +119,7 @@ impl ServerRouterState {
         };
 
         // 先按域名类规则匹配，只有走到 IP 类规则（ip_cidr / geoip）且目标是域名时才解析
+        let mut resolved_ip = None;
         let tag = match router.route_decision(&req) {
             crate::router::RouteDecision::Matched(t) => t,
             crate::router::RouteDecision::Default(t) => t,
@@ -120,6 +127,7 @@ impl ServerRouterState {
                 if let Some(d) = domain {
                     if let Ok(sa) = crate::proxy::resolver::resolve_first(d, port).await {
                         req.ip = Some(sa.ip());
+                        resolved_ip = Some(sa.ip());
                     }
                 }
                 router.route(req)
@@ -136,6 +144,7 @@ impl ServerRouterState {
         ServerRouteDecision {
             tag,
             target: target_outlet,
+            resolved_ip,
         }
     }
 }
@@ -170,11 +179,13 @@ pub async fn server_route(
         ServerRouteDecision {
             tag: tag.to_string(),
             target: ServerOutboundTarget::Upstream((*up).clone()),
+            resolved_ip: None,
         }
     } else {
         ServerRouteDecision {
             tag: "direct".to_string(),
             target: ServerOutboundTarget::Direct,
+            resolved_ip: None,
         }
     }
 }
@@ -293,23 +304,30 @@ fn outlet_for(
     Ok(outlet)
 }
 
+/// SHA-256 hex 摘要: 指纹只存摘要, 绝不存明文私钥 / 口令 (P2)。
+fn sha256_hex(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
 /// WG 隧道本身的指纹 (不含 udp 策略): 只差 udp 策略的出口共用一条隧道。
+/// P2: 明文私钥 / preshared key 只作为 SHA-256 摘要的输入, 指纹本身不落明文。
 fn wg_tunnel_fingerprint(up: &crate::config::UpstreamConfig) -> Option<String> {
     match up {
         crate::config::UpstreamConfig::Wireguard {
             private_key, peer_public_key, preshared_key, endpoint, address, mtu, persistent_keepalive, udp: _, dns,
-        } => Some(format!(
+        } => Some(sha256_hex(&format!(
             "wg|{private_key}|{peer_public_key}|{preshared_key:?}|{endpoint}|{address}|{mtu:?}|{persistent_keepalive:?}|{dns:?}"
-        )),
+        ))),
         _ => None,
     }
 }
 
-/// 上游配置指纹 (含口令 / 私钥, 只在内存里比较, 不落日志)。
+/// 上游配置指纹 (SHA-256 摘要, 不含明文口令 / 私钥, 只在内存里比较, 不落日志)。
 fn upstream_fingerprint(up: &crate::config::UpstreamConfig) -> String {
     match up {
         crate::config::UpstreamConfig::Shadowsocks { server, server_port, password, method, udp } => {
-            format!("ss|{server}|{server_port}|{password}|{method}|{udp:?}")
+            sha256_hex(&format!("ss|{server}|{server_port}|{password}|{method}|{udp:?}"))
         }
         crate::config::UpstreamConfig::Wireguard { udp, .. } => {
             format!("{}|udp={udp:?}", wg_tunnel_fingerprint(up).unwrap_or_default())
@@ -473,13 +491,22 @@ pub fn build_server_router_state(
                 continue;
             }
         };
+        // P2: legacy 配置 (无 SS/WG 上游) 混入不支持的出站时, 不再整表作废 ——
+        // 规则目标可用 (direct / block / SS / WG) 就保留, 不可用的单独回落 direct。
+        // unsupported 为空时所有目标都可用, 此处不改写任何规则; unsupported 非空且非
+        // legacy 时下方直接 Err, 规则表不会生效。
+        let outbound = if usable(&r.outbound) {
+            r.outbound.clone()
+        } else {
+            "direct".to_string()
+        };
         rules.push(crate::router::Rule {
             id: i,
             mode: match r.mode {
                 Some(crate::config::RuleMode::And) => "and",
                 _ => "or",
             }.to_string(),
-            outbound: r.outbound.clone(),
+            outbound,
             domain_suffix: r.domain_suffix.clone(),
             domain_keyword: r.domain_keyword.clone(),
             domain_regex: r.domain_regex.clone(),
@@ -500,11 +527,28 @@ pub fn build_server_router_state(
         invalid.extend(unsupported);
         anyhow::bail!("Server routing configuration invalid: {}", invalid.join("; "));
     } else if !unsupported.is_empty() {
+        // P2: legacy 配置 —— 保留有效的 direct/block 规则 (上方构建时已把不支持的规则
+        // 目标回落 direct), 只把不可用的 default_outbound 也回落 direct; 不再整体忽略 routing
+        // (旧行为会让 block 规则悄悄失效)。
         tracing::warn!(
-            "Server routing references outbounds unsupported on server, and no upstream outbounds configured (treated as legacy config): ignoring routing, defaulting all to direct. {}",
+            "Server routing references outbounds unsupported on server, and no upstream outbounds configured (treated as legacy config): keeping valid direct/block rules, falling back unsupported targets to direct. {}",
             unsupported.join("; ")
         );
-        None
+        let effective_default = if usable(&default_outbound) {
+            default_outbound.clone()
+        } else {
+            "direct".to_string()
+        };
+        if rules.is_empty() && effective_default == "direct" {
+            None
+        } else {
+            Some(Arc::new(crate::router::RouterEngine::new(
+                rules,
+                effective_default,
+                geodata_dir,
+                &config.routing.geo_alias,
+            )?))
+        }
     } else if rules.is_empty() && default_outbound == "direct" {
         None // 无规则且默认直连: 不建路由引擎 (省一份 geosite), 全部直连
     } else {
@@ -922,6 +966,110 @@ mod tests {
         let state = build_server_router_state(&cfg, "", None).unwrap();
         let d = state.route(Some("srv"), "example.com:443", "tcp", None, "default").await;
         assert!(matches!(d.target, ServerOutboundTarget::Direct));
+    }
+
+    #[tokio::test]
+    async fn test_legacy_fallback_preserves_block_rules() {
+        // P2: legacy 配置 (无 SS/WG 上游) 混入不支持的出站时, 保留有效的 block/direct 规则,
+        // 只把不支持的规则目标与 default_outbound 回落 direct (旧行为整表作废会让 block 悄悄失效)。
+        let json = r#"{
+            "inbounds": [ { "type": "mirage_server", "tag": "srv", "listen": "127.0.0.1", "port": 1443, "password": "pass123456789012" } ],
+            "outbounds": [ { "type": "direct", "tag": "direct" }, { "type": "block", "tag": "reject" },
+                { "type": "mirage", "tag": "proxy", "server": "192.0.2.9", "server_port": 443, "password": "p", "camouflage_host": "example.com" } ],
+            "routing": { "default_outbound": "proxy", "rules": [
+                { "domain_suffix": ["ads.example"], "outbound": "reject" },
+                { "domain_suffix": ["vip.example"], "outbound": "proxy" } ] }
+        }"#;
+        let (cfg, _) = Config::parse_with_diagnostics(json).unwrap();
+        let state = build_server_router_state(&cfg, "", None).unwrap();
+        // block 规则保留 → 拒绝
+        let d = state.route(Some("srv"), "a.ads.example:443", "tcp", None, "default").await;
+        assert!(matches!(d.target, ServerOutboundTarget::Reject), "有效 block 规则必须保留");
+        // 不支持的规则目标 (proxy) 回落 direct
+        let d = state.route(Some("srv"), "a.vip.example:443", "tcp", None, "default").await;
+        assert_eq!(d.tag, "direct");
+        assert!(matches!(d.target, ServerOutboundTarget::Direct));
+        // 不支持的 default_outbound (proxy) 回落 direct
+        let d = state.route(Some("srv"), "other.example:443", "tcp", None, "default").await;
+        assert!(matches!(d.target, ServerOutboundTarget::Direct));
+    }
+
+    #[test]
+    fn test_fingerprints_do_not_contain_plaintext_secrets() {
+        // P2: 指纹必须是 SHA-256 摘要, 绝不存明文口令 / 私钥 / preshared key
+        let ss = crate::config::UpstreamConfig::Shadowsocks {
+            server: "192.0.2.1".into(),
+            server_port: 8388,
+            password: "super-secret-ss-password".into(),
+            method: "aes-128-gcm".into(),
+            udp: crate::config::UdpPolicy::Block,
+        };
+        let ss_fp = upstream_fingerprint(&ss);
+        assert!(!ss_fp.contains("super-secret-ss-password"), "SS 指纹不得含明文口令");
+        assert_eq!(ss_fp.len(), 64, "SS 指纹应为 SHA-256 hex 摘要");
+
+        let (sk, _) = crate::proxy::wg::generate_wg_keypair();
+        let (pk, _) = crate::proxy::wg::generate_wg_keypair();
+        let priv_key = crate::proxy::wg::encode_wg_key(&sk);
+        let peer_key = crate::proxy::wg::encode_wg_key(&pk);
+        let wg = crate::config::UpstreamConfig::Wireguard {
+            private_key: priv_key.clone(),
+            peer_public_key: peer_key.clone(),
+            preshared_key: Some("super-secret-psk".into()),
+            endpoint: "192.0.2.5:51820".into(),
+            address: "10.0.0.2".into(),
+            mtu: 1420,
+            persistent_keepalive: Some(25),
+            dns: None,
+            udp: crate::config::UdpPolicy::Tunnel,
+        };
+        let wg_fp = upstream_fingerprint(&wg);
+        assert!(!wg_fp.contains(&priv_key), "WG 指纹不得含明文私钥");
+        assert!(!wg_fp.contains(&peer_key), "WG 指纹不得含公钥");
+        assert!(!wg_fp.contains("super-secret-psk"), "WG 指纹不得含明文 preshared key");
+        let tunnel_fp = wg_tunnel_fingerprint(&wg).unwrap();
+        assert!(!tunnel_fp.contains(&priv_key), "WG 隧道指纹不得含明文私钥");
+        assert!(!tunnel_fp.contains("super-secret-psk"), "WG 隧道指纹不得含明文 preshared key");
+        assert_eq!(tunnel_fp.len(), 64, "WG 隧道指纹应为 SHA-256 hex 摘要");
+
+        // 同一配置指纹稳定 (出口复用依赖这一点), 口令不同则指纹不同
+        assert_eq!(upstream_fingerprint(&wg), wg_fp);
+        let ss2 = crate::config::UpstreamConfig::Shadowsocks {
+            server: "192.0.2.1".into(),
+            server_port: 8388,
+            password: "another-secret-password".into(),
+            method: "aes-128-gcm".into(),
+            udp: crate::config::UdpPolicy::Block,
+        };
+        assert_ne!(upstream_fingerprint(&ss2), ss_fp, "口令不同指纹应不同");
+    }
+
+    #[tokio::test]
+    async fn test_resolved_ip_carried_for_need_ip_rule() {
+        // P1-07: 路由对域名命中 IP 类规则 (NeedIp) 时, 决策携带解析出的 IP
+        // (tcp_relay 据此钉住拨号, 消除 DNS TOCTOU); 域名类规则命中不解析, resolved_ip 为 None。
+        let json = r#"{
+            "inbounds": [ { "type": "mirage_server", "tag": "srv", "listen": "127.0.0.1", "port": 1443, "password": "pass123456789012" } ],
+            "outbounds": [ { "type": "direct", "tag": "direct" },
+                { "type": "shadowsocks", "tag": "ss-up", "server": "192.0.2.1", "server_port": 8388, "method": "aes-128-gcm", "password": "testpassword12345" } ],
+            "routing": { "default_outbound": "direct", "rules": [
+                { "domain_suffix": ["vip.example"], "outbound": "ss-up" },
+                { "ip_cidr": ["127.0.0.0/8"], "outbound": "ss-up" } ] }
+        }"#;
+        let (cfg, _) = Config::parse_with_diagnostics(json).unwrap();
+        let state = build_server_router_state(&cfg, "", None).unwrap();
+        // 域名类规则命中: 无需 DNS 解析 → resolved_ip = None
+        let d = state.route(Some("srv"), "a.vip.example:443", "tcp", None, "default").await;
+        assert_eq!(d.tag, "ss-up");
+        assert_eq!(d.resolved_ip, None, "域名类规则命中不应解析, resolved_ip 应为 None");
+        // 域名命中 IP 类规则 (NeedIp): localhost 经 /etc/hosts 解析为 127.0.0.1 → resolved_ip 携带它
+        let d = state.route(Some("srv"), "localhost:443", "tcp", None, "default").await;
+        assert_eq!(d.tag, "ss-up");
+        assert_eq!(
+            d.resolved_ip,
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))),
+            "NeedIp 解析应携带 resolved_ip (拨号钉住依赖它)"
+        );
     }
 
     #[test]

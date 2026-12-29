@@ -410,7 +410,9 @@ pub async fn update_users(
         apply_reset_quota();
         return Json(json!({
             "status": "success", "written": false, "issues": issues,
-            "version": config_version(&candidate),
+            // 必须返**磁盘原文**的版本指纹: 原文件格式与 candidate (to_string_pretty 产物)
+            // 不同时两者哈希不同, 返 candidate 会让下一次带此 version 的请求永远 409。
+            "version": config_version(&content),
         }))
         .into_response();
     }
@@ -779,6 +781,7 @@ mod tests {
             rate_limiter: Arc::new(std::sync::Mutex::new(crate::api::ratelimit::RateLimiter::new())),
             is_server: true,
             gui_listen_ip: None,
+            trusted_proxies: Vec::new(),
         };
 
         // 1. dry_run = true 时, reset_quota 不执行
@@ -872,6 +875,7 @@ mod tests {
             rate_limiter: Arc::new(std::sync::Mutex::new(crate::api::ratelimit::RateLimiter::new())),
             is_server: true,
             gui_listen_ip: None,
+            trusted_proxies: Vec::new(),
         };
 
         // 1. 只改 srv1 的 alice 限额 (指定入站): 两入站限额不一致, 仍应成功 (200), 且 issues 含提示
@@ -938,6 +942,89 @@ mod tests {
         let alice: Vec<&serde_json::Value> = users.iter().filter(|u| u["name"] == "alice").collect();
         assert_eq!(alice.len(), 1, "跨入站同名用户只列一次");
         assert_eq!(alice[0]["inbounds"], serde_json::json!(["srv1", "srv2"]));
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_unchanged_returns_disk_content_version() {
+        // unchanged 分支必须返 config_version(&content) (磁盘原文) 而非 config_version(&candidate)
+        // (to_string_pretty 产物): 原文件是紧凑 JSON 时两者哈希不同, 返 candidate 会让下一次
+        // 带该 version 的请求永远 409 stale_version。
+        let temp_dir = std::env::temp_dir().join(format!("mirage_users_ver_test_{}_{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let cfg_file = temp_dir.join("config.json");
+
+        // 紧凑 JSON (与 to_string_pretty 输出必然不同 → 恰好暴露旧 bug)。
+        let initial_cfg = r#"{"schema_version":1,"inbounds":[{"type":"mirage_server","tag":"srv1","listen":"0.0.0.0","port":443,"password":"pass1","users":[{"name":"alice","password":"pa"}]}],"outbounds":[{"type":"direct","tag":"direct"}],"routing":{"default_outbound":"direct","rules":[]}}"#;
+        std::fs::write(&cfg_file, initial_cfg).unwrap();
+
+        let cfg_parsed: crate::config::Config = serde_json::from_str(initial_cfg).unwrap();
+        let router = crate::router::RouterEngine::new(
+            Vec::new(),
+            "direct".into(),
+            ".",
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        let dummy_core = Arc::new(arc_swap::ArcSwap::from_pointee(crate::config_watcher::CoreState {
+            router: Arc::new(router),
+            outbounds: Arc::new(crate::proxy::outbound::OutboundManager::new(&cfg_parsed).unwrap()),
+            advanced_dns: None,
+            auto_classify: None,
+            rate_limiter: Arc::new(crate::proxy::rate_limit::RateLimiter::from_device_profiles(&[])),
+        }));
+        let app_state = AppState {
+            state: dummy_core,
+            ebpf_engine: None,
+            xdp_engine: None,
+            config_path: cfg_file.to_str().unwrap().to_string(),
+            history: Arc::new(std::sync::RwLock::new(crate::api::state::HistoryData {
+                up: std::collections::VecDeque::new(),
+                down: std::collections::VecDeque::new(),
+                bpf: std::collections::VecDeque::new(),
+            })),
+            gui_token: None,
+            rate_limiter: Arc::new(std::sync::Mutex::new(crate::api::ratelimit::RateLimiter::new())),
+            is_server: true,
+            gui_listen_ip: None,
+            trusted_proxies: Vec::new(),
+        };
+
+        // upsert alice 同密码 → 配置内容不变 → unchanged 分支 (written=false)。
+        let req = UpdateReq {
+            version: None,
+            ops: vec![UserOp {
+                action: "upsert".into(),
+                name: "alice".into(),
+                password: Some("pa".into()),
+                ..Default::default()
+            }],
+        };
+        let resp = update_users(State(app_state.clone()), Query(DryQuery { dry_run: false }), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(body["written"], false, "同密码 upsert 应走 unchanged 分支");
+        let disk_content = std::fs::read_to_string(&cfg_file).unwrap();
+        assert_eq!(
+            body["version"],
+            config_version(&disk_content),
+            "unchanged 应返磁盘原文的版本指纹"
+        );
+
+        // 下一次请求带上该 version → 不应再 409 (旧代码返 candidate 哈希时会必 409)。
+        let req2 = UpdateReq {
+            version: Some(body["version"].as_str().unwrap().to_string()),
+            ops: vec![UserOp {
+                action: "upsert".into(),
+                name: "alice".into(),
+                password: Some("pa".into()),
+                ..Default::default()
+            }],
+        };
+        let resp2 = update_users(State(app_state), Query(DryQuery { dry_run: false }), Json(req2)).await;
+        assert_eq!(resp2.status(), StatusCode::OK, "带 unchanged 返的 version 再请求不应 409");
 
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }

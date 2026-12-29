@@ -34,4 +34,9 @@ pub struct AppState {
     pub is_server: bool,
     /// GUI 监听 IP, 用于未配置 gui_token 时防御 DNS rebinding (Host header 白名单)。
     pub gui_listen_ip: Option<std::net::IpAddr>,
+    /// 可信反向代理网段列表 (gui.trusted_proxies, 已解析为 IpNet)。仅当请求的直连源 IP
+    /// 落在其中一段内时才采信 X-Forwarded-For (认证限流按真实客户端 IP 聚合) 与
+    /// X-Forwarded-Proto (HTTPS / cookie Secure 判定); 否则这两个 header 一律忽略 (可被
+    /// 客户端伪造)。空 = 不信任任何 X-Forwarded-* header。
+    pub trusted_proxies: Vec<ipnet::IpNet>,
 }

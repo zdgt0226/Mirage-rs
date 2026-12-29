@@ -41,6 +41,8 @@ struct divert_cfg {
     __u32 mtu;         // MSS clamp: max_mss = mtu-40; 0 或 <68 表示关闭
     __be32 fakeip_net; // fake-IP 段网络地址 (网络序); 0 表示未启用 fake-IP
     __be32 fakeip_mask; // fake-IP 段掩码 (网络序); 0 关闭 ICMP echo 反射
+    __u32 dns_hijack;  // P0-07: 0/1。启用时 TCP/UDP dport==53 强制分流 (在
+                       // is_direct_dst/direct_cidr 之前检查, 私网/国内 DNS 无法绕过)
 };
 
 // TCP SYN MSS clamp: 转发的 SYN/SYN-ACK 若 MSS 选项超 (mtu-40) 则钳制, 防小 MTU
@@ -160,6 +162,19 @@ int tc_divert(struct __sk_buff *skb) {
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
+    // P0-07: 非线性 SKB (frag_list/分页) —— 仅当线性头部不足 94B (eth+IP+最大 TCP 头)
+    // 且 skb 还有更多字节时调用 bpf_skb_pull_data, 避免对 pkt_end 做减法 (BPF verifier 风险)
+    // 也避免对线性头已 >= 94B 的大包/GRO 包做多余拉取。
+    if (data + ETH_HLEN + sizeof(struct iphdr) + 60 > data_end) {
+        __u32 want = ETH_HLEN + sizeof(struct iphdr) + 60;
+        if (want > skb->len)
+            want = skb->len;
+        if (want > 0 && bpf_skb_pull_data(skb, want))
+            return TC_ACT_OK; // 拉取失败 (少见): 放行, 不阻断正常转发
+        data = (void *)(long)skb->data;
+        data_end = (void *)(long)skb->data_end;
+    }
+
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
         return TC_ACT_OK;
@@ -182,6 +197,15 @@ int tc_divert(struct __sk_buff *skb) {
     struct divert_cfg *cfg = bpf_map_lookup_elem(&tc_divert_cfg, &zero);
     if (!cfg)
         return TC_ACT_OK;
+
+    // P0-07: IPv4 分片检查 —— 置于任何 L4 头 cast 与分流判定之前。非首片 (偏移>0)
+    // 或 MF 置位的包没有完整 L4 头: cast 成 tcphdr/udph 读端口会把分片载荷当头部
+    // 误判。目的在 Fake-IP 段 → fail-closed 丢弃 (绝不泄漏到 WAN); 否则放行。
+    if (ip->frag_off & bpf_htons(0x3fff)) {
+        if (cfg->fakeip_mask && (ip->daddr & cfg->fakeip_mask) == cfg->fakeip_net)
+            return TC_ACT_SHOT;
+        return TC_ACT_OK;
+    }
 
     // fake-IP ICMP echo 本地反射 (仅 fake-IP 段, 见 reflect_icmp_echo 注释)。
     // TCP/UDP 都不是 → 不影响下方分流路径; 只在 fakeip_mask 非 0 (启用 fake-IP) 时生效。
@@ -214,12 +238,42 @@ int tc_divert(struct __sk_buff *skb) {
         }
     }
 
-    if (is_direct_dst(ip->daddr))
-        return TC_ACT_OK;
-    // 命中 geoip 直连段 → 不劫持
-    struct lpm_key k = { .prefixlen = 32, .addr = ip->daddr };
-    if (bpf_map_lookup_elem(&direct_cidr, &k))
-        return TC_ACT_OK;
+    // ── P0-07: 检查顺序重排 (全部在 is_direct_dst / direct_cidr LPM 之前) ──
+    // ① Fake-IP 段: fake-IP 地址无真实主机, 必须分流给 Mirage 监听; listener 不在
+    //    时 fail-closed 丢弃 (见下方 !sk 分支), 绝不泄漏 Fake-IP 到 WAN。
+    int in_fakeip = 0;
+    if (cfg->fakeip_mask && (ip->daddr & cfg->fakeip_mask) == cfg->fakeip_net)
+        in_fakeip = 1;
+
+    // ② dns_hijack: TCP/UDP dport==53 (且非 sport==53 的响应) 强制分流 —— 在
+    //    is_direct_dst/direct_cidr 之前检查, 私网/国内 DNS 段无法绕过 port-53 劫持。
+    //    TCP/UDP 的 L4 头前 4 字节布局相同: sport(2)+dport(2) (ihl==5 已校验)。
+    int hijack53 = 0;
+    if (cfg->dns_hijack && (ip->protocol == IPPROTO_TCP || ip->protocol == IPPROTO_UDP)) {
+        __u8 *l4 = (__u8 *)ip + sizeof(struct iphdr);
+        if ((void *)(l4 + 4) <= data_end) {
+            __be16 sport, dport;
+            __builtin_memcpy(&sport, l4, 2);
+            __builtin_memcpy(&dport, l4 + 2, 2);
+            if (dport == bpf_htons(53) && sport != bpf_htons(53))
+                hijack53 = 1;
+        }
+    }
+
+    // ③ Fake-IP 的非 TCP/UDP 流量 (ICMP echo 已在上方反射): 无法 sk_assign 给
+    //    SOCK listener → fail-closed 丢弃, 绝不泄漏到 WAN。
+    if (in_fakeip && ip->protocol != IPPROTO_TCP && ip->protocol != IPPROTO_UDP)
+        return TC_ACT_SHOT;
+
+    // ④ 直连判定: Fake-IP / 被劫持流量跳过 (强制分流); 其余走私网 + geoip 直连段。
+    if (!in_fakeip && !hijack53) {
+        if (is_direct_dst(ip->daddr))
+            return TC_ACT_OK;
+        // 命中 geoip 直连段 → 不劫持
+        struct lpm_key k = { .prefixlen = 32, .addr = ip->daddr };
+        if (bpf_map_lookup_elem(&direct_cidr, &k))
+            return TC_ACT_OK;
+    }
 
     __be16 lport = bpf_htons((__u16)cfg->listen_port);
 
@@ -241,7 +295,7 @@ int tc_divert(struct __sk_buff *skb) {
             lt.ipv4.dport = lport;
             sk = bpf_sk_lookup_tcp(skb, &lt, sizeof(lt.ipv4), BPF_F_CURRENT_NETNS, 0);
             if (!sk)
-                return TC_ACT_OK;
+                return in_fakeip ? TC_ACT_SHOT : TC_ACT_OK; // P0-07: Fake-IP fail-closed
             goto assign;
         }
         // 已建流: 仅打 mark, 交内核本地投递 + established 查找。
@@ -255,7 +309,7 @@ int tc_divert(struct __sk_buff *skb) {
         lt.ipv4.dport = lport;
         sk = bpf_sk_lookup_tcp(skb, &lt, sizeof(lt.ipv4), BPF_F_CURRENT_NETNS, 0);
         if (!sk)
-            return TC_ACT_OK;
+            return in_fakeip ? TC_ACT_SHOT : TC_ACT_OK; // P0-07: Fake-IP fail-closed
         bpf_sk_release(sk);
         skb->mark = MIRAGE_FWMARK;
         return TC_ACT_OK;
@@ -270,7 +324,7 @@ int tc_divert(struct __sk_buff *skb) {
         lt.ipv4.dport = lport;
         sk = bpf_sk_lookup_udp(skb, &lt, sizeof(lt.ipv4), BPF_F_CURRENT_NETNS, 0);
         if (!sk)
-            return TC_ACT_OK;
+            return in_fakeip ? TC_ACT_SHOT : TC_ACT_OK; // P0-07: Fake-IP fail-closed
         goto assign;
     }
     return TC_ACT_OK;

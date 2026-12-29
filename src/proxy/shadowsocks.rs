@@ -25,7 +25,6 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey};
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 /// SS 单个 chunk 的载荷长度上限 (协议规定 11 位 + 掩码, 实际 0x3FFF)。
 const MAX_CHUNK: usize = 0x3FFF;
@@ -63,20 +62,45 @@ impl SaltReplayFilter {
         }
     }
 
-    /// 查 salt 并登记: 没见过 → `true` (已登记); 见过 (两代窗口内) → `false` (重放)。
-    pub fn check_and_insert(&self, salt: &[u8]) -> bool {
+    /// 仅查询 (不登记): 两代窗口内见过该 salt → `true`。
+    /// 注意: 不得单凭此结果放行 —— 须待该连接**首个 AEAD chunk 成功解密并认证**后
+    /// 再调 [`Self::insert`] 登记 (P0-09): 未认证的随机 salt 洪水不得挤掉合法条目。
+    pub fn contains(&self, salt: &[u8]) -> bool {
+        // 中毒不 panic: 锁内只碰本结构, 持锁线程崩溃不会破坏不变量。
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.current.contains(salt) || inner.previous.contains(salt)
+    }
+
+    /// 登记 salt。**只允许在该连接首个 AEAD chunk (lenbuf + 头部/载荷) 成功解密并
+    /// 认证之后调用** (P0-09) —— 否则攻击者可用海量未认证 salt 把两代表整代冲掉。
+    pub fn insert(&self, salt: &[u8]) {
         // 中毒不 panic: 锁内只碰本结构, 持锁线程崩溃不会破坏不变量。
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.current.contains(salt) || inner.previous.contains(salt) {
-            return false;
+            return;
         }
         if inner.current.len() >= inner.max_per_gen {
             // 当前代满 → 整代滚入上一代 (旧上一代被丢弃, 总量有界)
             inner.previous = std::mem::take(&mut inner.current);
         }
         inner.current.insert(salt.to_vec());
+    }
+
+    /// 查 salt 并登记: 没见过 → `true` (已登记); 见过 (两代窗口内) → `false` (重放)。
+    /// 保留为 `contains` + `insert` 的包装 (既有单测直接调用)。**生产路径**应分开用:
+    /// 读 salt 时 `contains` 判定, 首个 AEAD chunk 认证成功后才 `insert` (P0-09)。
+    pub fn check_and_insert(&self, salt: &[u8]) -> bool {
+        if self.contains(salt) {
+            return false;
+        }
+        self.insert(salt);
         true
     }
+}
+
+/// 易失清零: 走 aead::zeroize_bytes (write_volatile + compiler_fence(SeqCst)), 避免 LLVM DSE 优化掉 Drop 清零。
+fn zeroize_vec(v: &mut [u8]) {
+    crate::crypto::aead::zeroize_bytes(v);
 }
 
 impl Default for SaltReplayFilter {
@@ -192,7 +216,7 @@ pub fn decode_ss2022_psk(b64: &str, key_len: usize) -> Result<Vec<u8>> {
 ///
 /// `block_udp` 严格说不属于"如何连 SS", 但它恰好在**存在上游时**才有意义, 且本结构
 /// 已被一路传到 control.rs 的分派点 —— 让它搭个便车比另开一条管线更简单也更不易漏。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SsConfig {
     pub server: String,
     pub port: u16,
@@ -200,6 +224,26 @@ pub struct SsConfig {
     pub method: Method,
     /// true = 拒绝 UDP 中继 (默认)。见 config::UdpPolicy 的说明。
     pub block_udp: bool,
+}
+
+impl std::fmt::Debug for SsConfig {
+    /// 手动 Debug: `password` 必须脱敏 —— derive 会把上游 SS 密码明文打印, 一旦
+    /// 配置对象进入日志/panic 输出即泄密 (P1-11)。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsConfig")
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("password", &"<redacted>")
+            .field("method", &self.method)
+            .field("block_udp", &self.block_udp)
+            .finish()
+    }
+}
+
+impl Drop for SsConfig {
+    fn drop(&mut self) {
+        crate::crypto::aead::zeroize_string(&mut self.password);
+    }
 }
 
 impl SsConfig {
@@ -224,9 +268,12 @@ pub fn evp_bytes_to_key(password: &str, key_len: usize) -> Vec<u8> {
         let mut h = Md5::new();
         h.update(&prev);
         h.update(password.as_bytes());
+        // 上一轮摘要 (中间密钥材料) 在被覆盖前先清零 (KDF 临时量, P1-11)。
+        zeroize_vec(&mut prev);
         prev = h.finalize().to_vec();
         out.extend_from_slice(&prev);
     }
+    zeroize_vec(&mut prev);
     out.truncate(key_len);
     out
 }
@@ -409,8 +456,9 @@ fn build_2022_request(target: &str, initial_payload: &[u8]) -> Result<(Vec<u8>, 
     let mut var = Vec::with_capacity(addr.len() + 2 + 64 + initial_payload.len());
     var.extend_from_slice(&addr);
     if initial_payload.is_empty() {
-        // 0..=64 的随机 padding (协议允许 0..=900, 取小段即可打散长度特征)
-        let pad_len = fastrand::usize(..65);
+        // 1..=64 的随机 padding (协议允许 1..=900, 取小段即可打散长度特征)。
+        // **绝不能为 0**: pad_len=0 会让"空载荷请求"呈现固定长度特征 (P1-11)。
+        let pad_len = fastrand::usize(1..=64);
         var.extend_from_slice(&(pad_len as u16).to_be_bytes());
         var.extend(std::iter::repeat_n(0u8, pad_len).map(|_| fastrand::u8(..)));
     } else {
@@ -469,10 +517,31 @@ pub struct SsWriter<W> {
     pending_salt: Option<Vec<u8>>,
 }
 
+impl<W> Drop for SsWriter<W> {
+    fn drop(&mut self) {
+        // 释放前清零待发 salt (密钥材料, P1-11)。
+        if let Some(mut salt) = self.pending_salt.take() {
+            zeroize_vec(&mut salt);
+        }
+    }
+}
+
 impl<W: AsyncWriteExt + Unpin> SsWriter<W> {
     /// 取回底层写半程 (如对其 `forget()` 以 RST 收尾, 见 `net_util::abort_socket`)。
     pub fn into_inner(self) -> W {
-        self.inner
+        // SsWriter 实现了 Drop (清零 pending_salt), 用 ManuallyDrop 接管后显式
+        // 清理并 drop 其余字段 (crypter/buf), 避免每次调用泄漏 16.4KB buf 与绕过 ring 密钥清零。
+        let mut md = std::mem::ManuallyDrop::new(self);
+        if let Some(mut salt) = md.pending_salt.take() {
+            zeroize_vec(&mut salt);
+        }
+        // SAFETY: md 不会被自动 drop; 先读出 inner, 再逐一 drop 剩余字段 (crypter, buf)。
+        unsafe {
+            let inner = std::ptr::read(&md.inner);
+            std::ptr::drop_in_place(&mut md.crypter);
+            std::ptr::drop_in_place(&mut md.buf);
+            inner
+        }
     }
 
     /// 关闭底层写半程 (发送 FIN)。
@@ -576,9 +645,24 @@ pub struct SsReader<R> {
     replay_filter: Option<Arc<SaltReplayFilter>>,
 }
 
+impl<R> Drop for SsReader<R> {
+    fn drop(&mut self) {
+        zeroize_vec(&mut self.master);
+        zeroize_vec(&mut self.req_salt);
+    }
+}
+
 impl<R: AsyncReadExt + Unpin> SsReader<R> {
     /// 读并解密一个 chunk。返回空 Vec 表示对端正常 EOF。
     pub async fn read_chunk(&mut self) -> std::io::Result<Vec<u8>> {
+        // 待登记 salt: 只有**首个 AEAD chunk 成功解密并认证后**才插入重放过滤器
+        // (P0-09) —— 未认证的随机 salt 洪水不得挤掉两代窗口里的合法条目。
+        let mut pending_salt: Option<Vec<u8>> = None;
+        // 重放判定: 读 salt 时只**记录**, 不立即行动 —— 必须先像无效密文路径一样
+        // 消费掉同样的 lenbuf 字节再报错, 消除按字节消耗区分两种失败方式的
+        // "字节阈值 oracle" (P0-09)。
+        let mut replay_detected = false;
+
         // 首个 chunk 之前先收下行 salt
         if self.crypter.is_none() {
             let klen = self.method.key_len();
@@ -590,19 +674,21 @@ impl<R: AsyncReadExt + Unpin> SsReader<R> {
             }
             // 服务端: 重放过滤。同一 salt 再现 = 首包重放 (见 SaltReplayFilter)。
             if let Some(filter) = &self.replay_filter {
-                if !filter.check_and_insert(&salt) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "duplicate shadowsocks salt (replay rejected)",
-                    ));
+                if filter.contains(&salt) {
+                    replay_detected = true;
                 }
             }
-            let subkey = if self.method.is_2022() {
+            let mut subkey = if self.method.is_2022() {
                 ss2022_session_key(&self.master, &salt, klen)
             } else {
                 hkdf_subkey(&self.master, &salt, klen)
             };
             self.crypter = Some(Crypter::new(self.method, &subkey));
+            // KDF 临时量: 子密钥用毕即清零 (P1-11)。
+            zeroize_vec(&mut subkey);
+            if !replay_detected {
+                pending_salt = Some(salt);
+            }
         }
 
         // SIP022: salt 之后是定长响应头 (含请求 salt 回显), 其后那段载荷的长度由它给出。
@@ -619,17 +705,35 @@ impl<R: AsyncReadExt + Unpin> SsReader<R> {
             }
             let c = self.crypter.as_mut().unwrap();
             let n = c.open(&mut hdr).map_err(|e| std::io::Error::other(e.to_string()))?;
+            // 重放判定在此行动 (与 SIP004 同理: 先消费字节、AEAD open 成功再拒)。
+            if replay_detected {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "duplicate shadowsocks salt (replay rejected)",
+                ));
+            }
+            // 定长头 = SIP022 的首个已认证 AEAD chunk → 认证成功后原子 check_and_insert,
+            // 消除双并发连接同 salt 的 TOCTOU 重放窗口 (P0-09)。
+            if let (Some(filter), Some(s)) = (&self.replay_filter, pending_salt.take()) {
+                if !filter.check_and_insert(&s) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "duplicate shadowsocks salt (replay rejected)",
+                    ));
+                }
+            }
             let plen = parse_2022_response_header(&hdr[..n], &self.req_salt)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
-            if plen == 0 {
-                return Ok(Vec::new());
+            if plen > 0 {
+                let mut body = vec![0u8; plen + TAG_LEN];
+                self.inner.read_exact(&mut body).await?;
+                let c = self.crypter.as_mut().unwrap();
+                let bl = c.open(&mut body).map_err(|e| std::io::Error::other(e.to_string()))?;
+                body.truncate(bl);
+                return Ok(body);
             }
-            let mut body = vec![0u8; plen + TAG_LEN];
-            self.inner.read_exact(&mut body).await?;
-            let c = self.crypter.as_mut().unwrap();
-            let bl = c.open(&mut body).map_err(|e| std::io::Error::other(e.to_string()))?;
-            body.truncate(bl);
-            return Ok(body);
+            // plen == 0: 头声明零长首载荷 —— **不是 EOF** (返回空 Vec 会让调用方
+            // 误判对端关闭)。继续落入下方常规 chunk 循环读后续块 (P1-11 修复)。
         }
 
         let c = self.crypter.as_mut().unwrap();
@@ -643,6 +747,14 @@ impl<R: AsyncReadExt + Unpin> SsReader<R> {
         }
         c.open(&mut lenbuf)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+        // 重放判定在此行动 (P0-09): lenbuf 已被 AEAD open, 重放与无效密文两条失败
+        // 路径消费了**相同字节**, 不存在字节阈值 oracle。
+        if replay_detected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "duplicate shadowsocks salt (replay rejected)",
+            ));
+        }
         let n = u16::from_be_bytes([lenbuf[0], lenbuf[1]]) as usize;
         if n == 0 || n > MAX_CHUNK {
             return Err(std::io::Error::other(format!(
@@ -657,6 +769,16 @@ impl<R: AsyncReadExt + Unpin> SsReader<R> {
             .open(&mut body)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         body.truncate(plen);
+        // 首个 AEAD chunk (lenbuf + 头部/载荷) 已成功解密并认证 → 原子 check_and_insert,
+        // 消除双并发连接同 salt 的 TOCTOU 重放窗口 (P0-09)。
+        if let (Some(filter), Some(s)) = (&self.replay_filter, pending_salt.take()) {
+            if !filter.check_and_insert(&s) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "duplicate shadowsocks salt (replay rejected)",
+                ));
+            }
+        }
         Ok(body)
     }
 }
@@ -711,7 +833,9 @@ pub async fn connect(
         decode_ss2022_psk(&cfg.password, key_len)?;
     }
 
-    let stream = TcpStream::connect(cfg.addr()).await?;
+    // P1-11: 用 connect_smart 取代裸 TcpStream::connect —— DNS 缓存 + IPv4 优先 +
+    // 每候选 IP 带连接超时 (PER_ATTEMPT_TIMEOUT), 避免无界挂起。
+    let stream = crate::proxy::resolver::connect_smart(&cfg.addr()).await?;
     stream.set_nodelay(true).ok();
     let fd = stream.as_raw_fd();
     let (r, w) = stream.into_split();
@@ -743,7 +867,7 @@ where
     let mut salt = vec![0u8; key_len];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
         .map_err(|_| anyhow!("failed to generate salt"))?;
-    let subkey = if cfg.method.is_2022() {
+    let mut subkey = if cfg.method.is_2022() {
         ss2022_session_key(&master, &salt, key_len)
     } else {
         hkdf_subkey(&master, &salt, key_len)
@@ -755,6 +879,8 @@ where
         buf: Vec::with_capacity(MAX_CHUNK + 2 * TAG_LEN + 2),
         pending_salt: None, // 客户端主动带 salt (下方 build_handshake 里)
     };
+    // KDF 临时量: 子密钥已拷入 Crypter (ring 内部自带 drop 清零), 用毕即清零 (P1-11)。
+    zeroize_vec(&mut subkey);
     // 整个握手 (salt + 头部) 拼成一个缓冲, **一次** write 送出 (避免握手指纹分段)。
     let handshake = build_handshake(&mut writer, cfg.method, &salt, target)?;
     writer.inner.write_all(&handshake).await?;
@@ -818,7 +944,7 @@ where
     let mut salt = vec![0u8; key_len];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
         .map_err(|_| anyhow!("failed to generate salt"))?;
-    let subkey = hkdf_subkey(&master, &salt, key_len);
+    let mut subkey = hkdf_subkey(&master, &salt, key_len);
 
     let writer = SsWriter {
         inner: write_half,
@@ -826,6 +952,8 @@ where
         buf: Vec::with_capacity(MAX_CHUNK + 2 * TAG_LEN + 2),
         pending_salt: Some(salt),
     };
+    // KDF 临时量: 子密钥已拷入 Crypter, 用毕即清零 (P1-11)。
+    zeroize_vec(&mut subkey);
     // 上行读端: crypter=None → 首个 read_chunk 懒读 client salt 派生读子密钥。SIP004 不用 req_salt。
     let reader = SsReader {
         inner: read_half,
@@ -1100,6 +1228,71 @@ mod ss2022_crypto_tests {
         assert_eq!(m.key_len(), 32);
         // 仍未实现的变体要明确报错而非静默接受
         assert!(Method::parse("2022-blake3-chacha8-poly1305").is_err());
+    }
+
+    /// P1-11: SIP022 空首载荷时 padding 长度绝不能为 0 —— pad_len=0 会让
+    /// "只建连不发数据"的请求呈现固定长度特征。反复抽样验证 ∈ [1, 64]。
+    #[test]
+    fn ss2022_empty_payload_padding_never_zero() {
+        for _ in 0..64 {
+            let (_, var) = build_2022_request("example.com:443", &[]).unwrap();
+            // var 布局: [socks 地址][pad_len: 2B BE][padding]
+            // 域名地址: ATYP(1) + 域名长度(1) + 域名 + 端口(2)
+            let addr_len = 1 + 1 + "example.com".len() + 2;
+            let pad_len = u16::from_be_bytes([var[addr_len], var[addr_len + 1]]) as usize;
+            assert!(pad_len >= 1, "pad_len 绝不能为 0 (否则空载荷请求有固定长度特征)");
+            assert!(pad_len <= 64, "取小段 1..=64 即可, 实得 {pad_len}");
+            assert_eq!(var.len(), addr_len + 2 + pad_len);
+        }
+    }
+
+    /// P1-11: SIP022 服务端响应头 `plen == 0` **不得**被当成假 EOF —— 旧实现
+    /// 直接返回空 Vec (调用方会误判对端关闭), 正确行为是继续读后续常规 chunk。
+    #[tokio::test]
+    async fn ss2022_zero_plen_is_not_false_eof() {
+        let method = Method::Ss2022Aes256Gcm;
+        let klen = method.key_len();
+        let psk = vec![0xC3u8; klen];
+        let down_salt = vec![0x7Eu8; klen]; // 服务端下行 salt (明文前缀)
+        let req_salt = vec![0x31u8; klen]; // 客户端上行 salt (响应头须回显它)
+        let subkey = ss2022_session_key(&psk, &down_salt, klen);
+
+        // 构造服务端响应线格式: [salt][AEAD(定长头, plen=0)][后续常规 chunk]
+        let mut wire = down_salt.clone();
+        let mut crypter = Crypter::new(method, &subkey);
+        {
+            let mut hdr = vec![SS2022_TYPE_SERVER];
+            hdr.extend_from_slice(&now_unix().to_be_bytes());
+            hdr.extend_from_slice(&req_salt);
+            hdr.extend_from_slice(&0u16.to_be_bytes()); // plen = 0
+            let mut sealed = hdr;
+            crypter.seal(&mut sealed).unwrap();
+            wire.extend_from_slice(&sealed);
+        }
+        // plen==0 之后没有首载荷体, 直接跟一个常规 chunk: "after"
+        {
+            let mut lenb = (5u16).to_be_bytes().to_vec();
+            crypter.seal(&mut lenb).unwrap();
+            wire.extend_from_slice(&lenb);
+            let mut body = b"after".to_vec();
+            crypter.seal(&mut body).unwrap();
+            wire.extend_from_slice(&body);
+        }
+
+        let mut r = SsReader {
+            inner: &wire[..],
+            crypter: None,
+            method,
+            master: psk,
+            req_salt,
+            ss2022_first_done: false,
+            replay_filter: None,
+        };
+        let chunk = r.read_chunk().await.unwrap();
+        assert_eq!(
+            &chunk, b"after",
+            "plen==0 不得产生假 EOF, 应继续读到后续 chunk (返回空 Vec = 被误判为对端关闭)"
+        );
     }
 }
 
@@ -1376,5 +1569,109 @@ mod handshake_shape_tests {
         .await;
         assert!(got.is_err(), "客户端发数据前服务端不应吐任何字节 (防主动探测)");
         srv.await.unwrap();
+    }
+
+    /// P1-11: SsConfig 的 Debug 必须脱敏 password —— derive 会把上游 SS 密码
+    /// 明文打印, 一旦配置对象进入日志/panic 输出即泄密。
+    #[test]
+    fn ss_config_debug_redacts_password() {
+        let cfg = SsConfig {
+            server: "ss-upstream.example.com".into(),
+            port: 8443,
+            password: "super-secret-password-123".into(),
+            method: Method::Aes256Gcm,
+            block_udp: true,
+        };
+        let out = format!("{cfg:?}");
+        assert!(
+            !out.contains("super-secret-password-123"),
+            "Debug 不得包含明文密码: {out}"
+        );
+        assert!(out.contains("<redacted>"), "password 应标记为脱敏: {out}");
+        assert!(
+            out.contains("ss-upstream.example.com"),
+            "非敏感字段应仍可见 (便于排障): {out}"
+        );
+    }
+
+    /// P0-09: 未认证的垃圾 salt 不得挤掉合法的重放过滤条目。
+    ///
+    /// 旧实现在读到 salt 时就 check_and_insert → 攻击者用海量随机 salt 连接
+    /// (每连接 2MB) 即可把两代窗口里的合法条目整代冲掉, 重放防护形同虚设。
+    /// 新实现只在首个 AEAD chunk 成功解密并认证后才登记: 垃圾连接的 salt 永远
+    /// 进不了过滤器, 合法条目安然无恙。
+    #[tokio::test]
+    async fn unauthenticated_garbage_salts_do_not_evict_valid_entries() {
+        let method = Method::Aes256Gcm;
+        let klen = method.key_len();
+        let password = "pw-garbage-test";
+        let master = evp_bytes_to_key(password, klen);
+        let filter = Arc::new(SaltReplayFilter::new(2)); // 故意用小代数, 放大旧实现的缺陷
+
+        // ── 合法连接: 已知 salt + 正确加密的首 chunk → 认证成功后登记 ──
+        let good_salt = vec![0x5Au8; klen];
+        let mut good_wire = good_salt.clone();
+        {
+            let mut w = test_writer(&mut good_wire, method, &master, &good_salt);
+            w.write_all(b"\x01\x7f\x00\x01\x00\x50") // SOCKS 地址 127.0.0.1:80
+                .await
+                .unwrap();
+        }
+        {
+            let (a, b) = tokio::io::duplex(1 << 16);
+            // 客户端持 a 两端 (写 cw → 服务端从 sr 读), 服务端持 b 两端。
+            let (cr, mut cw) = tokio::io::split(a);
+            let (sr, sw) = tokio::io::split(b);
+            // 先把完整首包写入 duplex 再交给服务端 (写端随后 drop → 服务端读到 EOF)。
+            drop(cr);
+            let write_task = tokio::spawn(async move { cw.write_all(&good_wire).await.unwrap() });
+            let (mut ssr, _ssw) =
+                server_handshake_with_filter(sr, sw, method, password, filter.clone())
+                    .await
+                    .unwrap();
+            assert!(
+                ssr.read_chunk().await.is_ok(),
+                "合法首 chunk 应解密成功"
+            );
+            write_task.await.unwrap();
+        }
+        assert!(
+            filter.contains(&good_salt),
+            "合法 salt 应在首个 chunk 认证成功后被登记"
+        );
+
+        // ── 垃圾连接洪水: 随机互异的 salt + 随机密文 → 全部 AEAD open 失败,
+        //    谁都不该被登记 → 合法条目不得被换代冲掉 (旧实现下必败) ──
+        for i in 0u16..16 {
+            let mut garbage_salt = vec![0xA5u8; klen];
+            garbage_salt[0] = i as u8; // 与 good_salt (0x5A..) 及其互异
+            let mut garbage = Vec::with_capacity(klen + 2 + TAG_LEN);
+            garbage.extend_from_slice(&garbage_salt);
+            // 伪造 lenbuf + tag: 随机字节, AEAD open 必败 (不必凑满一个完整 chunk)
+            garbage.extend(std::iter::repeat_n(0u8, 2 + TAG_LEN).map(|_| fastrand::u8(..)));
+
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let (cr, mut cw) = tokio::io::split(a);
+            let (sr, sw) = tokio::io::split(b);
+            drop(cr);
+            let write_task = tokio::spawn(async move { cw.write_all(&garbage).await.unwrap() });
+            let (mut gssr, _gssw) =
+                server_handshake_with_filter(sr, sw, method, password, filter.clone())
+                    .await
+                    .unwrap();
+            match gssr.read_chunk().await {
+                Err(e) => assert!(
+                    !e.to_string().contains("replay"),
+                    "垃圾 salt 未登记过, 不得报重放: {e}"
+                ),
+                Ok(_) => panic!("垃圾密文必须解密失败, 不能返回数据"),
+            }
+            write_task.await.unwrap();
+        }
+
+        assert!(
+            filter.contains(&good_salt),
+            "未认证的垃圾 salt 洪水不得挤掉合法条目 (P0-09)"
+        );
     }
 }
