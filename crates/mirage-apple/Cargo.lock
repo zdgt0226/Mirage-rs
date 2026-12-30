@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "mirage-rs"
-version = "0.17.13"
+version = "0.18.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
