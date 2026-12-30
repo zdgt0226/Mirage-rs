@@ -145,18 +145,28 @@ static __always_inline __u64 dns_siphash24(void *data, void *data_end,
         off += 8;
     }
 
-    // 尾部: <8 剩余字节 (小端, 补零) + 总长度 (len & 0xff) << 56。
-    // 仅展开这 8 次小循环, 避免 LLVM 对循环变量做强度削弱生成 `pkt_end += 1` (BPF verifier 禁止对 pkt_end 做指针运算)。
+    // 尾部: 剩余 <8 字节 (小端, 补零) + 总长度 (len & 0xff) << 56。
+    // 显式展开 7 步 + 编译器屏障, 彻底阻止 LLVM SCEV 生成非法的 `pkt_end += 1` 指令
+    // (BPF verifier 严格禁止对 pkt_end 寄存器做任何指针算术)。
     __u64 b = 0;
-    #pragma unroll
-    for (int i = 0; i < 8; i++) {
-        if (off + (__u32)i >= end)
-            break;
-        if (data + off + (__u32)i + 1 > data_end)
-            return 0;
-        __u8 c = dns_ascii_lower(*((__u8 *)(data + off + (__u32)i)));
-        b |= (__u64)c << (8 * i);
-    }
+    #define DNS_TAIL_BYTE(idx)                                                 \
+        do {                                                                   \
+            if (off + (__u32)(idx) < end) {                                    \
+                __u8 *tp = (__u8 *)(data + off + (__u32)(idx));                \
+                asm volatile("" : "+r"(tp));                                   \
+                if ((void *)(tp + 1) > data_end)                               \
+                    return 0;                                                  \
+                b |= (__u64)dns_ascii_lower(*tp) << (8 * (idx));               \
+            }                                                                  \
+        } while (0)
+    DNS_TAIL_BYTE(0);
+    DNS_TAIL_BYTE(1);
+    DNS_TAIL_BYTE(2);
+    DNS_TAIL_BYTE(3);
+    DNS_TAIL_BYTE(4);
+    DNS_TAIL_BYTE(5);
+    DNS_TAIL_BYTE(6);
+    #undef DNS_TAIL_BYTE
     b |= (__u64)((end - start) & 0xff) << 56;
     v3 ^= b;
     DNS_SIP_ROUND();
