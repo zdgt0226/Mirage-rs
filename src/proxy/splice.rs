@@ -73,6 +73,8 @@ fn acquire_splice_slot() -> bool {
 
 fn release_splice_slot() {
     // saturating_sub: 测试 hook 重置槽位后, 在飞 splice 完成时不会下溢成天文数字.
+    // 新版 Rust (1.100+) 将 fetch_update 改名 try_update 并标记弃用; 保留旧名以兼容旧工具链。
+    #[allow(deprecated)]
     let _ = SPLICE_ACTIVE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
         Some(v.saturating_sub(1))
     });

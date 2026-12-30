@@ -38,9 +38,9 @@ fn siphash24(k0: u64, k1: u64, msg: &[u8]) -> u64 {
     let mut v3 = k1 ^ 0x7465_6462_7974_6573;
     let len = msg.len();
 
-    let mut blocks = msg.chunks_exact(8);
-    for chunk in &mut blocks {
-        let m = u64::from_le_bytes(chunk.try_into().unwrap());
+    let (blocks, remainder) = msg.as_chunks::<8>();
+    for chunk in blocks {
+        let m = u64::from_le_bytes(*chunk);
         v3 ^= m;
         sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
         sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
@@ -49,7 +49,7 @@ fn siphash24(k0: u64, k1: u64, msg: &[u8]) -> u64 {
 
     // 尾部: <8 剩余字节 (小端, 补零) + 总长度 (len & 0xff) << 56。
     let mut b = 0u64;
-    for (i, &byte) in blocks.remainder().iter().enumerate() {
+    for (i, &byte) in remainder.iter().enumerate() {
         b |= (byte as u64) << (8 * i);
     }
     b |= ((len & 0xff) as u64) << 56;
