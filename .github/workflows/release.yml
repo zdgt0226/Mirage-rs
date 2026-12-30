@@ -194,8 +194,10 @@ jobs:
               echo "✓ musl static verified (no PT_INTERP)"
           fi
 
-          # 3. 64-bit targets (x86_64 / aarch64) must keep PIE (ET_DYN) + RELRO (+ BIND_NOW on musl)
-          if [[ "$target" == x86_64-* || "$target" == aarch64-* ]]; then
+          # 3. 64-bit PIE-capable targets (x86_64-* and aarch64-gnu) must keep PIE (ET_DYN) + RELRO (+ BIND_NOW on musl).
+          # Note: cross-rs's aarch64-unknown-linux-musl container links static ET_EXEC (no static-pie rcrt1.o),
+          # so it is verified for NX stack + static no-PT_INTERP above.
+          if [[ "$target" == x86_64-* || "$target" == aarch64-unknown-linux-gnu ]]; then
               echo "$ehdr" | grep -qE 'Type:[[:space:]]+DYN' \
                   || { echo "FATAL: $artifact is not PIE (expected ET_DYN)" >&2; exit 1; }
               echo "$phdr" | grep -qw 'GNU_RELRO' \
