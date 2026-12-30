@@ -146,7 +146,9 @@ static __always_inline __u64 dns_siphash24(void *data, void *data_end,
     }
 
     // 尾部: <8 剩余字节 (小端, 补零) + 总长度 (len & 0xff) << 56。
+    // 仅展开这 8 次小循环, 避免 LLVM 对循环变量做强度削弱生成 `pkt_end += 1` (BPF verifier 禁止对 pkt_end 做指针运算)。
     __u64 b = 0;
+    #pragma unroll
     for (int i = 0; i < 8; i++) {
         if (off + (__u32)i >= end)
             break;

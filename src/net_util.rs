@@ -36,16 +36,24 @@ pub fn set_tcp_notsent_lowat(fd: std::os::fd::RawFd, bytes: u32) {
         target_os = "macos",
         target_os = "ios"
     ))]
-    // SAFETY: fd 由调用方持有的有效 TcpStream 提供; val 与长度与 setsockopt 契约一致。
-    unsafe {
-        let val: libc::c_int = bytes as libc::c_int;
-        let _ = libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_NOTSENT_LOWAT,
-            &val as *const libc::c_int as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
+    {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const OPT_TCP_NOTSENT_LOWAT: libc::c_int = libc::TCP_NOTSENT_LOWAT;
+        // Darwin <netinet/tcp.h>: #define TCP_NOTSENT_LOWAT 0x201 (libc crate 未导出该常量)
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        const OPT_TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+
+        // SAFETY: fd 由调用方持有的有效 TcpStream 提供; val 与长度与 setsockopt 契约一致。
+        unsafe {
+            let val: libc::c_int = bytes as libc::c_int;
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                OPT_TCP_NOTSENT_LOWAT,
+                &val as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
     }
     #[cfg(not(any(
         target_os = "linux",
