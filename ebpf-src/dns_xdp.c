@@ -112,76 +112,6 @@ static __always_inline __u8 dns_ascii_lower(__u8 c) {
 }
 
 // 对包内内容字节区间 [start, end) 跑一遍 SipHash-2-4 (不展开循环, 避免 26K+ 指令膨胀)。
-// 每个字节先做 ASCII 小写规整 (label 长度字节 <= 63, 与 'A'..'Z' 65..90 不交), 与用户态
-// Rust hash_domain() 逐字节一致 (含 0x20 大小写混合查询)。
-static __always_inline __u64 dns_siphash24(void *data, void *data_end,
-                                           __u32 start, __u32 end,
-                                           __u64 k0, __u64 k1) {
-    __u64 v0 = k0 ^ 0x736f6d6570736575ULL;
-    __u64 v1 = k1 ^ 0x646f72616e646f6dULL;
-    __u64 v2 = k0 ^ 0x6c7967656e657261ULL;
-    __u64 v3 = k1 ^ 0x7465646279746573ULL;
-    __u32 off = start;
-
-    // 整 8 字节块 (小端, ASCII 小写规整)。
-    for (int i = 0; i < 32; i++) {
-        if (off + 8 > end)
-            break;
-        if (data + off + 8 > data_end)
-            return 0;
-        __u8 *p = (__u8 *)(data + off);
-        __u64 m = (__u64)dns_ascii_lower(p[0])
-                | ((__u64)dns_ascii_lower(p[1]) << 8)
-                | ((__u64)dns_ascii_lower(p[2]) << 16)
-                | ((__u64)dns_ascii_lower(p[3]) << 24)
-                | ((__u64)dns_ascii_lower(p[4]) << 32)
-                | ((__u64)dns_ascii_lower(p[5]) << 40)
-                | ((__u64)dns_ascii_lower(p[6]) << 48)
-                | ((__u64)dns_ascii_lower(p[7]) << 56);
-        v3 ^= m;
-        DNS_SIP_ROUND();
-        DNS_SIP_ROUND();
-        v0 ^= m;
-        off += 8;
-    }
-
-    // 尾部: 剩余 <8 字节 (小端, 补零) + 总长度 (len & 0xff) << 56。
-    // 显式展开 7 步 + 编译器屏障, 彻底阻止 LLVM SCEV 生成非法的 `pkt_end += 1` 指令
-    // (BPF verifier 严格禁止对 pkt_end 寄存器做任何指针算术)。
-    __u64 b = 0;
-    #define DNS_TAIL_BYTE(idx)                                                 \
-        do {                                                                   \
-            if (off + (__u32)(idx) < end) {                                    \
-                __u8 *tp = (__u8 *)(data + off + (__u32)(idx));                \
-                asm volatile("" : "+r"(tp));                                   \
-                if ((void *)(tp + 1) > data_end)                               \
-                    return 0;                                                  \
-                b |= (__u64)dns_ascii_lower(*tp) << (8 * (idx));               \
-            }                                                                  \
-        } while (0)
-    DNS_TAIL_BYTE(0);
-    DNS_TAIL_BYTE(1);
-    DNS_TAIL_BYTE(2);
-    DNS_TAIL_BYTE(3);
-    DNS_TAIL_BYTE(4);
-    DNS_TAIL_BYTE(5);
-    DNS_TAIL_BYTE(6);
-    #undef DNS_TAIL_BYTE
-    b |= (__u64)((end - start) & 0xff) << 56;
-    v3 ^= b;
-    DNS_SIP_ROUND();
-    DNS_SIP_ROUND();
-    v0 ^= b;
-
-    // 最终化: 4 轮。
-    v2 ^= 0xff;
-    DNS_SIP_ROUND();
-    DNS_SIP_ROUND();
-    DNS_SIP_ROUND();
-    DNS_SIP_ROUND();
-    return v0 ^ v1 ^ v2 ^ v3;
-}
-
 static __always_inline int hash_domain(void *data, void *data_end, __u32 *offset,
                                        struct dns_hash_key *out) {
     __u32 zero = 0;
@@ -190,19 +120,51 @@ static __always_inline int hash_domain(void *data, void *data_end, __u32 *offset
     if (!seed || (seed->k0 == 0 && seed->k1 == 0))
         return 0;
 
+    // 双 SipHash-2-4 状态 (第二路异或黄金比例常数作域分离, 与 src/ebpf/mod.rs::hash_domain 一致)。
+    // 单遍流式累加 8B 小端块: 消除二/三遍循环与尾部循环, 避免内核 BPF verifier 状态爆炸 (>10s) 与 pkt_end 算术。
+    __u64 k0a = seed->k0;
+    __u64 k1a = seed->k1;
+    __u64 v0a = k0a ^ 0x736f6d6570736575ULL;
+    __u64 v1a = k1a ^ 0x646f72616e646f6dULL;
+    __u64 v2a = k0a ^ 0x6c7967656e657261ULL;
+    __u64 v3a = k1a ^ 0x7465646279746573ULL;
+
+    __u64 k0b = k0a ^ 0x9e3779b97f4a7c15ULL;
+    __u64 k1b = k1a ^ 0xbb67ae8584caa73bULL;
+    __u64 v0b = k0b ^ 0x736f6d6570736575ULL;
+    __u64 v1b = k1b ^ 0x646f72616e646f6dULL;
+    __u64 v2b = k0b ^ 0x6c7967656e657261ULL;
+    __u64 v3b = k1b ^ 0x7465646279746573ULL;
+
+    #define SIP_ROUND_AB()                                         \
+        do {                                                       \
+            v0a += v1a; v1a = dns_rotl64(v1a, 13); v1a ^= v0a;     \
+            v0a = dns_rotl64(v0a, 32);                             \
+            v2a += v3a; v3a = dns_rotl64(v3a, 16); v3a ^= v2a;     \
+            v0a += v3a; v3a = dns_rotl64(v3a, 21); v3a ^= v0a;     \
+            v2a += v1a; v1a = dns_rotl64(v1a, 17); v1a ^= v2a;     \
+            v2a = dns_rotl64(v2a, 32);                             \
+            v0b += v1b; v1b = dns_rotl64(v1b, 13); v1b ^= v0b;     \
+            v0b = dns_rotl64(v0b, 32);                             \
+            v2b += v3b; v3b = dns_rotl64(v3b, 16); v3b ^= v2b;     \
+            v0b += v3b; v3b = dns_rotl64(v3b, 21); v3b ^= v0b;     \
+            v2b += v1b; v1b = dns_rotl64(v1b, 17); v1b ^= v2b;     \
+            v2b = dns_rotl64(v2b, 32);                             \
+        } while (0)
+
     __u32 off = *offset;
-    const __u32 start = off;
-    __u32 end = 0;
+    __u32 msg_len = 0;
     __u32 remaining = 0; // 当前 label 还剩几个字符待读; 0 表示下一字节是长度字节
+    __u64 acc = 0;
+    __u32 acc_pos = 0;
     int have_root = 0;
 
-    // QNAME 解析: 有界循环 (不加 #pragma unroll, 避免 BPF 指令数膨胀至 26K+)。
+    // QNAME 解析 + 流式双 SipHash-2-4 (单层有界循环, 上界 256B)。
     for (int i = 0; i < 256; i++) {
         if (data + off + 1 > data_end) return 0; // 截断: 无法确认 QNAME 终止
         __u8 b = *((__u8 *)(data + off));
         if (remaining == 0) {
             if (b == 0) {          // 根标签 → QNAME 合法结束
-                end = off;
                 have_root = 1;
                 break;
             }
@@ -211,19 +173,44 @@ static __always_inline int hash_domain(void *data, void *data_end, __u32 *offset
         } else {
             remaining -= 1;
         }
+        // label 长度字节 ≤ 63, 与 'A'..'Z' (65..90) 不交, 统一做 ASCII 小写规整。
+        __u8 c = dns_ascii_lower(b);
+        acc |= ((__u64)c) << ((acc_pos & 7) * 8);
+        acc_pos += 1;
+        msg_len += 1;
+        if (acc_pos == 8) {
+            v3a ^= acc; v3b ^= acc;
+            SIP_ROUND_AB();
+            SIP_ROUND_AB();
+            v0a ^= acc; v0b ^= acc;
+            acc = 0;
+            acc_pos = 0;
+        }
         off += 1;
     }
     if (!have_root)
         return 0; // 256B 内未遇根标签 (或 label 未读完) → 畸形 QNAME, 中止
 
-    *offset = end + 1; // 越过根标签 (与旧版 *offset 语义一致)
+    *offset = off + 1; // 越过根标签 (与旧版 *offset 语义一致)
 
-    // 双 SipHash-2-4 → 128 位键。第二遍把黄金比例常数异键入密钥作域分离
-    // (常数与用户态一致, 见 src/ebpf/mod.rs::hash_domain)。
-    out->h0 = dns_siphash24(data, data_end, start, end, seed->k0, seed->k1);
-    out->h1 = dns_siphash24(data, data_end, start, end,
-                            seed->k0 ^ 0x9e3779b97f4a7c15ULL,
-                            seed->k1 ^ 0xbb67ae8584caa73bULL);
+    // 尾块: acc 已含 0..7 剩余小端字节 + 总长度 (msg_len & 0xff) << 56。
+    __u64 last = acc | (((__u64)(msg_len & 0xff)) << 56);
+    v3a ^= last; v3b ^= last;
+    SIP_ROUND_AB();
+    SIP_ROUND_AB();
+    v0a ^= last; v0b ^= last;
+
+    // 最终化: 4 轮。
+    v2a ^= 0xff; v2b ^= 0xff;
+    SIP_ROUND_AB();
+    SIP_ROUND_AB();
+    SIP_ROUND_AB();
+    SIP_ROUND_AB();
+
+    #undef SIP_ROUND_AB
+
+    out->h0 = v0a ^ v1a ^ v2a ^ v3a;
+    out->h1 = v0b ^ v1b ^ v2b ^ v3b;
     return 1;
 }
 
