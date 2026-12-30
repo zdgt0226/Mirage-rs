@@ -133,7 +133,7 @@ impl ActiveTunGuard {
                     .status();
             }
             for r in &self.plan.bypass_routes {
-                let flag = if r.destination.addr().is_ipv6() {
+                let flag = if r.destination.net().addr().is_ipv6() {
                     "-inet6"
                 } else {
                     "-net"
@@ -270,7 +270,7 @@ fn configure_utun_and_routes(iface: &str, mtu: u16, plan: &SplitRoutePlan) -> st
         )));
     }
     for r in &plan.bypass_routes {
-        let flag = if r.destination.addr().is_ipv6() {
+        let flag = if r.destination.net().addr().is_ipv6() {
             "-inet6"
         } else {
             "-net"
