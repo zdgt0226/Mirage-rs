@@ -444,29 +444,57 @@ impl PoolMetrics {
 ///
 /// 不做硬裁剪 (旧版 q.len() > target+2 那段已删), target 只控制 builder 建货
 /// 节奏, queue 自然在 max_age 到期被 sweeper 收掉.
-/// WarmPool 缩容底线. 突发 N 并发请求时 pool 至少要有 N 条常温 tunnel,
-/// 否则 N-target 条会 wait build (770-2000ms 每条), 用户感受"卡顿".
+/// WarmPool 缩容底线 (常规档)。突发 N 并发请求时 pool 至少要有 N 条常温 tunnel,
+/// 否则 N-target 条会 wait build (770-2000ms 每条), 用户感受"卡顿"。
 ///
 /// alpha.10 之前是 2, 实测浏览器 YouTube 突发经常 6 并发, 66% wait.
 /// 提到 10 = 常见浏览器并发上限, 突发时立刻各分 1 条 tunnel 无 wait.
 ///
-/// pool_size < 10 时 floor 自动降为 max_size (下面 .min(max_size)), 避免
-/// pool 永远缩不动.
+/// v0.18.x 起 floor 不再写死: 低流量/空闲时动态降到 [`LOW_TRAFFIC_FLOOR`],
+/// `low_end` 预设恒为它 (见 decide_new_target); pool_size 不足时 floor 自动降为
+/// max_size (下面 .min(max_size)), 避免 pool 永远缩不动.
 const MIN_TARGET_FLOOR: usize = 10;
 
+/// 低流量/空闲判定的窗口内 gets 阈值 (N-1): 5s 窗口内 total_gets < 此值且无等待
+/// → 视为低流量, floor 降为 [`LOW_TRAFFIC_FLOOR`]。
+const LOW_TRAFFIC_GETS: u64 = 4;
+/// 低流量/空闲档 floor (N-1): 从 10 降到 2 —— 少养 idle 隧道 (每条都是周期性
+/// fake-TLS 握手 + 内存), 有流量/突发时再抬回 10 防卡顿。
+const LOW_TRAFFIC_FLOOR: usize = 2;
+
+/// 反馈式 target 决策 — 纯函数, 便于单元测试.
+///
+/// AIAD (additive increase, additive decrease) 控制:
+/// - 上一周期有 > 20% 的 get 经历过 50ms+ 等待 → target 加 20% (最少 +1)
+/// - 上一周期 0 个 wait_event AND 过期未用 ≥ 一半使用数 → target 减 1
+/// - 否则维持
+///
+/// 不做硬裁剪 (旧版 q.len() > target+2 那段已删), target 只控制 builder 建货
+/// 节奏, queue 自然在 max_age 到期被 sweeper 收掉.
+///
+/// `low_end` = 低端设备预设 (`tuning.low_end`): floor 恒为 [`LOW_TRAFFIC_FLOOR`],
+/// 不看流量 —— 低性能设备少养 idle 隧道优先。
 pub(crate) fn decide_new_target(
     cur_target: usize,
     wait_events: u64,
     total_gets: u64,
     expired_unused: u64,
     max_size: usize,
+    low_end: bool,
 ) -> usize {
     let wait_ratio = if total_gets == 0 {
         0.0
     } else {
         wait_events as f64 / total_gets as f64
     };
-    let floor = MIN_TARGET_FLOOR.min(max_size);
+    // 动态 floor (N-1): 低流量/空闲 (窗口内无等待且 gets < 4) → 2;
+    // 出现并发活跃/突发 (有等待或 gets ≥ 4) → 抬回 10 (防突发 wait-build 卡顿);
+    // low_end 预设恒为 2。
+    let floor = if low_end || (wait_events == 0 && total_gets < LOW_TRAFFIC_GETS) {
+        LOW_TRAFFIC_FLOOR.min(max_size)
+    } else {
+        MIN_TARGET_FLOOR.min(max_size)
+    };
 
     if wait_ratio > 0.2 && cur_target < max_size {
         let increment = (cur_target / 5).max(1);
@@ -478,7 +506,7 @@ pub(crate) fn decide_new_target(
         // 缩容触发条件:
         // - 无任何等待 (wait_ratio = 0): 池子供给充足
         // - expired ≥ gets/2: 建货量远超消费 (或纯 idle 期 gets=0, expired ≥ 0 恒成立)
-        // - cur_target > floor: 保留最低 idle floor (见 MIN_TARGET_FLOOR)
+        // - cur_target > floor: 保留最低 idle floor (动态 floor, 见 decide_new_target 头部)
         //
         // 注意: 不能加 `total_gets > 0` 守护! 否则高峰期池子涨到 40 后用户睡觉
         // 流量归零 → total_gets=0 → 跳过缩容 → builder 永远维持 40 个 idle 连接
@@ -496,69 +524,98 @@ mod feedback_tests {
 
     #[test]
     fn idle_at_floor_stays() {
-        // 完全无流量 + cur_target 已在 floor=10: 不动 (floor 保护)
-        assert_eq!(decide_new_target(10, 0, 0, 0, 50), 10);
-        // floor 在 pool_size < 10 时降为 max_size, 已到 max_size 也不动
-        assert_eq!(decide_new_target(5, 0, 0, 0, 5), 5);
+        // 完全无流量 + cur_target 已在低流量 floor=2: 不动 (floor 保护)
+        assert_eq!(decide_new_target(2, 0, 0, 0, 50, false), 2);
+        // floor 在 pool_size < floor 时降为 max_size, 已到 max_size 也不动
+        assert_eq!(decide_new_target(2, 0, 0, 0, 2, false), 2);
     }
 
     #[test]
     fn idle_above_floor_drains() {
-        // 完全无流量 + cur_target > floor: 缓慢缩容 (每周期 -1) 直到 floor.
+        // 完全无流量 + cur_target > floor: 缓慢缩容 (每周期 -1) 直到动态 floor (低流量=2).
         // 修复 #2 (前版 buggy 加了 total_gets > 0 守护, 导致高峰后池子锁死).
-        assert_eq!(decide_new_target(15, 0, 0, 0, 50), 14);
+        assert_eq!(decide_new_target(15, 0, 0, 0, 50, false), 14);
         // 到 floor+1 再缩最后一次到 floor:
-        assert_eq!(decide_new_target(11, 0, 0, 0, 50), 10);
-        // 到 floor 后就不再缩:
-        assert_eq!(decide_new_target(10, 0, 0, 0, 50), 10);
+        assert_eq!(decide_new_target(11, 0, 0, 0, 50, false), 10);
+        // 低流量 floor=2: 缩到 2 后就不再缩:
+        assert_eq!(decide_new_target(3, 0, 0, 0, 50, false), 2);
+        assert_eq!(decide_new_target(2, 0, 0, 0, 50, false), 2);
+    }
+
+    #[test]
+    fn low_traffic_floor_two() {
+        // N-1: 窗口内 gets < 4 且无等待 → floor 降为 2, 能缩到 2。
+        assert_eq!(decide_new_target(5, 0, 2, 1, 50, false), 4);
+        assert_eq!(decide_new_target(3, 0, 3, 2, 50, false), 2);
+        assert_eq!(decide_new_target(2, 0, 0, 0, 50, false), 2, "已到 floor=2 不再缩");
+    }
+
+    #[test]
+    fn burst_raises_floor_back_to_ten() {
+        // N-1: 出现并发活跃/突发 → floor 抬回 10, 不再往 2 缩。
+        // 有等待 (wait=1): floor=10 且 wait_ratio 小 → 不缩
+        assert_eq!(decide_new_target(10, 1, 100, 0, 50, false), 10);
+        // gets=4 (≥ 4) 且无等待: floor=10; expired(0) < gets/2(2) → 不缩
+        assert_eq!(decide_new_target(10, 0, 4, 0, 50, false), 10);
+        // gets=3 (<4) 且无等待 + expired 够: floor=2 → 可缩
+        assert_eq!(decide_new_target(4, 0, 3, 2, 50, false), 3);
+    }
+
+    #[test]
+    fn low_end_preset_floor_always_two() {
+        // N-1 low_end 预设: floor 恒为 2 —— 有流量也向 2 缩 (除非等待压力触发扩容分支)。
+        assert_eq!(decide_new_target(10, 0, 100, 50, 50, true), 9);
+        assert_eq!(decide_new_target(2, 0, 100, 50, 50, true), 2);
+        // 突发仍走扩容分支 (wait_ratio > 0.2), floor 不拦扩容
+        assert_eq!(decide_new_target(2, 3, 10, 0, 50, true), 3);
     }
 
     #[test]
     fn pressure_scales_up() {
         // wait_ratio > 0.2: 扩
         // 3/10 = 0.3 > 0.2, target 5 + max(1, 5/5)=1 = 6
-        assert_eq!(decide_new_target(5, 3, 10, 0, 50), 6);
+        assert_eq!(decide_new_target(5, 3, 10, 0, 50, false), 6);
         // 大 target 时 +20%: 10 + 2 = 12
-        assert_eq!(decide_new_target(10, 3, 10, 0, 50), 12);
+        assert_eq!(decide_new_target(10, 3, 10, 0, 50, false), 12);
     }
 
     #[test]
     fn pressure_clamped_by_max() {
         // 已到上限不扩
-        assert_eq!(decide_new_target(50, 5, 10, 0, 50), 50);
+        assert_eq!(decide_new_target(50, 5, 10, 0, 50, false), 50);
         // 增长后超上限被夹住
-        assert_eq!(decide_new_target(48, 5, 10, 0, 50), 50);
+        assert_eq!(decide_new_target(48, 5, 10, 0, 50, false), 50);
     }
 
     #[test]
     fn over_provision_scales_down() {
-        // 0 wait, expired=6 ≥ gets/2=5 → 缩 1. cur=15 > floor=10 才能缩
-        assert_eq!(decide_new_target(15, 0, 10, 6, 50), 14);
+        // 0 wait, expired=6 ≥ gets/2=5 → 缩 1. cur=15 > floor=10 (gets=10≥4) 才能缩
+        assert_eq!(decide_new_target(15, 0, 10, 6, 50, false), 14);
     }
 
     #[test]
     fn over_provision_floor_at_floor() {
-        // cur=floor=10, 即便 expired 全部, 也不再缩
-        assert_eq!(decide_new_target(10, 0, 10, 10, 50), 10);
+        // cur=floor=10 (gets=10≥4 → floor=10), 即便 expired 全部, 也不再缩
+        assert_eq!(decide_new_target(10, 0, 10, 10, 50, false), 10);
     }
 
     #[test]
     fn waiting_blocks_shrinking() {
         // 既有 wait 又有 expired: wait 优先, 扩而不是缩
-        assert_eq!(decide_new_target(10, 3, 10, 5, 50), 12);
+        assert_eq!(decide_new_target(10, 3, 10, 5, 50, false), 12);
     }
 
     #[test]
     fn no_traffic_with_expired_drains() {
         // 无流量 + 有 expired (高峰后池子滞留, idle 期 max_age 到期被 sweeper 收掉):
-        // 应该立刻缩容 -1, 之后多周期收敛到 floor=10. 修复 #2: 资源燃烧 bug.
-        assert_eq!(decide_new_target(20, 0, 0, 10, 50), 19);
+        // 应该立刻缩容 -1, 之后多周期收敛到低流量 floor=2. 修复 #2: 资源燃烧 bug.
+        assert_eq!(decide_new_target(20, 0, 0, 10, 50, false), 19);
     }
 
     #[test]
     fn moderate_use_no_change() {
-        // 10% wait_ratio (< 20%) AND 不到 expired 阈值: 不动
-        assert_eq!(decide_new_target(10, 1, 10, 2, 50), 10);
+        // 10% wait_ratio (< 20%) AND 不到 expired 阈值: 不动 (gets=10≥4 → floor=10)
+        assert_eq!(decide_new_target(10, 1, 10, 2, 50, false), 10);
     }
 }
 
@@ -1072,8 +1129,14 @@ impl WarmPool {
 
         // 初始 target = floor (跟 decide_new_target 的缩容底线一致), 保证客户端
         // 启动瞬间就能承接常见浏览器并发, 突发不用 wait build. floor 定义见
-        // MIN_TARGET_FLOOR (=10). pool_size < floor 时降到 pool_size.
-        let initial_target = MIN_TARGET_FLOOR.min(cfg.pool_size);
+        // MIN_TARGET_FLOOR (=10); low_end 预设从低流量 floor (=2) 起步 (低性能
+        // 设备少养 idle 隧道). pool_size < floor 时降到 pool_size.
+        let initial_floor = if crate::config::low_end() {
+            LOW_TRAFFIC_FLOOR
+        } else {
+            MIN_TARGET_FLOOR
+        };
+        let initial_target = initial_floor.min(cfg.pool_size);
         let target_size = Arc::new(AtomicUsize::new(initial_target));
         let in_flight = Arc::new(AtomicUsize::new(0));
 
@@ -1139,8 +1202,9 @@ impl WarmPool {
                     });
                 }
 
-                // 反馈式 target 决策 (纯函数)
-                let new_target = decide_new_target(cur_target, wait, gets, expired_total, max_size);
+                // 反馈式 target 决策 (纯函数; low_end 预设每周期现读, 热重载自然生效)
+                let new_target =
+                    decide_new_target(cur_target, wait, gets, expired_total, max_size, crate::config::low_end());
                 if new_target != cur_target {
                     target_clone.store(new_target, Ordering::Relaxed);
                 }

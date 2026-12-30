@@ -20,6 +20,7 @@ pub enum OutboundNode {
     },
     /// WireGuard 出站。隧道**懒初始化**: 没流量路由过来就不建, 免得白起一个
     /// pump 任务反复发握手。
+    #[cfg(feature = "wg-upstream")]
     Wireguard {
         tag: String,
         cfg: Arc<crate::proxy::wg::WgConfig>,
@@ -71,6 +72,7 @@ impl OutboundNode {
     pub fn tag(&self) -> &str {
         match self {
             Self::Mirage { tag, .. } => tag,
+            #[cfg(feature = "wg-upstream")]
             Self::Wireguard { tag, .. } => tag,
             Self::Direct { tag } => tag,
             Self::Block { tag } => tag,
@@ -95,6 +97,7 @@ impl OutboundNode {
     /// 懒初始化: 第一条路由到此出站的连接才真正建隧道。失败**不缓存** ——
     /// 网络暂时不可达时下一条连接应能重试, 而不是把一次失败钉死到进程结束。
     /// 缓存的隧道若 pump 已死 (`!is_alive()`) 同样丢弃重建。
+    #[cfg(feature = "wg-upstream")]
     pub async fn wg_tunnel(&self) -> anyhow::Result<Arc<crate::proxy::wg::tunnel::WgTunnel>> {
         let Self::Wireguard { cfg, tunnel, .. } = self else {
             anyhow::bail!("internal error: requested tunnel on non-WireGuard outbound");
@@ -115,7 +118,9 @@ impl OutboundNode {
     pub fn is_healthy(self: &Arc<Self>) -> bool {
         match &**self {
             Self::Mirage { pool, .. } => pool.stats.read().unwrap_or_else(|e| e.into_inner()).is_healthy(),
-            Self::Direct { .. } | Self::Block { .. } | Self::Wireguard { .. } | Self::Shadowsocks { .. } => true,
+            #[cfg(feature = "wg-upstream")]
+            Self::Wireguard { .. } => true,
+            Self::Direct { .. } | Self::Block { .. } | Self::Shadowsocks { .. } => true,
             Self::Urltest { children, .. } | Self::Fallback { children, .. } | Self::Selector { children, .. } | Self::LoadBalance { children, .. } => {
                 children.iter().any(|c| c.is_healthy())
             }
@@ -140,7 +145,9 @@ impl OutboundNode {
                     None
                 }
             },
-            Self::Direct { .. } | Self::Block { .. } | Self::Wireguard { .. } | Self::Shadowsocks { .. } => None,
+            #[cfg(feature = "wg-upstream")]
+            Self::Wireguard { .. } => None,
+            Self::Direct { .. } | Self::Block { .. } | Self::Shadowsocks { .. } => None,
             Self::Urltest { .. } | Self::Fallback { .. } | Self::Selector { .. } | Self::LoadBalance { .. } => {
                 let leaf = self.resolve_leaf();
                 if std::ptr::eq(&*leaf, &**self) { None } else { leaf.latency_rtt_ms() }
@@ -151,7 +158,9 @@ impl OutboundNode {
     pub fn latency_http_ms(self: &Arc<Self>) -> Option<u64> {
         match &**self {
             Self::Mirage { pool, .. } => pool.stats.read().unwrap_or_else(|e| e.into_inner()).latency_ms(),
-            Self::Direct { .. } | Self::Block { .. } | Self::Wireguard { .. } | Self::Shadowsocks { .. } => None,
+            #[cfg(feature = "wg-upstream")]
+            Self::Wireguard { .. } => None,
+            Self::Direct { .. } | Self::Block { .. } | Self::Shadowsocks { .. } => None,
             Self::Urltest { .. } | Self::Fallback { .. } | Self::Selector { .. } | Self::LoadBalance { .. } => {
                 let leaf = self.resolve_leaf();
                 if std::ptr::eq(&*leaf, &**self) { None } else { leaf.latency_http_ms() }
@@ -389,6 +398,7 @@ impl OutboundNode {
                 tunnel.writer.send_data(&hdr).await?;
                 Ok(OutStream::Mirage(crate::proxy::mirage_stream::MirageStream::from_tunnel(tunnel)))
             }
+            #[cfg(feature = "wg-upstream")]
             OutboundNode::Wireguard { .. } => {
                 let wt = leaf.wg_tunnel().await?;
                 // WG 需 SocketAddr: Socket 直用; Domain 经隧道内 DNS 解析。
@@ -501,6 +511,7 @@ impl std::fmt::Display for Address {
 pub enum OutStream {
     Direct(tokio::net::TcpStream),
     Mirage(crate::proxy::mirage_stream::MirageStream),
+    #[cfg(feature = "wg-upstream")]
     Wg(crate::proxy::wg::socket::WgTcpStream),
     Ss(crate::proxy::ss_stream::SsStream),
     /// Model X 精简 QUIC 裸流 (无内层 AEAD, QUIC 自加密)。
@@ -517,6 +528,7 @@ impl tokio::io::AsyncRead for OutStream {
         match &mut *self {
             OutStream::Direct(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             OutStream::Mirage(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(feature = "wg-upstream")]
             OutStream::Wg(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             OutStream::Ss(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             #[cfg(feature = "quic")]
@@ -534,6 +546,7 @@ impl tokio::io::AsyncWrite for OutStream {
         match &mut *self {
             OutStream::Direct(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             OutStream::Mirage(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(feature = "wg-upstream")]
             OutStream::Wg(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             OutStream::Ss(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             #[cfg(feature = "quic")]
@@ -547,6 +560,7 @@ impl tokio::io::AsyncWrite for OutStream {
         match &mut *self {
             OutStream::Direct(s) => std::pin::Pin::new(s).poll_flush(cx),
             OutStream::Mirage(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(feature = "wg-upstream")]
             OutStream::Wg(s) => std::pin::Pin::new(s).poll_flush(cx),
             OutStream::Ss(s) => std::pin::Pin::new(s).poll_flush(cx),
             #[cfg(feature = "quic")]
@@ -560,6 +574,7 @@ impl tokio::io::AsyncWrite for OutStream {
         match &mut *self {
             OutStream::Direct(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             OutStream::Mirage(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(feature = "wg-upstream")]
             OutStream::Wg(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             OutStream::Ss(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             #[cfg(feature = "quic")]
@@ -690,6 +705,7 @@ impl OutboundManager {
                         outbounds.insert(tag.clone(), Self::build_mirage(oc, None));
                     }
                 }
+                #[cfg(feature = "wg-upstream")]
                 OutboundConfig::Wireguard {
                     tag, private_key, peer_public_key, preshared_key, endpoint, address,
                     mtu, persistent_keepalive, dns, ..
@@ -742,6 +758,17 @@ impl OutboundManager {
                             outbounds.insert(tag.clone(), Arc::new(OutboundNode::Block { tag: tag.clone() }));
                         }
                     }
+                }
+                #[cfg(not(feature = "wg-upstream"))]
+                OutboundConfig::Wireguard { tag, .. } => {
+                    // 未编 `wg-upstream` feature (boringtun/smoltcp 不在构建里): 与密钥错同一条
+                    // 安全契约 —— 降级为 Block (拒绝连接), 绝不让本该走隧道的流量悄悄从本机 IP 裸奔。
+                    tracing::error!(
+                        "outbound `{tag}`: wireguard is configured, but this binary was built \
+                         without the `wg-upstream` feature (boringtun/smoltcp not compiled in); \
+                         downgraded to block (rejecting connection) rather than direct"
+                    );
+                    outbounds.insert(tag.clone(), Arc::new(OutboundNode::Block { tag: tag.clone() }));
                 }
                 OutboundConfig::Direct { tag } => {
                     outbounds.insert(tag.clone(), Arc::new(OutboundNode::Direct { tag: tag.clone() }));
@@ -960,6 +987,7 @@ mod wg_tests {
         "endpoint": "1.2.3.4:51820", "address": "10.0.0.2""#;
 
     /// 合法配置应建出 Wireguard 节点 (而非被降级)。
+    #[cfg(feature = "wg-upstream")]
     #[test]
     fn valid_config_builds_wireguard_node() {
         let cfg = cfg_with_wg(GOOD_KEYS);

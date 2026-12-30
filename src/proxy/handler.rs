@@ -552,7 +552,8 @@ pub async fn proxy_tcp_target(
                     let upload = async {
                         use tokio::io::AsyncReadExt;
                         let mut send = send;
-                        let mut buf = vec![0u8; 65536];
+                        // 阶梯缓冲 (N-1): 16KB 起步, 连续满读升 64KB; 低内存档封顶 16KB。
+                        let mut buf = crate::proxy::relay_buf::TieredBuf::new();
                         let mut local_err = false;
                         loop {
                             match crate::proxy::idle_timeout_drain(
@@ -571,6 +572,7 @@ pub async fn proxy_tcp_target(
                                     break;
                                 }
                                 Ok(Ok(n)) => {
+                                    buf.note_read(n);
                                     up_clock.touch();
                                     // P1-08: 限速整形 (上行): 令牌不足则等 → 停 read → 背压
                                     if let Some(b) = &up_bkt {
@@ -618,7 +620,8 @@ pub async fn proxy_tcp_target(
                         use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
                         let mut recv = recv;
                         let mut lw = lw;
-                        let mut buf = vec![0u8; 65536];
+                        // 阶梯缓冲 (N-1): 同 upload。
+                        let mut buf = crate::proxy::relay_buf::TieredBuf::new();
                         let mut down_bytes: u64 = 0;
                         let mut truncated = false;
                         let end_reason: DownloadEndReason;
@@ -637,6 +640,7 @@ pub async fn proxy_tcp_target(
                                     break;
                                 }
                                 Ok(Ok(n)) => {
+                                    buf.note_read(n);
                                     let now = std::time::Instant::now();
                                     if first_down.set(now).is_ok() {
                                         record_first_down(
@@ -843,10 +847,11 @@ pub async fn proxy_tcp_target(
 
                 let up_conn = _conn.counter();
                 let upload = async {
-                    // 64KB 堆 buf (非 16KB 栈): 与服务端 download 对称, 配下方 greedy
-                    // try_read 一次收割更多本地数据 → 单 send_data → CryptoWriter 的
-                    // BufWriter(68KB) 合成单 write syscall。高 BDP 上传少碎片。
-                    let mut buf = vec![0u8; 65536];
+                    // 阶梯缓冲 (N-1): 16KB 起步, 连续满读升 64KB (低内存档封顶 16KB) ——
+                    // 与服务端 download 对称, 配下方 greedy try_read 一次收割更多本地数据
+                    // → 单 send_data → CryptoWriter 的 BufWriter(68KB) 合成单 write syscall。
+                    // 高 BDP 上传少碎片; 小传输不白占 64KB。
+                    let mut buf = crate::proxy::relay_buf::TieredBuf::new();
                     let mut up_bytes: u64 = 0;
                     loop {
                         // 空闲超时包在每次 read 内层 (非整个 loop 外层, 见 MIRAGE_RELAY_IDLE 注释)
@@ -882,6 +887,8 @@ pub async fn proxy_tcp_target(
                                         Err(_) => break,
                                     }
                                 }
+                                // 阶梯扩容判定 (贪婪收割后的总读量): 连续满读升 64KB。
+                                buf.note_read(total);
                                 if let Some(b) = &up_bkt {
                                     b.up.consume(total).await; // 限速整形: 令牌不足则等 → 停 read → 背压
                                 }
@@ -1260,6 +1267,7 @@ pub async fn proxy_tcp_target(
                     }
                 }
             }
+            #[cfg(feature = "wg-upstream")]
             OutboundNode::Wireguard { .. } => {
                 let t_start = std::time::Instant::now();
 

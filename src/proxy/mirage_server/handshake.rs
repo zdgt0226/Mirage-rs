@@ -1158,6 +1158,17 @@ pub(super) async fn handle_connection(
         }
         // 命中的凭据: 用户名 + 派生会话密钥的 password + 该凭据的吊销令牌 (改口令/删用户时置位)
         let entry = &creds_snapshot[idx];
+        // M-6: per-credential 已认证并发上限 —— 归还单来源未认证名额 (ip_guard) 后,
+        // 再按凭据取名额; 超限直接安全关连接 (已认证但不派发 relay) + 限频 warn。
+        // 守卫持到连接结束 (dispatch_authenticated 返回), drop 自动归还名额 ——
+        // 下划线前缀仅为过 unused_variables lint, 语义是 RAII 持名额到函数尾。
+        let _cred_guard = match super::try_acquire_cred_slot(&entry.name) {
+            Some(g) => g,
+            None => {
+                super::warn_cred_conn_limit(&entry.name);
+                return;
+            }
+        };
         let user = entry.name.clone();
         let password = entry.password.clone();
         let cred_revoked = entry.revoked.clone();

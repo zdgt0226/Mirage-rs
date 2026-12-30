@@ -34,6 +34,21 @@ struct icmp_min_hdr {
     __be16 checksum;
 };
 
+// 同理不 include linux/ipv6.h (会拖进 glibc 依赖头), 手动补最小 IPv6 固定头
+// (40 字节: v_tc_fl(4) + payload_len(2) + nexthdr(1) + hop_limit(1) + saddr(16) + daddr(16),
+// 自然对齐无填充, 字段偏移与线协议一致)。只读判定用, 不改包。
+#ifndef IPPROTO_ICMPV6
+#define IPPROTO_ICMPV6 58
+#endif
+struct ipv6_min_hdr {
+    __be32 v_tc_fl;     // version(4)+traffic class(8)+flow label(20)
+    __be16 payload_len;
+    __u8 nexthdr;
+    __u8 hop_limit;
+    __be32 saddr[4];    // 网络序
+    __be32 daddr[4];    // 网络序
+};
+
 #define MIRAGE_FWMARK 0x1 // 被劫持包打此 mark, 配 ip rule fwmark→local 路由表
 
 struct divert_cfg {
@@ -43,6 +58,8 @@ struct divert_cfg {
     __be32 fakeip_mask; // fake-IP 段掩码 (网络序); 0 关闭 ICMP echo 反射
     __u32 dns_hijack;  // P0-07: 0/1。启用时 TCP/UDP dport==53 强制分流 (在
                        // is_direct_dst/direct_cidr 之前检查, 私网/国内 DNS 无法绕过)
+    __u32 ipv6_fail_closed; // H-4: 0/1。启用时非白名单 IPv6 转发流量 TC_ACT_SHOT;
+                            // 默认 0 = 旧行为 (IPv6 一律放行), 向后兼容
 };
 
 // TCP SYN MSS clamp: 转发的 SYN/SYN-ACK 若 MSS 选项超 (mtu-40) 则钳制, 防小 MTU
@@ -129,6 +146,54 @@ static __always_inline int is_direct_dst(__u32 daddr_be) {
     return 0;
 }
 
+// ::1 判定: 12 零字节 + 末 4 字节网络序 00 00 00 01。
+static __always_inline int is_v6_loopback(const __be32 *a) {
+    return a[0] == 0 && a[1] == 0 && a[2] == 0 && bpf_ntohl(a[3]) == 1;
+}
+
+// ── IPv6 fail-closed (H-4) ──
+// cfg->ipv6_fail_closed 开启时: 除白名单外, 转发的 IPv6 流量一律 TC_ACT_SHOT ——
+// 防止全球单播 IPv6 绕过透明代理裸奔 (旧行为是无条件放行, 属旁路路径)。
+// 白名单 (无条件放行, 防断网):
+//   1. ICMPv6 (nexthdr=58): SLAAC / NDP / RA 命脉, 丢了网络瘫;
+//   2. 链路本地 fe80::/10 (源或目的首字节 0xfe 且次字节 & 0xc0 == 0x80);
+//   3. 组播 ff00::/8 (目的首字节 0xff): MLD/NDP 组播;
+//   4. 环回 ::1 (源或目的)。
+// 关闭 (默认) 时保持旧行为 TC_ACT_OK 放行, 完全向后兼容。
+// verifier 约束: 只做一次固定头部越界检查 + 无循环的字节判定, 无 pkt_end 指针算术。
+static __always_inline int ipv6_fail_closed_check(void *ip6_raw, void *data_end) {
+    __u32 zero = 0;
+    struct divert_cfg *cfg6 = bpf_map_lookup_elem(&tc_divert_cfg, &zero);
+    if (!cfg6 || !cfg6->ipv6_fail_closed)
+        return TC_ACT_OK; // 未启用: 保持旧放行行为
+
+    struct ipv6_min_hdr *ip6 = ip6_raw;
+    if ((void *)(ip6 + 1) > data_end)
+        return TC_ACT_OK; // 头部不全: 放行, 不因解析失败误杀
+
+    // ① ICMPv6: SLAAC/NDP/RA 命脉, 无条件放行
+    if (ip6->nexthdr == IPPROTO_ICMPV6)
+        return TC_ACT_OK;
+
+    // ② 链路本地 fe80::/10: 源或目的首字节 0xfe 且次字节 & 0xc0 == 0x80
+    //    (host order 判定: 高 10 bit == 0b1111111010)
+    __u32 s0 = bpf_ntohl(ip6->saddr[0]);
+    __u32 d0 = bpf_ntohl(ip6->daddr[0]);
+    if ((s0 & 0xffc00000) == 0xfe800000 || (d0 & 0xffc00000) == 0xfe800000)
+        return TC_ACT_OK;
+
+    // ③ 组播 ff00::/8: 目的首字节 0xff
+    if ((d0 & 0xff000000) == 0xff000000)
+        return TC_ACT_OK;
+
+    // ④ 环回 ::1: 源或目的
+    if (is_v6_loopback(ip6->saddr) || is_v6_loopback(ip6->daddr))
+        return TC_ACT_OK;
+
+    // ⑤ 其余 (全球单播 2000::/3 等): fail-closed 丢弃, 防绕过透明代理
+    return TC_ACT_SHOT;
+}
+
 // fake-IP ICMP echo 本地反射: LAN 客户端 ping 一个代理域名 (DNS 回的 fake-IP) 时,
 // fake-IP 无真实主机, echo request 转发出去无路由被丢 → ping 超时。这里就地把
 // Echo Request 翻成 Echo Reply 弹回客户端, 让 ping "通" (RTT 是本机假值, 真隧道 RTT
@@ -178,12 +243,15 @@ int tc_divert(struct __sk_buff *skb) {
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
         return TC_ACT_OK;
-    // ⚠️ 架构限制: tc_divert 目前仅处理 IPv4 —— 非 IPv4 包一律 TC_ACT_OK 原样
-    // 放行, 不做任何分流。这与 IPv4-only 的 fake-IP (dns_xdp.c 只匹配 ETH_P_IP)
-    // 及 transparent.rs 的监听器保持一致。双栈 LAN 部署须知: IPv6 流量当前**不会**
-    // 被透明分流 (走内核正常路由/转发路径); 且 SLAAC/NDP (ICMPv6 邻居发现等)
-    // 绝不可被盲目丢弃/重定向, 否则网络瘫痪。IPv6 透明分流需另行设计 IPv6
-    // tuple 匹配 + ICMPv6 白名单, 属后续工作。
+    // H-4: IPv6 走独立分支 —— ipv6_fail_closed 关闭时保持旧行为 (放行), 开启时
+    // 白名单外 fail-closed (见 ipv6_fail_closed_check)。放在 IPv4 判定之前。
+    if (eth->h_proto == bpf_htons(ETH_P_IPV6))
+        return ipv6_fail_closed_check((void *)(eth + 1), data_end);
+    // ⚠️ 架构限制: tc_divert 的分流 (sk_assign) 仅处理 IPv4 —— 非 IPv4/IPv6 包一律
+    // TC_ACT_OK 原样放行。这与 IPv4-only 的 fake-IP (dns_xdp.c 只匹配 ETH_P_IP)
+    // 及 transparent.rs 的监听器保持一致。双栈 LAN 部署须知: IPv6 流量当前仍**不会**
+    // 被透明分流; H-4 前 IPv6 一律放行 (旁路风险), 现在可经 `ipv6_fail_closed` 开启
+    // 白名单外丢弃 (见上方分支)。SLAAC/NDP (ICMPv6) 在 fail-closed 下恒放行, 不会断网。
     if (eth->h_proto != bpf_htons(ETH_P_IP))
         return TC_ACT_OK;
 

@@ -390,9 +390,11 @@ fn validate_dat(path: &Path, _kind: crate::config::GeoKind) -> Result<()> {
 // 现在: 连接卡住快速失败, 传输中途静默才判死, 总预算兜底防无限挂。
 // (Python 版同样分三档: 握手 15s / 单次 recv 60s / 总预算 180s。)
 /// 建连 (含 TLS) 超时: 对端不可达时快速失败, 别耗掉整个预算。
+#[cfg(feature = "geo-updater")]
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// **两次读之间**的最大静默。只要还在持续收数据就不会触发, 所以对慢速大文件友好,
 /// 又能识别"连上了但卡死不发"的情况。
+#[cfg(feature = "geo-updater")]
 const READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// 单次 fetch 总预算兜底。**给得宽是有实测依据的**:
 ///
@@ -402,12 +404,15 @@ const READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 /// "一直慢慢挤字节" 这种 slowloris 式的极端情况, 所以可以给得宽。
 ///
 /// 代价可控: updater 跑在后台任务里, 单个源拖久了不阻塞任何其他流程。
+#[cfg(feature = "geo-updater")]
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 // 下载后至少 N 字节才认为是合法响应. 200 但空 body 的 CDN 边缘缓存 miss 场景
 // 直接覆盖旧 .dat 会导致下次 load 失败, 规则集体失效. dlc.dat / geoip.dat
 // 正常都 > 1MB, 1 KB 阈值宽松防误伤.
+#[cfg(any(feature = "geo-updater", test))]
 const MIN_VALID_BYTES: usize = 1024;
 
+#[cfg(feature = "geo-updater")]
 fn build_client(
     via: GeoVia,
     proxy_url: Option<&str>,
@@ -445,6 +450,7 @@ fn build_client(
 }
 
 /// 一次 fetch 的结果。
+#[cfg_attr(not(feature = "geo-updater"), allow(dead_code))] // 未编 geo-updater: 无构造点 (stub 直接报错)
 pub(crate) enum FetchOutcome {
     /// 拿到了新内容。
     Body(Vec<u8>, Validators),
@@ -464,6 +470,7 @@ pub(crate) struct Validators {
 /// 校验下载 URL 是否允许: 始终放行 https; http 仅放行回环地址 (本地测试) 或
 /// 显式 `allow_insecure_http = true`。其余 scheme / 非回环 http 一律拒绝 ——
 /// 明文 http 下载 geo 规则等于把"规则被篡改"的口子直接敞开。
+#[cfg(any(feature = "geo-updater", test))]
 fn validate_download_url(url: &str, allow_insecure_http: bool) -> Result<()> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("https://") && url.len() > "https://".len() {
@@ -510,6 +517,7 @@ fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<()> {
 
 /// 解析标准 `sha256sum` 输出 (`"<64-hex>  filename"`): 取第一个空白分隔的 token,
 /// 必须是 64 个 hex 字符。
+#[cfg(any(feature = "geo-updater", test))]
 fn parse_sha256sum_text(text: &str) -> Result<String> {
     let token = text
         .split_whitespace()
@@ -524,9 +532,11 @@ fn parse_sha256sum_text(text: &str) -> Result<String> {
 }
 
 /// `.sha256sum` 响应体的硬上限 (4 KiB 足够容纳摘要行, 防异常大响应)。
+#[cfg(feature = "geo-updater")]
 const MAX_SUM_BYTES: usize = 4096;
 
 /// 单次拉取 `.sha256sum` 并解析出期望摘要。
+#[cfg(feature = "geo-updater")]
 async fn fetch_sha256sum_once(
     client: &reqwest::Client,
     url: &str,
@@ -560,6 +570,7 @@ async fn fetch_sha256sum_once(
 }
 
 /// 拉取 `.sha256sum`: 按 source.via 先走代理, Proxy 通道失败再试直连 (与主下载同策略)。
+#[cfg(feature = "geo-updater")]
 async fn fetch_sha256sum(
     sum_url: &str,
     via: GeoVia,
@@ -580,8 +591,22 @@ async fn fetch_sha256sum(
     }
 }
 
+/// 未编 `geo-updater` feature (reqwest 不在构建里): 下载/摘要拉取不可用,
+/// 返回明确错误 —— update_one 的调用方据此保留旧文件并告警, 不 panic。
+#[cfg(not(feature = "geo-updater"))]
+async fn fetch_sha256sum(
+    _sum_url: &str,
+    _via: GeoVia,
+    _proxy_url: Option<&str>,
+    _source_name: &str,
+    _allow_insecure_http: bool,
+) -> Result<String> {
+    anyhow::bail!("geo data download requires the `geo-updater` cargo feature (reqwest not compiled in this build)")
+}
+
 /// 单次 fetch: 校验 URL → 带条件请求头 send → 304 直接返回 → 否则 check status →
 /// 检查 Content-Length → 流式读 body 并强制 max_bytes 上限 (防 OOM) → 校验大小。
+#[cfg(feature = "geo-updater")]
 async fn do_fetch(
     client: &reqwest::Client,
     url: &str,
@@ -661,6 +686,7 @@ async fn do_fetch(
 /// - **通道层**: 配 `via=proxy` 时若自家代理出网抖动, 直连有时反而能过。
 ///
 /// 全部失败才算整体失败 —— 调用方据此**保留旧文件**, 绝不覆盖。
+#[cfg(feature = "geo-updater")]
 async fn fetch_with_fallback(
     source: &GeoSource,
     proxy_url: Option<&str>,
@@ -713,6 +739,20 @@ async fn fetch_with_fallback(
         source.name, total, last_err
     );
     Err(anyhow!("all {} mirror(s) failed: {}", total, last_err))
+}
+
+/// 未编 `geo-updater` feature (reqwest 不在构建里): 镜像下载不可用, 返回明确错误 ——
+/// update_one 据此保留旧文件并告警, 不 panic。
+#[cfg(not(feature = "geo-updater"))]
+#[allow(clippy::unused_async)]
+async fn fetch_with_fallback(
+    _source: &GeoSource,
+    _proxy_url: Option<&str>,
+    _cond: Option<&Validators>,
+    _allow_insecure_http: bool,
+    _max_bytes: usize,
+) -> Result<FetchOutcome> {
+    anyhow::bail!("geo data download requires the `geo-updater` cargo feature (reqwest not compiled in this build)")
 }
 
 #[cfg(test)]
@@ -891,6 +931,7 @@ mod tests {
     }
 
     /// 流式大小上限: 本地 HTTP 服务器返回超过上限的 body 必须被拒 (防 OOM)。
+    #[cfg(feature = "geo-updater")]
     #[tokio::test]
     async fn do_fetch_enforces_size_cap() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

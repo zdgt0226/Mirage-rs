@@ -1,10 +1,16 @@
 # Mirage-rs
 
-![Mirage-rs](https://img.shields.io/badge/Language-Rust-f74c00.svg) ![Platform](https://img.shields.io/badge/Platform-Linux-blue.svg) ![Version](https://img.shields.io/badge/Version-v0.17.12-10b981.svg)
+![Mirage-rs](https://img.shields.io/badge/Language-Rust-f74c00.svg) ![Platform](https://img.shields.io/badge/Platform-Linux-blue.svg) ![Version](https://img.shields.io/badge/Version-v0.18.0-10b981.svg)
 
 基于 **Rust** 与 **Tokio** 重写的高性能、抗审查代理引擎。提供内核级 eBPF 加速、TLS 指纹仿真伪装与内置 Web 看板。
 
-> **定位**: 面向自建跨境线路的个人与小团队（墙外 VPS + Linux 网关），主打「零配置 eBPF 透明网关」与抗被动识别。
+> **定位**: 面向自建跨境线路的个人与小团队（墙外 VPS + Linux 网关 / 低配路由器），主打「抗识别代理」与「低性能硬件高效转发」。
+>
+> **核心治理文档（开发者 / AI 必读四件套）**:
+> [`docs/DESIGN_GUIDE.md`](docs/DESIGN_GUIDE.md)（总体设计指导与红线） ·
+> [`docs/PROTOCOL.md`](docs/PROTOCOL.md)（协议主体结构与演进规范） ·
+> [`docs/PROTOCOL_CHANGES.md`](docs/PROTOCOL_CHANGES.md)（协议与架构变更账本） ·
+> [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（实测基线与验证记录）
 
 > ⚠️ **安全与运行声明 (务必先读)**:
 > - 🔴 **v0.15 协议断代 (BREAKING)**: 握手 token 绑定 `ClientHello.random`，会话密钥混入服务端新鲜随机数（防重放），修复 cipher agility 协商 ChaCha 时的 nonce 复用。**与 v0.14 及更早版本（含 Android 客户端）互不兼容，必须两端同时升级**，无兼容开关。版本兼容矩阵与迁移步骤参见 [`docs/version-compatibility.md`](docs/version-compatibility.md)，协议设计见 [`docs/protocol-freshness-design.md`](docs/protocol-freshness-design.md)。

@@ -15,7 +15,7 @@
 //! 发出去了, 得驱动 smoltcp 生成 IP 包、再叫醒 pump 加密发送。漏了这步表现为
 //! "写成功但对端半天收不到"。
 
-use super::tunnel::{lock_inner, WgTunnel, MAX_WG_SOCKETS};
+use super::tunnel::{lock_inner, max_wg_sockets, WgTunnel};
 use anyhow::{anyhow, Result};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
@@ -89,8 +89,8 @@ impl WgTcpStream {
             if !tunnel.is_alive() {
                 anyhow::bail!("WireGuard: tunnel pump is not alive");
             }
-            if g.sockets.iter().count() >= MAX_WG_SOCKETS {
-                anyhow::bail!("WireGuard: tunnel socket limit reached (max {MAX_WG_SOCKETS})");
+            if g.sockets.iter().count() >= max_wg_sockets() {
+                anyhow::bail!("WireGuard: tunnel socket limit reached (max {})", max_wg_sockets());
             }
             let local_port = tunnel.alloc_port_locked(&g.sockets);
             let sock = tcp::Socket::new(
@@ -456,8 +456,8 @@ impl WgUdpSocket {
             if !tunnel.is_alive() {
                 anyhow::bail!("WireGuard: tunnel pump is not alive");
             }
-            if g.sockets.iter().count() >= MAX_WG_SOCKETS {
-                anyhow::bail!("WireGuard: tunnel socket limit reached (max {MAX_WG_SOCKETS})");
+            if g.sockets.iter().count() >= max_wg_sockets() {
+                anyhow::bail!("WireGuard: tunnel socket limit reached (max {})", max_wg_sockets());
             }
             let local_port = tunnel.alloc_port_locked(&g.sockets);
             let mut sock = smoltcp::socket::udp::Socket::new(

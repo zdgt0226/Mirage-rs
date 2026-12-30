@@ -452,6 +452,9 @@ impl ConfigWatcher {
         if is_hot_reload {
             if let Some(tuning) = config.tuning.as_ref() {
                 crate::net_util::set_block_private_targets(tuning.block_private_targets);
+                // 低内存 / 低端设备档位热重载 (N-1): 消费方均运行期按需读, 自然生效。
+                crate::config::set_low_memory(tuning.low_memory);
+                crate::config::set_low_end(tuning.low_end);
                 match tuning.tls_padding_scheme.as_deref() {
                     Some(s) => match crate::crypto::cipher::parse_padding_scheme(s) {
                         Some(scheme) => {

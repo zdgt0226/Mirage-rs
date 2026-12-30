@@ -8,7 +8,7 @@ use crate::ebpf::TransparentEngine;
 use arc_swap::ArcSwap;
 
 // 引入嗅探器
-use crate::proxy::sniff::sniff_first_kb;
+use crate::proxy::sniff::{server_first_port, sniff_with_timeout, TRANSPARENT_SNIFF_TIMEOUT};
 
 /// 构造带 IP_TRANSPARENT 的 TCP listener (v4)。与 transparent_udp.rs 的
 /// build_main_socket 同范式 (nix socket + setsockopt + from_std)。
@@ -198,20 +198,30 @@ pub async fn start_transparent(
 
                             let target_host = match fake_ip_mapper_clone.lookup_domain(&dst_v4) {
                                 Some(d) => format!("{}:{}", d, dst_addr.port()),
-                                None => match sniff_first_kb(&stream).await {
-                                    Some(sniffed) => {
-                                        debug!("[TPROXY] TCP {} raw-IP sniffed SNI/Host [{}]", peer_addr, sniffed);
-                                        format!("{}:{}", sniffed, dst_addr.port())
+                                None => {
+                                    // M-5: server-first 端口 (SSH/SMTP/POP3/IMAP/MySQL/PG) 服务端先说话,
+                                    // 客户端不发首包 → 嗅探必然白等超时, 直接跳过用裸 IP 作目标;
+                                    // 其余端口 500ms 封顶嗅探 (从 2s 降下来, TLS/HTTP 首包几乎立即到)。
+                                    let sniffed = if server_first_port(dst_addr.port()) {
+                                        None
+                                    } else {
+                                        sniff_with_timeout(&stream, TRANSPARENT_SNIFF_TIMEOUT).await
+                                    };
+                                    match sniffed {
+                                        Some(sniffed) => {
+                                            debug!("[TPROXY] TCP {} raw-IP sniffed SNI/Host [{}]", peer_addr, sniffed);
+                                            format!("{}:{}", sniffed, dst_addr.port())
+                                        }
+                                        // 段内 fake-IP 反查 miss + 非 HTTP 嗅不到域名: 连字面 fake-IP (198.18.x) 不可
+                                        // 路由 = 死地址, 非标端口国内服务就卡在这。fail-fast reset, 客户端重解析拿新
+                                        // fake-IP (多因网关重启清内存表; 设 fakeip.persist_path 可扛)。裸真实 IP 才直连。
+                                        None if fake_ip_mapper_clone.is_fake_ip(&dst_v4) => {
+                                            warn!("[TPROXY] TCP {} -> fake-IP {} reverse lookup miss and non-HTTP cannot sniff domain -> reset (client will re-resolve). Suggest enabling advanced_dns.fakeip.persist_path", peer_addr, dst_v4);
+                                            return;
+                                        }
+                                        None => format!("{}:{}", dst_v4, dst_addr.port()),
                                     }
-                                    // 段内 fake-IP 反查 miss + 非 HTTP 嗅不到域名: 连字面 fake-IP (198.18.x) 不可
-                                    // 路由 = 死地址, 非标端口国内服务就卡在这。fail-fast reset, 客户端重解析拿新
-                                    // fake-IP (多因网关重启清内存表; 设 fakeip.persist_path 可扛)。裸真实 IP 才直连。
-                                    None if fake_ip_mapper_clone.is_fake_ip(&dst_v4) => {
-                                        warn!("[TPROXY] TCP {} -> fake-IP {} reverse lookup miss and non-HTTP cannot sniff domain -> reset (client will re-resolve). Suggest enabling advanced_dns.fakeip.persist_path", peer_addr, dst_v4);
-                                        return;
-                                    }
-                                    None => format!("{}:{}", dst_v4, dst_addr.port()),
-                                },
+                                }
                             };
 
                             debug!("[TPROXY] TCP {} -> {} -> [{}]", peer_addr, dst_addr, target_host);

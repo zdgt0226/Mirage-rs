@@ -787,6 +787,7 @@ fn parse_subscription(body: &str) -> Vec<mirage_rs::node_uri::NodeUri> {
 
 /// 从来源 (URL 或本地文件) 导入节点。payload 以 `{` 开头 = export 的 JSON 片段 (合并
 /// 节点/组/可选路由/geo), 否则按 mirage:// 列表批量导入 (按 server:port 去重, 可选建组)。
+#[cfg_attr(not(feature = "geo-updater"), allow(unused_variables))] // 未编 geo-updater: URL 拉取分支 gate 掉, timeout_secs 无使用点
 async fn run_subscribe(path: &str, source: &str, group: Option<&str>, group_opts: &GroupOpts, include_routing: bool, timeout_secs: u64) -> i32 {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
@@ -808,31 +809,40 @@ async fn run_subscribe(path: &str, source: &str, group: Option<&str>, group_opts
             Err(e) => { eprintln!("✗ 读不了 {source}: {e}"); return 1; }
         }
     } else {
-        print!("拉取订阅 {source} … ");
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-        let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .build()
+        #[cfg(feature = "geo-updater")]
         {
-            Ok(c) => c,
-            Err(e) => { eprintln!("✗ 构造 HTTP 客户端失败: {e}"); return 1; }
-        };
-        const MAX_SUB_BYTES: u64 = 8 * 1024 * 1024; // 订阅正常 KB 级; 8MB 上限防恶意大 body OOM
-        match client.get(source).send().await.and_then(|r| r.error_for_status()) {
-            Ok(resp) => {
-                if let Some(len) = resp.content_length() {
-                    if len > MAX_SUB_BYTES {
-                        eprintln!("✗ 订阅体过大 ({len} 字节 > {MAX_SUB_BYTES} 上限), 拒绝");
-                        return 1;
+            print!("拉取订阅 {source} … ");
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let client = match reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(timeout_secs))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => { eprintln!("✗ 构造 HTTP 客户端失败: {e}"); return 1; }
+            };
+            const MAX_SUB_BYTES: u64 = 8 * 1024 * 1024; // 订阅正常 KB 级; 8MB 上限防恶意大 body OOM
+            match client.get(source).send().await.and_then(|r| r.error_for_status()) {
+                Ok(resp) => {
+                    if let Some(len) = resp.content_length() {
+                        if len > MAX_SUB_BYTES {
+                            eprintln!("✗ 订阅体过大 ({len} 字节 > {MAX_SUB_BYTES} 上限), 拒绝");
+                            return 1;
+                        }
+                    }
+                    match resp.text().await {
+                        Ok(t) => t,
+                        Err(e) => { eprintln!("✗ 读订阅响应失败: {e}"); return 1; }
                     }
                 }
-                match resp.text().await {
-                    Ok(t) => t,
-                    Err(e) => { eprintln!("✗ 读订阅响应失败: {e}"); return 1; }
-                }
+                Err(e) => { eprintln!("✗ 拉订阅失败: {e}"); return 1; }
             }
-            Err(e) => { eprintln!("✗ 拉订阅失败: {e}"); return 1; }
+        }
+        #[cfg(not(feature = "geo-updater"))]
+        {
+            eprintln!("✗ 拉取订阅 URL {source} 需要 `geo-updater` feature (reqwest 未编入本构建); \
+                        请先自行下载订阅内容, 再把**本地文件路径**传给它");
+            return 1;
         }
     };
 

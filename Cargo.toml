@@ -29,7 +29,7 @@ notify = "8.2.0"
 poly1305 = "0.9.0"
 rand = "0.10.1"
 regex = "1.12.4"
-reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "socks"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "socks"], optional = true }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.150", features = ["preserve_order"] }
 sha2 = "0.11.0"
@@ -44,9 +44,9 @@ md-5 = "0.11.0"
 blake3 = "1.8.5"
 base64 = "0.22.1"
 subtle = "2.6"
-boringtun = "0.7"
+boringtun = { version = "0.7", optional = true }
 x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets", "zeroize"] }
-smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"] }
+smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"], optional = true }
 # QUIC 传输 (P0 实验, 默认关; 见 docs/quic-transport-design.md)。rustls 0.23 已在树 (reqwest),
 # 无版本冲突。rustls-ring 复用已有 ring, 保持纯 Rust 交叉编译。
 quinn = { version = "0.11", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
@@ -57,9 +57,15 @@ rcgen = { version = "0.13", optional = true }
 zeroize = { version = "1", optional = true } # QUIC 私钥 PEM 用后 volatile 清零 (P1-10)
 
 [features]
-default = ["gui"]
+default = ["gui", "wg-upstream", "geo-updater"]
 ebpf = ["dep:aya"]
 gui = ["dep:axum", "dep:tower-http", "dep:async-stream"]
+# WireGuard 出站/上游 (boringtun Noise 实现 + smoltcp 用户态 TCP/IP 栈)。
+# 关掉后 wg 模块只剩纯配置/密钥部分, 运行期配置了 wireguard 出站/上游会得到明确报错。
+wg-upstream = ["dep:boringtun", "dep:smoltcp"]
+# Geo 数据在线下载更新 (reqwest) + CLI 订阅拉取。关掉后 geo_updater 只保留本地文件能力,
+# 下载/订阅拉取得到明确报错。
+geo-updater = ["dep:reqwest"]
 # QUIC 传输 (实验)。cargo 默认不编; release 二进制已带 (release.yml 加 --features quic), 运行时 transport: "quic" 才启用。
 quic = ["dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:rcgen", "dep:rustls-webpki", "dep:zeroize"]
 
@@ -102,6 +108,18 @@ required-features = ["ebpf"]
 [[example]]
 name = "simulate_bdp"
 path = "examples/simulate_bdp.rs"
+
+# WG 联调工具: 依赖 boringtun/smoltcp 运行期能力, 归 wg-upstream feature
+# (与 ebpf 示例归 ebpf feature 同惯例) —— headless 精简构建下不编译。
+[[example]]
+name = "verify_wg_real_peer"
+path = "examples/verify_wg_real_peer.rs"
+required-features = ["wg-upstream"]
+
+[[example]]
+name = "verify_wg_upstream_udp"
+path = "examples/verify_wg_upstream_udp.rs"
+required-features = ["wg-upstream"]
 
 [dev-dependencies]
 shadowsocks-crypto = { version = "0.7.0", features = ["v2"] }

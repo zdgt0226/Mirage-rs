@@ -367,6 +367,7 @@ pub(super) async fn dispatch_authenticated(
                     crate::proxy::upstream::UpstreamOutlet::Shadowsocks(_) =>
                         "SS UDP is unimplemented; allowing it would route UDP through local IP inconsistent with TCP exit IP. \
                          If legacy behavior is required, set \"udp\": \"direct\".",
+                    #[cfg(feature = "wg-upstream")]
                     crate::proxy::upstream::UpstreamOutlet::Wireguard(_) =>
                         "Note that WG tunnels can carry UDP by default (\"tunnel\", same exit as TCP); \
                          block was explicitly configured here.",

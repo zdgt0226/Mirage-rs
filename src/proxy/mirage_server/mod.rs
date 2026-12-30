@@ -123,6 +123,84 @@ fn try_acquire_ip_slot_with(ip: IpAddr, limit: usize) -> Option<ConnIpGuard> {
     Some(ConnIpGuard(key))
 }
 
+// ── M-6: per-credential 已认证并发连接上限 ────────────────────────────────
+//
+// 全局上限 (max_connections) 与单来源未认证子上限 (max_conns_per_ip) 都不区分
+// "是哪个凭据占的名额": 单一用户就能把全局名额吃满, 其他用户全部被拒 (公平性/
+// 可用性风险)。本层在**认证成功、归还 ip_guard 之后**按凭据 (用户名) 计数:
+// 超限直接安全关连接 (不派发 relay) + 限频 warn。默认 512 (常见 CGNAT 后单
+// 用户多设备并发量级), `tuning.max_connections_per_user` 可配; 0 = 不限制。
+
+/// per-credential 已认证并发连接默认上限。
+pub const DEFAULT_MAX_CONNECTIONS_PER_USER: usize = 512;
+
+/// `usize::MAX` = 未显式配置 (启动时 set_max_connections_per_user 会解析 Option 落定)。
+static MAX_CONNS_PER_USER_CFG: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CONN_PER_CRED: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static CRED_REJECTED: AtomicUsize = AtomicUsize::new(0);
+
+/// 设 per-credential 上限 (启动时一次; `None` = 默认 512, `Some(0)` = 不限制)。
+pub fn set_max_connections_per_user(n: Option<usize>) {
+    MAX_CONNS_PER_USER_CFG.store(
+        n.unwrap_or(DEFAULT_MAX_CONNECTIONS_PER_USER),
+        Ordering::Relaxed,
+    );
+}
+
+/// 当前 per-credential 上限 (0 = 不限制)。
+fn max_conns_per_user() -> usize {
+    MAX_CONNS_PER_USER_CFG.load(Ordering::Relaxed)
+}
+
+/// per-credential 连接名额守卫: drop 时归还 (与 [`ConnIpGuard`] 同理)。
+struct CredConnGuard {
+    key: String,
+}
+
+impl Drop for CredConnGuard {
+    fn drop(&mut self) {
+        // Drop 里不 unwrap 锁, 容忍中毒。
+        let mut map = CONN_PER_CRED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = map.get_mut(&self.key) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// 取 per-credential 名额; 该凭据已达 `limit` 返回 None。`limit == 0` = 不限制
+/// (仍计数, 供观测)。
+fn try_acquire_cred_slot_with(key: &str, limit: usize) -> Option<CredConnGuard> {
+    let mut map = CONN_PER_CRED.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = map.get(key).copied().unwrap_or(0);
+    if limit != 0 && cur >= limit {
+        return None;
+    }
+    map.insert(key.to_string(), cur + 1);
+    Some(CredConnGuard {
+        key: key.to_string(),
+    })
+}
+
+/// 生产入口: 按当前配置上限取名额。
+fn try_acquire_cred_slot(key: &str) -> Option<CredConnGuard> {
+    try_acquire_cred_slot_with(key, max_conns_per_user())
+}
+
+/// 超限关连接的 warn (限频: 每 100 次一条, 防 flood 刷爆日志)。
+fn warn_cred_conn_limit(user: &str) {
+    let n = CRED_REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n % 100 == 1 {
+        warn!(
+            "Per-credential connection limit reached (user `{user}`, cap {}; cumulative rejections {n}), \
+             closing connection - increase tuning.max_connections_per_user or investigate",
+            max_conns_per_user()
+        );
+    }
+}
+
 use camouflage_rtt::CamouflageRtt;
 
 use std::collections::HashMap;
@@ -2209,5 +2287,84 @@ mod quic_gate_tests {
             .unwrap();
         // res 为 (r, w, bool)，由于是 drain 超时退出，第三个返回值应为 false
         assert!(!res.2);
+    }
+}
+
+#[cfg(test)]
+mod cred_conn_guard_tests {
+    use super::*;
+
+    /// 计数 + 超限拒绝 + Drop 归还。
+    #[test]
+    fn counts_rejects_over_limit_and_releases_on_drop() {
+        let g1 = try_acquire_cred_slot_with("cred-u1", 2).expect("第 1 条应成功");
+        let g2 = try_acquire_cred_slot_with("cred-u1", 2).expect("第 2 条应成功");
+        assert!(
+            try_acquire_cred_slot_with("cred-u1", 2).is_none(),
+            "达上限后第 3 条必须被拒 (fail-closed)"
+        );
+        drop(g1); // 归还一个名额
+        let g3 = try_acquire_cred_slot_with("cred-u1", 2).expect("Drop 归还后应能再取");
+        drop(g2);
+        drop(g3);
+    }
+
+    /// 多凭据隔离: 一个凭据打满不影响另一个。
+    #[test]
+    fn isolates_credentials() {
+        let a1 = try_acquire_cred_slot_with("cred-iso-a", 1).expect("a 第 1 条应成功");
+        assert!(try_acquire_cred_slot_with("cred-iso-a", 1).is_none(), "a 已达上限");
+        // b 不受 a 满额影响
+        let b1 = try_acquire_cred_slot_with("cred-iso-b", 1).expect("b 应与 a 隔离");
+        drop(a1);
+        drop(b1);
+    }
+
+    /// limit=0 = 不限制 (仍计数, 但永不拒绝)。
+    #[test]
+    fn zero_limit_means_unlimited() {
+        for _ in 0..16 {
+            assert!(try_acquire_cred_slot_with("cred-unlimited", 0).is_some(), "0 = 不限制, 不应拒绝");
+        }
+    }
+
+    /// 并发计数: 16 线程同时抢 cap=8 —— 恰好 8 个成功 8 个被拒
+    /// (双 barrier 保证所有守卫在被拒判定完成前都不归还, 计数确定)。
+    #[test]
+    fn concurrent_acquire_respects_cap() {
+        const N: usize = 16;
+        const CAP: usize = 8;
+        let acquired = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(std::sync::Barrier::new(N));
+        let done = Arc::new(std::sync::Barrier::new(N));
+        let mut handles = Vec::new();
+        for _ in 0..N {
+            let acquired = acquired.clone();
+            let rejected = rejected.clone();
+            let start = start.clone();
+            let done = done.clone();
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                let guard = try_acquire_cred_slot_with("cred-concurrent", CAP);
+                if guard.is_some() {
+                    acquired.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    rejected.fetch_add(1, Ordering::SeqCst);
+                }
+                // 所有线程都试完之前不归还 (否则后到的线程会捡到释放的名额, 计数不确定)
+                done.wait();
+                drop(guard);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(acquired.load(Ordering::SeqCst), CAP, "并发抢占应恰好拿到 cap 个名额");
+        assert_eq!(rejected.load(Ordering::SeqCst), N - CAP, "其余应全部被拒");
+        // 全部归还后名额清空 (再取 cap 个应全部成功)
+        for _ in 0..CAP {
+            assert!(try_acquire_cred_slot_with("cred-concurrent", CAP).is_some(), "全部归还后应可再取");
+        }
     }
 }

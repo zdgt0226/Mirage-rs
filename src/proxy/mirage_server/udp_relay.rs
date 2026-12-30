@@ -17,6 +17,7 @@ use crate::proxy::IdleOutcome;
 /// 流更短, 且客户端透明 UDP 自身 60s idle 即拆, 300s 只作服务端兜底不误杀活跃流)。
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// 非 mux UDP: WG 上游出口建立失败后的重试冷却。
+#[cfg(feature = "wg-upstream")]
 const WG_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// P1-06 写超时: 单次 AEAD 写 (含互斥锁等待) 超过该时长未完成即判路径异常。
@@ -27,9 +28,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 白名单最大目标数 (防无限膨胀)
 pub(crate) const MAX_SENT_TARGETS: usize = 1024;
 /// 非 mux UDP: WG 出口目标解析缓存 TTL (成功 60s, 失败负缓存 10s 冷却防阻塞上行单任务)。
+#[cfg(feature = "wg-upstream")]
 pub(crate) const WG_RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
+#[cfg(feature = "wg-upstream")]
 pub(crate) const WG_RESOLVE_NEGATIVE_TTL: Duration = Duration::from_secs(10);
 
+#[cfg(feature = "wg-upstream")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WgResolveEntry {
     Positive {
@@ -41,6 +45,7 @@ pub(crate) enum WgResolveEntry {
     },
 }
 
+#[cfg(feature = "wg-upstream")]
 impl WgResolveEntry {
     pub(crate) fn valid_until(&self) -> std::time::Instant {
         match *self {
@@ -54,6 +59,7 @@ impl WgResolveEntry {
     }
 }
 
+#[cfg(feature = "wg-upstream")]
 pub(crate) struct WgResolveCache {
     entries: std::collections::HashMap<String, WgResolveEntry>,
     positive_ttl: Duration,
@@ -61,12 +67,14 @@ pub(crate) struct WgResolveCache {
     capacity: usize,
 }
 
+#[cfg(feature = "wg-upstream")]
 impl Default for WgResolveCache {
     fn default() -> Self {
         Self::new(WG_RESOLVE_CACHE_TTL, WG_RESOLVE_NEGATIVE_TTL, MAX_SENT_TARGETS)
     }
 }
 
+#[cfg(feature = "wg-upstream")]
 impl WgResolveCache {
     pub(crate) fn new(positive_ttl: Duration, negative_ttl: Duration, capacity: usize) -> Self {
         Self {
@@ -260,6 +268,7 @@ fn normalize_addr(addr: std::net::SocketAddr) -> std::net::SocketAddr {
 /// `Wireguard` = 经 WG 隧道发出去, **与 TCP 同一个出口 IP** —— 这正是配中转的本意。
 /// 非 mux UDP 会话的一个上游 WG 出口 (按出站 tag 懒建): 隧道内 socket + 隧道 (隧道内解析用)
 /// + 本出口独立的回包来源白名单 (各出口分开记, 发往 WG 的目标不能从直连 socket 冒名注入回包)。
+#[cfg(feature = "wg-upstream")]
 #[derive(Clone)]
 struct WgEgress {
     socket: Arc<crate::proxy::wg::socket::WgUdpSocket>,
@@ -517,9 +526,12 @@ pub(super) async fn handle_udp_relay(
     let inbound_tag_up = inbound_tag.clone();
     let user_up = user.clone();
     let upstream_up = upstream.clone();
+    #[cfg(feature = "wg-upstream")]
     let tx_wg = tx;
+    #[cfg(feature = "wg-upstream")]
     let wg_stop_tx = stop_tx.clone();
     let last_rx_up = last_rx.clone();
+    #[cfg(feature = "wg-upstream")]
     let up_pump_guards = wg_pump_guards.clone();
     let tunnel_uplink = async move {
         let mut buffer = Vec::new();
@@ -528,9 +540,12 @@ pub(super) async fn handle_udp_relay(
         let mut route_cache: std::collections::HashMap<String, super::server_router::ServerRouteDecision> =
             std::collections::HashMap::new();
         // 选到 WG 出站的目标按 tag 懒建隧道内 socket; 泵出错退出时把自己移出表, 下个包重建。
+        #[cfg(feature = "wg-upstream")]
         let wg_egresses: Arc<tokio::sync::Mutex<std::collections::HashMap<String, WgEgress>>> =
             Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        #[cfg(feature = "wg-upstream")]
         let mut wg_failed: std::collections::HashMap<String, std::time::Instant> = std::collections::HashMap::new();
+        #[cfg(feature = "wg-upstream")]
         let mut wg_resolve_cache = WgResolveCache::default();
         'outer: loop {
             if up_auth.should_stop() {
@@ -618,6 +633,7 @@ pub(super) async fn handle_udp_relay(
                 };
 
                 // 选出口: None = 直连 socket; Some = 某个 WG 出口。拒绝 / block 策略直接丢包。
+                #[cfg(feature = "wg-upstream")]
                 let wg_outlet = match &decision.target {
                     super::server_router::ServerOutboundTarget::Reject => continue,
                     super::server_router::ServerOutboundTarget::Direct => None,
@@ -639,6 +655,13 @@ pub(super) async fn handle_udp_relay(
                         },
                     },
                 };
+                // 未编 `wg-upstream`: WG 出口变体不存在 (build_upstream 已在启动期拒绝 WG 上游配置),
+                // 恒为 None → 全部走直连路径。元素类型是永不出现的占位 (&())。
+                #[cfg(not(feature = "wg-upstream"))]
+                let wg_outlet: Option<(&(), usize)> = match &decision.target {
+                    super::server_router::ServerOutboundTarget::Reject => continue,
+                    _ => None,
+                };
 
                 // 上行限速 (policing) 与计费: 放在选路之后, 被拒 / block 丢弃的包不扣令牌、不计配额。
                 // 令牌不足丢本报文 (按 payload 字节计), 两桶都扣 (取更严)
@@ -653,6 +676,7 @@ pub(super) async fn handle_udp_relay(
                     break 'outer; // 越额或吊销退出整个会话
                 }
 
+                #[allow(unused_variables)] // 未编 wg-upstream 时 wg/outlet_id 无使用点 (下方 WG 块整体 gate 掉)
                 let Some((wg, outlet_id)) = wg_outlet else {
                     // 直连: 若 NeedIp 路由已解析出 IP, 直接钉死该 IP 防 DNS TOCTOU (仍走 egress_allowed);
                     // 否则走 resolver::resolve_first_filtered (60s 缓存 + IPv4 优先 + 并发限流 + SSRF 白名单)。
@@ -703,6 +727,9 @@ pub(super) async fn handle_udp_relay(
 
                 // WG 出口: 取 (或懒建) 隧道内 socket 与其下行泵。键带出口实例地址: 热重载后同 tag
                 // 但配置已变时用新实例, 不和旧隧道混用。上行是单任务串行, 握手不在锁内进行。
+                // 未编 `wg-upstream` 时整块 gate 掉 (wg_outlet 恒 None, 上方 let-else 已走直连)。
+                #[cfg(feature = "wg-upstream")]
+                {
                 let key = format!("{}#{:x}", decision.tag, outlet_id);
                 let cached = wg_egresses.lock().await.get(&key).cloned();
                 let egress = match cached {
@@ -819,6 +846,7 @@ pub(super) async fn handle_udp_relay(
                 // 隧道侧是同步入队 (数据进 smoltcp 缓冲后由 pump 加密发出), 不阻塞。
                 if let Err(e) = egress.socket.send_to(payload, socket_addr) {
                     debug!("UDP: via WG upstream `{}` sending to {} failed: {e}", decision.tag, socket_addr);
+                }
                 }
             }
             buffer.drain(0..cursor);
@@ -953,12 +981,14 @@ fn try_acquire_mux_tunnel(user: &str) -> Option<MuxTunnelGuard> {
 /// 单个 sid 的出口: Direct=连接式 UDP socket; Wireguard=隧道内 socket + 目标地址。
 enum SidEgress {
     Direct(UdpSocket),
+    #[cfg(feature = "wg-upstream")]
     Wireguard(Arc<crate::proxy::wg::socket::WgUdpSocket>, std::net::SocketAddr),
 }
 impl SidEgress {
     async fn send(&self, payload: &[u8]) -> std::io::Result<()> {
         match self {
             Self::Direct(s) => s.send(payload).await.map(|_| ()),
+            #[cfg(feature = "wg-upstream")]
             Self::Wireguard(s, dst) => s
                 .send_to(payload, *dst)
                 .map_err(|e| std::io::Error::other(e.to_string())),
@@ -967,6 +997,7 @@ impl SidEgress {
     async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Direct(s) => s.recv(buf).await,
+            #[cfg(feature = "wg-upstream")]
             Self::Wireguard(s, dst) => loop {
                 let (n, from) = s
                     .recv_from(buf)
@@ -1089,8 +1120,10 @@ pub(crate) async fn handle_udp_mux_relay_inner(
             std::collections::HashMap::new();
         // P1-06: WG 隧道建立失败冷却 + 隧道内解析缓存 (同非 mux) —— 失败等冷却期再试,
         // 解析结果缓存 60s, 防 DNS/WG 握手卡死拖住所有新 sid。
+        #[cfg(feature = "wg-upstream")]
         let mut wg_failed: std::collections::HashMap<String, std::time::Instant> =
             std::collections::HashMap::new();
+        #[cfg(feature = "wg-upstream")]
         let mut wg_resolve_cache = WgResolveCache::default();
         'outer: loop {
             if up_auth.should_stop() {
@@ -1262,6 +1295,7 @@ pub(crate) async fn handle_udp_mux_relay_inner(
                                 }
                             }
                         }
+                        #[cfg(feature = "wg-upstream")]
                         crate::proxy::upstream::UpstreamOutlet::Wireguard(wg) => match wg.udp {
                             crate::config::UdpPolicy::Block => {
                                 debug!("UDP mux: sid {} matched WG upstream {} but udp policy is block, dropping", uf.sid, decision.tag);
@@ -1760,6 +1794,7 @@ mod mux_tests {
         assert!(frame_ok.len() <= u16::MAX as usize);
     }
 
+    #[cfg(feature = "wg-upstream")]
     #[tokio::test]
     async fn test_wg_resolve_cache_second_call_no_resolve() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1795,6 +1830,7 @@ mod mux_tests {
         assert_eq!(call_count.load(Ordering::SeqCst), 1, "同目标第二次不应调用解析函数");
     }
 
+    #[cfg(feature = "wg-upstream")]
     #[tokio::test]
     async fn test_wg_resolve_cache_negative_cooldown_and_expire() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1845,6 +1881,7 @@ mod mux_tests {
         assert_eq!(call_count.load(Ordering::SeqCst), 2, "冷却期过期后必须重新调用解析函数");
     }
 
+    #[cfg(feature = "wg-upstream")]
     #[tokio::test]
     async fn test_wg_resolve_cache_capacity_limit() {
         let mut cache = WgResolveCache::new(Duration::from_secs(60), Duration::from_secs(10), 3);
@@ -1864,6 +1901,7 @@ mod mux_tests {
         assert_eq!(cache.len(), 3);
     }
 
+    #[cfg(feature = "wg-upstream")]
     #[tokio::test]
     async fn test_wg_resolve_cache_ip_literal_not_resolved() {
         use std::sync::atomic::{AtomicUsize, Ordering};

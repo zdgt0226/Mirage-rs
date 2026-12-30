@@ -217,6 +217,11 @@ pub(crate) async fn scan_runtime_config(config_path: &str) -> RuntimeScan {
                     "server concurrent connection limit: {} (tuning.max_connections / MIRAGE_MAX_CONNS; excess connections immediately closed and counted)",
                     crate::proxy::mirage_server::effective_max_connections(max_conns)
                 );
+                // M-6: per-credential 已认证并发上限 (认证成功、归还 ip_guard 后按凭据计数)。
+                // None = 默认 512; Some(0) = 不限制。仅服务端 mirage_server 握手路径消费。
+                crate::proxy::mirage_server::set_max_connections_per_user(
+                    config.tuning.as_ref().and_then(|t| t.max_connections_per_user),
+                );
             }
             if let Some(tuning) = config.tuning {
                 // SSRF 硬化: 额外封禁 RFC1918 / CGNAT / IPv6 ULA 私网段 (多用户公网 VPS 建议开)。
@@ -224,6 +229,9 @@ pub(crate) async fn scan_runtime_config(config_path: &str) -> RuntimeScan {
                 if tuning.block_private_targets {
                     info!("block_private_targets enabled: RFC1918 / CGNAT / IPv6 ULA egress targets rejected (SSRF hardening)");
                 }
+                // 低内存 / 低端设备档位 (N-1): 设进全局, relay 缓冲 / WarmPool / 重放缓存 / WG socket 运行期读。
+                crate::config::set_low_memory(tuning.low_memory);
+                crate::config::set_low_end(tuning.low_end);
                 // 服务端 cipher agility 开关 (设进全局, control.rs 读)。
                 crate::crypto::cipher::set_server_cipher_agility(tuning.cipher_agility);
                 // TLS record padding 开关 (设进全局, CryptoWriter::new 读)。收端恒剥零无需开关。

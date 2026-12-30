@@ -87,15 +87,25 @@ pub struct Tunnel {
 
 impl Tunnel {
     pub fn new(reader: CryptoReader<TunnelRead>, writer: CryptoWriter<TunnelWrite>) -> Self {
+        // 低端/低内存预设 (N-1, `tuning.low_end` / `tuning.low_memory`): max_age 放宽到
+        // 120..240s —— 无流量时不再周期性重建隧道 (消除周期性 fake-TLS 握手指纹 +
+        // 降低低性能 CPU 消耗)。服务端 60s 会 reap 空闲暖池隧道 (control.rs first_chunk
+        // deadline), 隧道届时已死; get() 派发前的 stale 探测会丢弃死隧道并按需重建
+        // (代价: 长时间空闲后的首条连接多一次握手, 换无流量零握手)。
+        // 常规档保持 30~50s 随机抖动, 必须 < 服务端 first_chunk 超时 60s, 否则
+        // pool 会发出"服务端已 reap 但客户端以为还活着"的死 tunnel,
+        // 触发 handler 5 分钟级 read timeout (用户实测过).
+        // 抖动是为了避免大量 warmup 同时刷新冲垮服务端.
+        let max_age = if crate::config::low_end() || crate::config::low_memory() {
+            120 + fastrand::u64(0..120)
+        } else {
+            30 + fastrand::u64(0..20)
+        };
         Self {
             reader,
             writer,
             created_at: std::time::Instant::now(),
-            // 30 ~ 50s 随机抖动, 必须 < 服务端 first_chunk 超时 60s, 否则
-            // pool 会发出"服务端已 reap 但客户端以为还活着"的死 tunnel,
-            // 触发 handler 5 分钟级 read timeout (用户实测过).
-            // 抖动是为了避免大量 warmup 同时刷新冲垮服务端.
-            max_age_sec: 30 + fastrand::u64(0..20),
+            max_age_sec: max_age,
         }
     }
 
@@ -117,7 +127,7 @@ impl Tunnel {
     ///
     /// 非健康一律判 stale, 不派发。**嵌套 (Boxed) 隧道也进 WarmPool**, 但无裸 fd 可探活 →
     /// try_read_probe 恒返 WouldBlock 判健康, 故 sweeper 不会主动清掉死的嵌套隧道; 它们靠
-    /// max_age (30~50s) 过期回收 + handler 首写失败时的换隧道重试兜底 (代价: 偶尔浪费一条)。
+    /// max_age 过期回收 (常规档 30~50s, low_end/low_memory 预设 120~240s) + handler 首写失败时的换隧道重试兜底 (代价: 偶尔浪费一条)。
     pub fn is_stale(&self) -> bool {
         !matches!(
             self.reader.inner().try_read_probe(),

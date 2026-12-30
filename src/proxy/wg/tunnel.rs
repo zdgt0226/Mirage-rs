@@ -44,6 +44,18 @@ const TIMER_TICK: Duration = Duration::from_millis(250);
 /// 每条隧道的 socket (TCP+UDP) 数上限。每个 socket 带 128KB 收发缓冲, 无上限时
 /// 连接洪泛会把 SocketSet 与内存无限撑大。
 pub(crate) const MAX_WG_SOCKETS: usize = 4096;
+/// 低内存档位 (N-1, `tuning.low_memory`) 的收紧上限: 每 socket 带 128KB 收发缓冲,
+/// 4096 条最坏 ~512MB/隧道 —— 低内存设备收紧到 256 (~32MB/隧道)。
+pub(crate) const MAX_WG_SOCKETS_LOW_MEM: usize = 256;
+
+/// 生效的 socket 数上限 (低内存模式收紧到 256)。
+pub(crate) fn max_wg_sockets() -> usize {
+    if crate::config::low_memory() {
+        MAX_WG_SOCKETS_LOW_MEM
+    } else {
+        MAX_WG_SOCKETS
+    }
+}
 /// peer endpoint 解析超时。DNS 挂死不该把建隧道永久钉住 (原 `lookup_host` 无上限)。
 const ENDPOINT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -203,7 +215,7 @@ impl WgTunnel {
 
     /// 在调用方已持有 `inner` 锁时分配一个未被占用的隧道内本端端口 (无 TOCTOU)。
     pub(crate) fn alloc_port_locked(&self, sockets: &SocketSet<'_>) -> u16 {
-        // 循环次数受 MAX_WG_SOCKETS (≤4096 个 socket) 封顶, 不会真死循环。
+        // 循环次数受 max_wg_sockets() (≤4096, 低内存 ≤256 个 socket) 封顶, 不会真死循环。
         loop {
             let n = self.next_port.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let port = 1024 + (n % (65536 - 1024)) as u16;
