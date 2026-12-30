@@ -1148,6 +1148,14 @@ pub(super) async fn handle_connection(
     {
         // 认证通过: 归还单来源未认证名额 (失败路径要转发伪装站, 名额持到连接结束)。
         drop(ip_guard);
+        // 仅对已认证隧道设置 TCP_NOTSENT_LOWAT=16KB (防下载方向内核缓冲膨胀, 不触碰伪装回源)。
+        {
+            use std::os::fd::AsRawFd;
+            crate::net_util::set_tcp_notsent_lowat(
+                stream.as_raw_fd(),
+                crate::net_util::TUNNEL_TCP_NOTSENT_LOWAT,
+            );
+        }
         // 命中的凭据: 用户名 + 派生会话密钥的 password + 该凭据的吊销令牌 (改口令/删用户时置位)
         let entry = &creds_snapshot[idx];
         let user = entry.name.clone();

@@ -2,7 +2,23 @@
 
 ## [Unreleased]
 
-- **无协议断代**, 与 v0.17.x 及更早版本两端互通 (实机远端 Linux VPS 隔离部署与公网 TCP/UDP/QUIC/抗探测 10/10 E2E 验证通过)。
+- **无协议断代**, 与 v0.17.x 及更早版本两端互通 (实机远端 Linux 双栈 VPS 隔离部署与公网 TCP/UDP/QUIC/抗探测 13/13 E2E + 52/52 弱网压测 0 失败)。
+
+### perf,feat: 弱网专项优化与实机验证 (2026-12-30)
+
+- **服务端并发竞速拨号与胜者钉选** (`src/proxy/resolver.rs`):
+  - `connect_smart_filtered` 域名出站由串行逐 IP 改为 Happy Eyeballs v2 并发竞速 (`race_connect_candidates`, 单次并发上限 8), 首个连上即胜出, 败者连接通过 `abort_socket` 发 RST 立即回收; 严格保留 SSRF `filter` 与 `P1-07` `resolved_ip` 钉选。
+  - 胜者 IP 钉选 30s (`WINNER_PIN_TTL`), 下次先独跑 250ms (`PIN_ATTEMPT_DELAY`), 早败或超时立即解除钉选并全量并发竞速; DNS 缓存过期 (未超 `DNS_STALE_CAP`) 时乐观复用旧 IP 竞速并单飞后台刷新。
+- **随机化动态记录分片 (DRS)** (`src/crypto/aead.rs`):
+  - 保留前 N 条 `tls_padding` 整形不变; 之后由单 MSS 附近 `[1200..=1400]` 随机起步, 仅有效大块写出 (`>= drs_limit/2`) 才按 `[1200..=1500]` 随机爬升至 `[4096..=16384]` 满速区, 静默 `> 1s` 回落小帧, 降低弱网丢包队头阻塞与 TTFB 且无固定长度尖峰。
+- **`TCP_NOTSENT_LOWAT=16KB` 与首包合并** (`src/net_util.rs`, `src/proxy/pool.rs`, `src/proxy/mirage_server/handshake.rs`, `src/proxy/handler.rs`):
+  - 客户端与服务端认证后 TCP 隧道设置 `TCP_NOTSENT_LOWAT = 16384` (Linux/Android/macOS/iOS best-effort), 抑制下载方向内核缓冲膨胀 (不触碰服务端未认证伪装回源)。
+  - 新增 `coalesce_initial_payload` (上限 10ms / 16KB): SOCKS5 等空 `initial_payload` 路径合并应用首包与目标头单帧发出 (TCP 与 QUIC 均生效), `server-first` 协议至多 10ms 后照常发出。
+- **客户端 TLS ClientHello 透明故障转移** (`src/proxy/handler.rs`):
+  - 严格校验完整 TLS ClientHello 记录 (`0x16 0x03 .. HandshakeType=0x01` 且完整收齐、`<= 64KB`), 首响应前遇半死池连接断连或静默超时 (8s, 末次不截断) 自动换新隧道重放目标头 + ClientHello (最多 2 次重放); 收到 `close_notify`、`target_unreachable` 或非 TLS 明文流绝不重放。
+- **海外双栈弱网实机数据** (基线 RTT `124.0/131.2/135.2 ms`, 实测 ICMP 20% 丢包, 13/13 E2E + 52/52 压测 0 失败):
+  - **Mirage TCP (`PFS+padding+DRS+LOWAT+RaceDial+Failover`)**: 冷启动首个 HTTPS TTFB **340.3 ms**; 热小包 (10x) TTFB min **309.9 ms** / med **525.5 ms**; 空闲 2s 后 100KB TTFB **400.5 ms**; 5MB 下载满载期并发小包 (5x) med **350.1 ms** (无缓冲膨胀); 5MB 大下载 med **9.73 Mbps** (max **12.26 Mbps**)。
+  - **Mirage QUIC (`obfs+pin+ErasureCC+Coalesce+RaceDial`)**: 6x 并发突发 Total med **584.3 ms** (559.0~604.9 ms); 5MB 满载期小包 med **563.6 ms**; 5MB 大下载 med **21.89 Mbps** (max **32.72 Mbps**, 2.25× TCP)。
 
 ### security,fix: 深度审计 P0–P2 修复与实机握手对齐 (2026-12-30)
 

@@ -26,6 +26,16 @@ pub const NONCE_SIZE: usize = 12;
 pub const TAG_SIZE: usize = 16;
 pub const MAX_RECORD_SIZE: usize = 16384;
 
+/// 动态记录分片 (DRS, 参考 Cloudflare nginx / hikyaku):
+/// 弱网/高丢包下大 AEAD 记录跨 ~10 个 TCP 段, 丢 1 段即卡死整帧解密;
+/// 突发或空闲 >1s 后从单 MSS 附近随机起步 [1200..=1400] (加上 5B 头 + 1B CT + 16B tag ≤ 1422B),
+/// 随连续大块写出以随机步长 [1200..=1500] 爬升至满速区 [4096..=MAX_RECORD_SIZE], 兼顾 TTFB、大下载吞吐与无长度尖峰。
+const DRS_INIT_MIN: usize = 1200;
+const DRS_INIT_MAX: usize = 1400;
+const DRS_STEP_MIN: usize = 1200;
+const DRS_STEP_MAX: usize = 1500;
+const DRS_IDLE_RESET: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub const INNER_TYPE_TARGET_UNREACHABLE: u8 = 0x18;
 
 pub const TARGET_UNREACHABLE_CONNECT_FAILED: u8 = 0x01;
@@ -117,6 +127,10 @@ pub struct CryptoWriter<W: AsyncWrite + Unpin> {
     records_sent: u32,
     /// 本连接生效的填充整形方案 (new() 时从全局快照; config 换方案对新连接生效)。
     scheme: std::sync::Arc<Vec<(usize, usize)>>,
+    /// DRS 当前上限: 突发起步于单 MSS 附近, 随连续有效负载爬升至 MAX_RECORD_SIZE, 空闲 >1s 回落。
+    drs_limit: usize,
+    /// 上次 send_data 时间戳 (tokio::time::Instant 便于 paused-clock 单测验证空闲回落)。
+    last_send: Option<tokio::time::Instant>,
 }
 
 // 填充整形方案 (paddingScheme, 借鉴 AnyTLS / XTLS Vision): 握手后前 N 条记录的目标 plaintext
@@ -130,6 +144,8 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
         // bootstrap 恒 ChaCha20 (与老协议字节兼容); 协商成功后由 rekey 切 AES。
         let info: &[u8] = if is_initiator { b"c2s" } else { b"s2c" };
         let cipher = expand_key(master_key, info, Cipher::ChaCha20Poly1305);
+        let mut rng = fastrand::Rng::new();
+        let drs_limit = rng.usize(DRS_INIT_MIN..=DRS_INIT_MAX);
         Self {
             writer: BufWriter::with_capacity(WRITER_BUF_CAPACITY, writer),
             cipher,
@@ -140,10 +156,12 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
             // 预分配最大容量，杜绝运行时内存分配开销
             buffer: Vec::with_capacity(MAX_RECORD_SIZE + TAG_SIZE),
             is_initiator,
-            rng: fastrand::Rng::new(),
+            rng,
             padding: crate::crypto::cipher::tls_padding_enabled(),
             records_sent: 0,
             scheme: crate::crypto::cipher::padding_scheme(),
+            drs_limit,
+            last_send: None,
         }
     }
 
@@ -200,6 +218,14 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
             crate::monitor::add_down(plaintext_len as u64);
         }
 
+        let now = tokio::time::Instant::now();
+        if self
+            .last_send
+            .is_some_and(|prev| now.saturating_duration_since(prev) > DRS_IDLE_RESET)
+        {
+            self.drs_limit = self.rng.usize(DRS_INIT_MIN..=DRS_INIT_MAX);
+        }
+
         let mut offset = 0;
 
         while offset < plaintext.len() {
@@ -221,16 +247,27 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
                     self.buffer.resize(target, 0); // 零填充补满至 target (收端恒剥尾零)
                 }
             } else {
-                // 第 N 条之后 (或未开 padding): 吞吐帧大小**连续**随机化, 不填充。
-                // 审计 P2: 旧版为 3 个硬分桶 (50%=16384 / 35%=8192 / 15%=4096), 记录长度
-                // 序列呈 3 处尖峰、可被流量分析识别; 改为 [4096, MAX_RECORD_SIZE] 内连续
-                // 均匀采样, 长度分布平滑无尖峰 (worst-case 帧数/开销仍被 4KB 下界约束,
-                // BufWriter 68KB 预算不变)。
-                let limit = self.rng.usize(4096..=MAX_RECORD_SIZE);
+                // 第 N 条之后 (或未开 padding):
+                // - 爬升期 (drs_limit < MAX_RECORD_SIZE): 围绕 drs_limit 连续随机采样, 降低弱网丢包
+                //   首包队头阻塞 (TTFB); 仅当本帧确实发出较满负载 (≥ drs_limit/2) 时递增上限,
+                //   避免小控制帧提前把上限拉满。
+                // - 满速期 (drs_limit >= MAX_RECORD_SIZE): [4096, MAX_RECORD_SIZE] 内连续均匀采样,
+                //   无长度尖峰且保持满速吞吐。
+                let limit = if self.drs_limit < MAX_RECORD_SIZE {
+                    let lo = self.drs_limit.saturating_sub(128).max(DRS_INIT_MIN);
+                    self.rng.usize(lo..=self.drs_limit)
+                } else {
+                    self.rng.usize(4096..=MAX_RECORD_SIZE)
+                };
                 let end = std::cmp::min(offset + limit, plaintext.len());
+                let written = end - offset;
                 self.buffer.extend_from_slice(&plaintext[offset..end]);
                 offset = end;
                 self.buffer.push(0x17); // inner content type = application_data
+                if self.drs_limit < MAX_RECORD_SIZE && written >= self.drs_limit / 2 {
+                    let step = self.rng.usize(DRS_STEP_MIN..=DRS_STEP_MAX);
+                    self.drs_limit = self.drs_limit.saturating_add(step).min(MAX_RECORD_SIZE);
+                }
             }
             self.records_sent = self.records_sent.saturating_add(1);
 
@@ -257,6 +294,7 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
         }
         // 显式 flush 保证数据推向 OS 网络层
         self.writer.flush().await?;
+        self.last_send = Some(tokio::time::Instant::now());
         Ok(())
     }
 
@@ -1139,5 +1177,120 @@ mod recv_borrow_tests {
 
         assert!(is_close_notify(&err));
         assert_eq!(target_unreachable_reason(&err), None);
+    }
+}
+
+#[cfg(test)]
+mod drs_tests {
+    use super::*;
+    use tokio::io::{duplex, AsyncReadExt};
+
+    async fn read_raw_record_body_lens(buf: &[u8]) -> Vec<usize> {
+        let mut lens = Vec::new();
+        let mut pos = 0;
+        while pos + 5 <= buf.len() {
+            assert_eq!(&buf[pos..pos + 3], &[0x17, 0x03, 0x03]);
+            let body_len = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
+            pos += 5 + body_len;
+            lens.push(body_len);
+        }
+        assert_eq!(pos, buf.len());
+        lens
+    }
+
+    #[tokio::test]
+    async fn drs_starts_small_ramps_up_and_roundtrips_exact() {
+        let m = [0x33u8; 32];
+        let mut wire = Vec::new();
+        let payload: Vec<u8> = (0..128 * 1024u32).map(|i| (i * 13 + 5) as u8).collect();
+        {
+            let mut w = CryptoWriter::new(&mut wire, &m, true);
+            w.set_padding(false);
+            w.send_data(&payload).await.unwrap();
+        }
+        let body_lens = read_raw_record_body_lens(&wire).await;
+        assert!(body_lens.len() >= 10, "128KB 应切出多条爬升与满速记录");
+        // 首帧必须在单 MSS 附近: plaintext ∈ [1200..=1400], 加上 1B inner CT + 16B tag
+        assert!(
+            body_lens[0] >= DRS_INIT_MIN + 1 + TAG_SIZE
+                && body_lens[0] <= DRS_INIT_MAX + 1 + TAG_SIZE,
+            "首帧大小 {} 超出 DRS 初始区间",
+            body_lens[0]
+        );
+        // 后续必爬升进入大帧区 (>4096)
+        assert!(
+            body_lens.iter().any(|&l| l > 4096 + 1 + TAG_SIZE),
+            "大下载应爬升至大帧满速区: {body_lens:?}"
+        );
+
+        // 收端完整还原
+        let mut r = CryptoReader::new(std::io::Cursor::new(wire), &m, false);
+        let mut got = Vec::new();
+        while got.len() < payload.len() {
+            got.extend_from_slice(&r.recv_data().await.unwrap());
+        }
+        assert_eq!(got, payload);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drs_resets_to_small_record_after_idle() {
+        let m = [0x44u8; 32];
+        let (a, mut b) = duplex(512 * 1024);
+        let mut w = CryptoWriter::new(a, &m, true);
+        w.set_padding(false);
+
+        // 先送 128KB 把 drs_limit 爬到满速 MAX_RECORD_SIZE
+        let big = vec![0xAAu8; 128 * 1024];
+        w.send_data(&big).await.unwrap();
+        assert_eq!(w.drs_limit, MAX_RECORD_SIZE);
+
+        // 排空对端字节
+        let mut drain = vec![0u8; 256 * 1024];
+        let mut drained = 0;
+        while drained < big.len() {
+            let n = b.read(&mut drain).await.unwrap();
+            drained += n;
+        }
+
+        // 模拟静默超过 DRS_IDLE_RESET (1s)
+        tokio::time::advance(std::time::Duration::from_millis(1500)).await;
+
+        let burst = vec![0xBBu8; 16 * 1024];
+        w.send_data(&burst).await.unwrap();
+        let mut hdr = [0u8; 5];
+        b.read_exact(&mut hdr).await.unwrap();
+        let first_body = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        assert!(
+            first_body <= DRS_INIT_MAX + 1 + TAG_SIZE,
+            "空闲 >1s 后首帧应回落到小帧, 实际={first_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drs_tiny_writes_do_not_prematurely_inflate() {
+        let m = [0x55u8; 32];
+        let mut wire = Vec::new();
+        {
+            let mut w = CryptoWriter::new(&mut wire, &m, true);
+            w.set_padding(false);
+            // 连续 3 次极小控制/头写入不应拉大 drs_limit
+            w.send_data(b"tiny-1").await.unwrap();
+            w.send_data(b"tiny-2").await.unwrap();
+            w.send_data(b"tiny-3").await.unwrap();
+            assert!(
+                w.drs_limit <= DRS_INIT_MAX,
+                "极小写不应提前拉大 drs_limit: {}",
+                w.drs_limit
+            );
+            let burst = vec![0xCCu8; 8192];
+            w.send_data(&burst).await.unwrap();
+        }
+        let lens = read_raw_record_body_lens(&wire).await;
+        // 前 3 条是 tiny, 第 4 条是突发首帧, 仍应 ≤ DRS_INIT_MAX + 1 + TAG_SIZE
+        assert!(
+            lens[3] <= DRS_INIT_MAX + 1 + TAG_SIZE,
+            "极小写后的首个突发帧仍应为小帧, 实际={}",
+            lens[3]
+        );
     }
 }

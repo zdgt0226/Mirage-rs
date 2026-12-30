@@ -1500,6 +1500,7 @@ impl WarmPool {
             crate::proxy::brutal::apply_brutal(fd, current_rate);
         }
         stream.set_nodelay(true)?; // 关 Nagle, 降首包延迟
+        crate::net_util::set_tcp_notsent_lowat(fd, crate::net_util::TUNNEL_TCP_NOTSENT_LOWAT);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         apply_tunnel_tcp_timeouts(fd);
 

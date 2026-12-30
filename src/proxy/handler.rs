@@ -252,9 +252,9 @@ pub(crate) fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
  * 4. 全双工转发：启动 tokio 协程将本地和远端的读写流打通。
  */
 pub async fn proxy_tcp_target(
-    local: TcpStream,
+    mut local: TcpStream,
     target: String,
-    initial_payload: Vec<u8>,
+    mut initial_payload: Vec<u8>,
     state: Arc<ArcSwap<CoreState>>,
     ebpf_engine: Option<Arc<tokio::sync::Mutex<crate::ebpf::EbpfEngine>>>,
     fake_ip_mapper: Option<Arc<crate::dns::fake_ip::FakeIpMapper>>,
@@ -463,6 +463,17 @@ pub async fn proxy_tcp_target(
                     );
                     return;
                 }
+                // 首包合并 (参考 hikyaku requestDelay = 10ms):
+                // SOCKS5 CONNECT 等路径 initial_payload 为空, 短等 ≤10ms 凑齐应用首包 (TLS ClientHello /
+                // HTTP 请求通常 <1ms 到达), 与目标头同帧发出, 减少弱网小包 RTT 且隐藏 target 长度指纹;
+                // server-first 协议 (SSH/SMTP) 至多等 10ms 后照常发出。
+                coalesce_initial_payload(
+                    &mut local,
+                    &mut initial_payload,
+                    FIRST_PAYLOAD_COALESCE_DELAY,
+                )
+                .await;
+
                 // Model X 精简 (transport=quic): 共享连接开一条流, 写 [token(32B)][2B len][host:port]
                 // [initial_payload], 之后裸转发 (QUIC 自加密, 无内层 fake-TLS/AEAD)。
                 #[cfg(feature = "quic")]
@@ -495,10 +506,18 @@ pub async fn proxy_tcp_target(
                         crate::crypto::hello_auth::QUIC_LEAN_BIND,
                         Some(&server_key),
                     );
-                    let mut hdr = Vec::with_capacity(32 + 2 + target_bytes.len());
+                    if !initial_payload.is_empty() {
+                        // P1-08: 首包也过上行桶 (与其他出站路径一致)。
+                        if let Some(b) = &up_bkt {
+                            b.up.consume(initial_payload.len()).await;
+                        }
+                    }
+                    let mut hdr =
+                        Vec::with_capacity(32 + 2 + target_bytes.len() + initial_payload.len());
                     hdr.extend_from_slice(&token);
                     hdr.extend_from_slice(&(target_bytes.len() as u16).to_be_bytes());
                     hdr.extend_from_slice(target_bytes);
+                    hdr.extend_from_slice(&initial_payload);
                     let (mut send, recv) = (send, recv);
                     if AsyncWriteExt::write_all(&mut send, &hdr).await.is_err() {
                         mux.check_conn_closed();
@@ -506,18 +525,6 @@ pub async fn proxy_tcp_target(
                         return;
                     }
                     if !initial_payload.is_empty() {
-                        // P1-08: 首包也过上行桶 (与其他出站路径一致)。
-                        if let Some(b) = &up_bkt {
-                            b.up.consume(initial_payload.len()).await;
-                        }
-                        if AsyncWriteExt::write_all(&mut send, &initial_payload)
-                            .await
-                            .is_err()
-                        {
-                            mux.check_conn_closed();
-                            record_real_failure_and_log(pool, &target, node_tag);
-                            return;
-                        }
                         _conn.counter().up(initial_payload.len() as u64);
                     }
                     // 双向裸转发 (QUIC 加密), 带空闲超时 + 半关闭排空 (DRAIN_IDLE 30s) + 字节计数 (WebUI 统计)。
@@ -722,38 +729,86 @@ pub async fn proxy_tcp_target(
                 // CryptoWriter 统一整形, 首记录长度与 target 长度解耦。
                 first_write.extend_from_slice(&initial_payload);
 
-                // 首次写失败重试: get() 的 stale 探测把死隧道挡在派发前, 但探测→派发→使用之间
-                // 仍有微秒级竞态 (隧道刚好在这窗口被 RST)。此刻还没开始双向 relay、没给客户端回
-                // 任何字节, 重发 first_write (目标头 + 首包) 到新隧道是幂等的 —— 首个写失败
-                // 就换一条隧道重试, 闭合 stale 探测留下的竞态窗口。
-                const MAX_TUNNEL_ATTEMPTS: usize = 2;
-                let mut tunnel = None;
-                for attempt in 0..MAX_TUNNEL_ATTEMPTS {
-                    let mut t = match pool.get().await {
-                        Ok(t) => t,
-                        Err(e) => {
-                            error!("Mirage outbound unavailable for {}: {}", target, e);
-                            record_real_failure_and_log(pool, &target, node_tag);
-                            return;
-                        }
-                    };
-                    if let Err(e) = t.writer.send_data(&first_write).await {
-                        debug!("[TUNNEL] {} first write failed (attempt {}), retrying with fresh tunnel: {:?}", target, attempt + 1, e);
-                        continue; // 旧隧道 drop 关闭, 循环取新的
-                    }
-                    tunnel = Some(t);
-                    break;
+                // 弱网透明故障转移 (参考 hikyaku replay.go):
+                // - 写首帧失败: 所有流都可幂等换隧道重试 (闭合 stale 探测竞态窗口)
+                // - 首包是完整 TLS ClientHello (0x16 0x03 .. 0x01): 若首条服务端响应到达前隧道断连/静默超时,
+                //   透明换新隧道重放目标头 + ClientHello (最多重放 2 次), 浏览器/App 完全无感知;
+                //   非 TLS 明文流 (如 HTTP POST) 绝不重放; 收到 close_notify 或 TargetUnreachable (说明隧道健康)
+                //   也不重放。
+                let tls_replayable = is_complete_tls_client_hello(&initial_payload);
+                let first_up = std::sync::OnceLock::new();
+                let first_down = std::sync::OnceLock::new();
+                if !initial_payload.is_empty() {
+                    let _ = first_up.set(std::time::Instant::now());
                 }
-                let tunnel = match tunnel {
-                    Some(t) => t,
-                    None => {
-                        error!("Mirage outbound: {} all {} tunnel first write attempts failed, giving up", target, MAX_TUNNEL_ATTEMPTS);
+
+                let (tunnel, first_resp) = match open_mirage_tunnel_with_failover(
+                    pool,
+                    &target,
+                    &first_write,
+                    tls_replayable,
+                    TLS_REPLAY_FIRST_RESP_TIMEOUT,
+                )
+                .await
+                {
+                    TunnelOpenOutcome::Ready { tunnel, first_resp } => (tunnel, first_resp),
+                    TunnelOpenOutcome::CleanClose => {
+                        if !initial_payload.is_empty() {
+                            _conn.counter().up(initial_payload.len() as u64);
+                        }
+                        let _ = local.shutdown().await;
+                        return;
+                    }
+                    TunnelOpenOutcome::TargetUnreachable(reason) => {
+                        if !initial_payload.is_empty() {
+                            _conn.counter().up(initial_payload.len() as u64);
+                        }
+                        let end_reason = end_reason_for_unreachable(reason);
+                        debug!(
+                            "server reported target unreachable {} (reason={})",
+                            target, reason
+                        );
+                        crate::net_util::abort_socket(std::os::fd::AsRawFd::as_raw_fd(&local));
+                        if classify_real_conn(0, end_reason, false) == RealConnResult::Failure {
+                            record_real_failure_and_log(pool, &target, node_tag);
+                        }
+                        return;
+                    }
+                    TunnelOpenOutcome::Failed => {
+                        error!(
+                            "Mirage outbound: {} tunnel open/failover failed, giving up",
+                            target
+                        );
                         record_real_failure_and_log(pool, &target, node_tag);
                         return;
                     }
                 };
                 if !initial_payload.is_empty() {
                     _conn.counter().up(initial_payload.len() as u64);
+                }
+
+                let mut pre_down_bytes: u64 = 0;
+                if let Some(resp) = first_resp {
+                    if !resp.is_empty() {
+                        let now = std::time::Instant::now();
+                        if first_down.set(now).is_ok() {
+                            record_first_down(
+                                pool,
+                                &target,
+                                first_up.get().copied(),
+                                now,
+                                node_tag,
+                            );
+                        }
+                        if let Some(b) = &dev_buckets {
+                            b.down.consume(resp.len()).await;
+                        }
+                        if local.write_all(&resp).await.is_err() {
+                            return;
+                        }
+                        pre_down_bytes = resp.len() as u64;
+                        _conn.counter().down(pre_down_bytes);
+                    }
                 }
 
                 let active_fd = tunnel.get_raw_fd();
@@ -785,12 +840,6 @@ pub async fn proxy_tcp_target(
                 // 方向结束信号: 一方向结束后, 另一方向连续 DRAIN_IDLE 无进展即关 (同 #214 的 WG/SS)
                 let up_done = crate::proxy::PeerDone::new();
                 let dn_done = crate::proxy::PeerDone::new();
-
-                let first_up = std::sync::OnceLock::new();
-                let first_down = std::sync::OnceLock::new();
-                if !initial_payload.is_empty() {
-                    let _ = first_up.set(std::time::Instant::now());
-                }
 
                 let up_conn = _conn.counter();
                 let upload = async {
@@ -914,7 +963,7 @@ pub async fn proxy_tcp_target(
                     // 加 try_recv (中途取消会丢帧半读). 保持一对一直连最稳.
                     let mut tunnel_reader = tunnel_reader;
                     let mut local_write = local_write; // 移入: 截断分支要 forget() 它
-                    let mut down_bytes: u64 = 0;
+                    let mut down_bytes: u64 = pre_down_bytes;
                     // 下行是否被截断: 只有收到认证过的 close_notify 才算对端完整结束; 裸 EOF / RST /
                     // 解密失败 / 空闲超时都可能是路径注入或服务端异常收尾 (见 aead::PeerCloseNotify)。
                     let mut truncated = false;
@@ -1399,6 +1448,142 @@ pub async fn proxy_tcp_target(
     }
 }
 
+/// 首包合并窗口 (参考 hikyaku requestDelay = 10ms):
+/// client-first 协议 (TLS/HTTP) 通常 <1ms 送达首包, 合并后与目标头同帧发出;
+/// server-first 协议 (SSH/SMTP) 至多等 10ms 后照常发目标头。
+const FIRST_PAYLOAD_COALESCE_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+const FIRST_PAYLOAD_COALESCE_CAP: usize = 16 * 1024;
+
+/// 客户端 TLS ClientHello 透明故障转移上限: 最多 1 次首试 + 2 次重放 (参考 hikyaku maxReplays = 2)。
+const MAX_TLS_REPLAY_ATTEMPTS: usize = 3;
+/// 透明故障转移首响应等待上限 (仅非末次尝试生效, 防半死 NAT 池连接卡死到 relay_idle)。
+const TLS_REPLAY_FIRST_RESP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+/// 允许重放的 TLS ClientHello 最大缓冲 (64KB, 参考 hikyaku maxReplayBuffer)。
+const MAX_TLS_REPLAY_BYTES: usize = 64 * 1024;
+
+/// 判断首包是否为完整、可安全重放的 TLS ClientHello 记录 (0x16 0x03 .., HandshakeType=0x01)。
+/// 仅对此类幂等握手做透明故障转移: 重放只会让源站开启新 TLS 握手, 绝不重复执行明文 HTTP POST;
+/// 同时要求整条 ClientHello 记录已收齐, 保证源站必先回 ServerHello, 等首响应不会死锁。
+fn is_complete_tls_client_hello(buf: &[u8]) -> bool {
+    if buf.len() < 6 || buf.len() > MAX_TLS_REPLAY_BYTES {
+        return false;
+    }
+    if buf[0] != 0x16 || buf[1] != 0x03 || buf[5] != 0x01 {
+        return false;
+    }
+    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    rec_len >= 4 && buf.len() >= 5 + rec_len
+}
+
+async fn coalesce_initial_payload(
+    local: &mut TcpStream,
+    initial_payload: &mut Vec<u8>,
+    max_wait: std::time::Duration,
+) {
+    if !initial_payload.is_empty() {
+        return;
+    }
+    let mut buf = vec![0u8; FIRST_PAYLOAD_COALESCE_CAP];
+    if let Ok(Ok(n)) = tokio::time::timeout(max_wait, local.read(&mut buf)).await {
+        if n > 0 {
+            let mut total = n;
+            while total < buf.len() {
+                match local.try_read(&mut buf[total..]) {
+                    Ok(0) => break,
+                    Ok(more) => total += more,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            initial_payload.extend_from_slice(&buf[..total]);
+        }
+    }
+}
+
+enum TunnelOpenOutcome {
+    Ready {
+        tunnel: crate::proxy::tunnel::Tunnel,
+        first_resp: Option<Vec<u8>>,
+    },
+    CleanClose,
+    TargetUnreachable(u8),
+    Failed,
+}
+
+async fn open_mirage_tunnel_with_failover(
+    pool: &Arc<crate::proxy::pool::WarmPool>,
+    target: &str,
+    first_write: &[u8],
+    tls_replayable: bool,
+    first_resp_timeout: std::time::Duration,
+) -> TunnelOpenOutcome {
+    let max_attempts = if tls_replayable {
+        MAX_TLS_REPLAY_ATTEMPTS
+    } else {
+        2
+    };
+
+    for attempt in 0..max_attempts {
+        let mut t = match pool.get().await {
+            Ok(t) => t,
+            Err(e) => {
+                error!("Mirage outbound unavailable for {}: {}", target, e);
+                return TunnelOpenOutcome::Failed;
+            }
+        };
+        if let Err(e) = t.writer.send_data(first_write).await {
+            debug!(
+                "[TUNNEL] {} first write failed (attempt {}), retrying with fresh tunnel: {:?}",
+                target,
+                attempt + 1,
+                e
+            );
+            continue;
+        }
+        // 非 TLS 流量或最后一次重放: 直接交常规双向转发 (不因慢源站提前截断末次尝试)。
+        if !tls_replayable || attempt + 1 == max_attempts {
+            return TunnelOpenOutcome::Ready {
+                tunnel: t,
+                first_resp: None,
+            };
+        }
+        match tokio::time::timeout(first_resp_timeout, t.reader.recv_data()).await {
+            Ok(Ok(data)) => {
+                return TunnelOpenOutcome::Ready {
+                    tunnel: t,
+                    first_resp: Some(data),
+                };
+            }
+            Ok(Err(e)) => {
+                if crate::crypto::aead::is_close_notify(&e) {
+                    return TunnelOpenOutcome::CleanClose;
+                }
+                if let Some(reason) = crate::crypto::aead::target_unreachable_reason(&e) {
+                    return TunnelOpenOutcome::TargetUnreachable(reason);
+                }
+                debug!(
+                    "[TUNNEL] {} TLS ClientHello failover: attempt {} dropped before first response ({:?}), replaying on fresh tunnel",
+                    target,
+                    attempt + 1,
+                    e
+                );
+                continue;
+            }
+            Err(_) => {
+                debug!(
+                    "[TUNNEL] {} TLS ClientHello failover: attempt {} silent for {:?}, replaying on fresh tunnel",
+                    target,
+                    attempt + 1,
+                    first_resp_timeout
+                );
+                continue;
+            }
+        }
+    }
+
+    TunnelOpenOutcome::Failed
+}
+
 #[cfg(test)]
 mod tests {
     use super::{direct_target_blocked_for_source, is_loopback_target_host, normalize_peer_ip};
@@ -1667,5 +1852,297 @@ mod tests {
             classify_real_conn(0, end_reason, false),
             RealConnResult::Failure
         );
+    }
+
+    #[test]
+    fn tls_client_hello_detection_is_strict() {
+        use super::is_complete_tls_client_hello;
+
+        // 合法完整 TLS ClientHello (5B record hdr + 10B body)
+        let mut ch = vec![0x16, 0x03, 0x01, 0x00, 0x0a, 0x01];
+        ch.extend_from_slice(&[0u8; 9]);
+        assert!(is_complete_tls_client_hello(&ch));
+
+        // 截断记录 (宣称 20B 但只到 10B) → false (防等首响应死锁)
+        let mut truncated = vec![0x16, 0x03, 0x01, 0x00, 0x14, 0x01];
+        truncated.extend_from_slice(&[0u8; 9]);
+        assert!(!is_complete_tls_client_hello(&truncated));
+
+        // 明文 HTTP POST / GET → 绝不重放
+        assert!(!is_complete_tls_client_hello(b"POST /pay HTTP/1.1\r\n\r\n"));
+        assert!(!is_complete_tls_client_hello(b"GET / HTTP/1.1\r\n\r\n"));
+
+        // 非 ClientHello 握手类型 (0x02 = ServerHello) 或 ApplicationData (0x17) → false
+        let mut sh = ch.clone();
+        sh[5] = 0x02;
+        assert!(!is_complete_tls_client_hello(&sh));
+        let mut app = ch.clone();
+        app[0] = 0x17;
+        assert!(!is_complete_tls_client_hello(&app));
+
+        // 超出 64KB 缓冲上限 → false
+        let mut oversized = vec![0x16, 0x03, 0x01, 0x00, 0x0a, 0x01];
+        oversized.resize(super::MAX_TLS_REPLAY_BYTES + 1, 0);
+        assert!(!is_complete_tls_client_hello(&oversized));
+    }
+
+    #[tokio::test]
+    async fn coalesce_initial_payload_merges_fast_client_and_times_out_for_server_first() {
+        use super::coalesce_initial_payload;
+        use tokio::io::AsyncWriteExt;
+
+        // 1. client-first: 客户端立刻发 TLS ClientHello → 远小于 50ms 合并读入
+        let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let mut cli = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut srv, _) = lis.accept().await.unwrap();
+        let payload = b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00";
+        cli.write_all(payload).await.unwrap();
+
+        let mut initial = Vec::new();
+        let t0 = std::time::Instant::now();
+        coalesce_initial_payload(&mut srv, &mut initial, std::time::Duration::from_millis(200)).await;
+        assert_eq!(initial, payload);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+
+        // 2. server-first: 客户端不先说话 → 到点干净返回空 Vec
+        let mut cli2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut srv2, _) = lis.accept().await.unwrap();
+        let mut initial2 = Vec::new();
+        coalesce_initial_payload(&mut srv2, &mut initial2, std::time::Duration::from_millis(15)).await;
+        assert!(initial2.is_empty());
+        let _ = cli2.shutdown().await;
+    }
+
+    fn make_mock_pool(
+        connect_fn: crate::proxy::pool::TestConnectFn,
+    ) -> std::sync::Arc<crate::proxy::pool::WarmPool> {
+        std::sync::Arc::new(crate::proxy::pool::WarmPool::new_with_connect_fn(
+            std::sync::Arc::new(crate::proxy::pool::PoolConfig {
+                server_host: "127.0.0.1".into(),
+                server_port: 8080,
+                password: "pw".into(),
+                camouflage_host: "example.com".into(),
+                pool_size: 1,
+                underlying: None,
+                pfs: false,
+                transport: crate::config::Transport::Tcp,
+                quic_window_mb: 4,
+                quic_erasure_cc: true,
+                quic_sni: "example.com".into(),
+                quic_low_src_port: false,
+                quic_pre_packet: false,
+                quic_obfs: None,
+                quic_pin: None,
+            }),
+            std::sync::Arc::new(crate::proxy::pool::BrutalState {
+                configured_rate: None,
+                current_rate: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                base_rtt: None,
+                active_fds: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::HashSet::new(),
+                )),
+            }),
+            connect_fn,
+        ))
+    }
+
+    fn make_duplex_tunnel_pair() -> (
+        crate::proxy::tunnel::Tunnel,
+        crate::crypto::aead::CryptoReader<crate::proxy::tunnel::TunnelRead>,
+        crate::crypto::aead::CryptoWriter<crate::proxy::tunnel::TunnelWrite>,
+    ) {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (ar, aw) = tokio::io::split(a);
+        let (br, bw) = tokio::io::split(b);
+        let (cr, cw) = crate::crypto::aead::create_crypto_pair(
+            crate::proxy::tunnel::TunnelRead::Boxed(Box::new(ar)),
+            crate::proxy::tunnel::TunnelWrite::Boxed(Box::new(aw)),
+            "pw",
+            &[1u8; 32],
+            &[2u8; 32],
+            true,
+        );
+        let (sr, sw) = crate::crypto::aead::create_crypto_pair(
+            crate::proxy::tunnel::TunnelRead::Boxed(Box::new(br)),
+            crate::proxy::tunnel::TunnelWrite::Boxed(Box::new(bw)),
+            "pw",
+            &[1u8; 32],
+            &[2u8; 32],
+            false,
+        );
+        (crate::proxy::tunnel::Tunnel::new(cr, cw), sr, sw)
+    }
+
+    #[tokio::test]
+    async fn tls_client_hello_failover_replays_across_dead_and_silent_tunnels() {
+        use super::{open_mirage_tunnel_with_failover, TunnelOpenOutcome};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let issued = std::sync::Arc::new(AtomicUsize::new(0));
+        let received = std::sync::Arc::new(AtomicUsize::new(0));
+        let issued_c = issued.clone();
+        let received_c = received.clone();
+        let expected = b"\x00\x0fexample.com:443\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00".to_vec();
+        let expected_c = expected.clone();
+
+        // 模拟 3 条隧道:
+        // #1 收完首帧后裸关闭 (半死连接 → PeerError)
+        // #2 收完首帧后彻底静默 (黑洞连接 → 触发首响应超时)
+        // #3 健康隧道: 校验收到的重放字节一致并回 ServerHello
+        let pool = make_mock_pool(std::sync::Arc::new(move |_, _| {
+            let n = issued_c.fetch_add(1, Ordering::SeqCst);
+            let recv_cnt = received_c.clone();
+            let want = expected_c.clone();
+            Box::pin(async move {
+                let (tunnel, mut sr, mut sw) = make_duplex_tunnel_pair();
+                match n {
+                    0 => {
+                        tokio::spawn(async move {
+                            if sr.recv_data().await.is_ok() {
+                                recv_cnt.fetch_add(1, Ordering::SeqCst);
+                            }
+                            drop((sr, sw)); // 裸 EOF 模拟死连接
+                        });
+                    }
+                    1 => {
+                        tokio::spawn(async move {
+                            if sr.recv_data().await.is_ok() {
+                                recv_cnt.fetch_add(1, Ordering::SeqCst);
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            drop((sr, sw));
+                        });
+                    }
+                    _ => {
+                        tokio::spawn(async move {
+                            if let Ok(got) = sr.recv_data().await {
+                                recv_cnt.fetch_add(1, Ordering::SeqCst);
+                                assert_eq!(got, want, "重放必须完整保留目标头 + ClientHello");
+                                sw.send_data(b"server-hello-ok").await.unwrap();
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        });
+                    }
+                }
+                Ok(tunnel)
+            })
+        }));
+
+        let outcome = open_mirage_tunnel_with_failover(
+            &pool,
+            "example.com:443",
+            &expected,
+            true,
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+        match outcome {
+            TunnelOpenOutcome::Ready { mut tunnel, first_resp } => {
+                // 末次尝试直接返回 Ready(first_resp=None), 立即从 reader 读到 ServerHello
+                assert!(first_resp.is_none());
+                let resp = tunnel.reader.recv_data().await.unwrap();
+                assert_eq!(resp, b"server-hello-ok");
+                assert_eq!(received.load(Ordering::SeqCst), 3, "应经历 2 次故障转移到达第 3 条健康隧道");
+            }
+            _ => panic!("期望在第 3 条隧道成功"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_failover_does_not_replay_on_clean_close_or_target_unreachable_or_plaintext() {
+        use super::{open_mirage_tunnel_with_failover, TunnelOpenOutcome};
+        use crate::crypto::aead::TARGET_UNREACHABLE_CONNECT_FAILED;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. close_notify → CleanClose, 不重放 (仅 1 条隧道收到首帧)
+        let recv1 = std::sync::Arc::new(AtomicUsize::new(0));
+        let r1 = recv1.clone();
+        let pool1 = make_mock_pool(std::sync::Arc::new(move |_, _| {
+            let r = r1.clone();
+            Box::pin(async move {
+                let (tunnel, mut sr, mut sw) = make_duplex_tunnel_pair();
+                tokio::spawn(async move {
+                    if sr.recv_data().await.is_ok() {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        let _ = sw.send_close_notify().await;
+                    }
+                });
+                Ok(tunnel)
+            })
+        }));
+        assert!(matches!(
+            open_mirage_tunnel_with_failover(
+                &pool1,
+                "example.com:443",
+                b"ch",
+                true,
+                std::time::Duration::from_millis(200),
+            )
+            .await,
+            TunnelOpenOutcome::CleanClose
+        ));
+        assert_eq!(recv1.load(Ordering::SeqCst), 1);
+
+        // 2. target_unreachable → 不重放 (隧道健康, 仅 1 条隧道收到首帧)
+        let recv2 = std::sync::Arc::new(AtomicUsize::new(0));
+        let r2 = recv2.clone();
+        let pool2 = make_mock_pool(std::sync::Arc::new(move |_, _| {
+            let r = r2.clone();
+            Box::pin(async move {
+                let (tunnel, mut sr, mut sw) = make_duplex_tunnel_pair();
+                tokio::spawn(async move {
+                    if sr.recv_data().await.is_ok() {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        let _ = sw
+                            .send_target_unreachable(TARGET_UNREACHABLE_CONNECT_FAILED)
+                            .await;
+                    }
+                });
+                Ok(tunnel)
+            })
+        }));
+        assert!(matches!(
+            open_mirage_tunnel_with_failover(
+                &pool2,
+                "example.com:443",
+                b"ch",
+                true,
+                std::time::Duration::from_millis(200),
+            )
+            .await,
+            TunnelOpenOutcome::TargetUnreachable(TARGET_UNREACHABLE_CONNECT_FAILED)
+        ));
+        assert_eq!(recv2.load(Ordering::SeqCst), 1);
+
+        // 3. 非 TLS 明文 (tls_replayable = false) → 发出后立即返回 Ready, 绝不重放
+        let recv3 = std::sync::Arc::new(AtomicUsize::new(0));
+        let r3 = recv3.clone();
+        let pool3 = make_mock_pool(std::sync::Arc::new(move |_, _| {
+            let r = r3.clone();
+            Box::pin(async move {
+                let (tunnel, mut sr, sw) = make_duplex_tunnel_pair();
+                tokio::spawn(async move {
+                    if sr.recv_data().await.is_ok() {
+                        r.fetch_add(1, Ordering::SeqCst);
+                    }
+                    drop((sr, sw));
+                });
+                Ok(tunnel)
+            })
+        }));
+        assert!(matches!(
+            open_mirage_tunnel_with_failover(
+                &pool3,
+                "example.com:80",
+                b"POST /order",
+                false,
+                std::time::Duration::from_millis(200),
+            )
+            .await,
+            TunnelOpenOutcome::Ready { first_resp: None, .. }
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(recv3.load(Ordering::SeqCst), 1);
     }
 }

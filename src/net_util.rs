@@ -24,6 +24,40 @@ pub fn abort_socket(fd: std::os::fd::RawFd) {
     }
 }
 
+/// 限制内核 TCP 未发送队列下限 (16KB, 参考 hikyaku / Linux & macOS 防缓冲膨胀实践):
+/// 防止大流量下载在内核发送缓冲积压过多未发送字节, 改善弱网交互延迟与丢包恢复响应。
+/// 不支持的平台或内核静默忽略 (best-effort)。
+pub const TUNNEL_TCP_NOTSENT_LOWAT: u32 = 16_384;
+
+pub fn set_tcp_notsent_lowat(fd: std::os::fd::RawFd, bytes: u32) {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    // SAFETY: fd 由调用方持有的有效 TcpStream 提供; val 与长度与 setsockopt 契约一致。
+    unsafe {
+        let val: libc::c_int = bytes as libc::c_int;
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            &val as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    {
+        let _ = (fd, bytes);
+    }
+}
+
 /// 拼 `host:port`, **IPv6 字面量自动加方括号** —— 裸 v6 直接 `format!("{}:{}")` 会产生
 /// 歧义串 (如 `2606::1:443` / `:::443`), 解析/bind/connect 都会失败。
 ///
@@ -298,6 +332,35 @@ pub fn egress_allowed_with_options(ip: std::net::IpAddr, allow_local: bool, bloc
 /// 全局开关 (默认 false = 不封 RFC1918 / ULA / CGNAT, 保留局域网访问)。
 pub fn egress_allowed(ip: std::net::IpAddr, allow_local: bool) -> bool {
     egress_allowed_with_options(ip, allow_local, block_private_targets())
+}
+
+#[cfg(test)]
+mod tcp_notsent_lowat_tests {
+    use super::{set_tcp_notsent_lowat, TUNNEL_TCP_NOTSENT_LOWAT};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sets_tcp_notsent_lowat_on_linux_socket() {
+        use std::os::fd::AsRawFd;
+        let lis = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = lis.local_addr().unwrap();
+        let sock = std::net::TcpStream::connect(addr).unwrap();
+        set_tcp_notsent_lowat(sock.as_raw_fd(), TUNNEL_TCP_NOTSENT_LOWAT);
+
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                &mut val as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt(TCP_NOTSENT_LOWAT) 应成功");
+        assert_eq!(val as u32, TUNNEL_TCP_NOTSENT_LOWAT);
+    }
 }
 
 #[cfg(test)]

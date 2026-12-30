@@ -24,6 +24,12 @@ use tracing::warn;
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+/// 竞速胜者钉选时长: DNS_CACHE_TTL / 2, 约束在 [3s, 300s] (参考 hikyaku dial.go)。
+const WINNER_PIN_TTL: Duration = Duration::from_secs(30);
+/// 钉选地址单独建连等待窗口 (RFC 8305 Connection Attempt Delay); 超时或早败即全量并发竞速。
+const PIN_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+/// 单次并发竞速的最大候选 IP 数 (防超大 RRSet 瞬间发大量 SYN)。
+const MAX_RACE_CONCURRENT: usize = 8;
 /// 保活刷新失败时, 旧 IP 最长可继续用的时长 (此后不再延长, 避免域名 IP 已漂移仍长期生效)。
 const DNS_STALE_CAP: Duration = Duration::from_secs(3600);
 /// 保活首次解析的等待上限。正常 3~153ms; 解析器挂死时不至于把启动拖过久
@@ -63,6 +69,10 @@ struct CacheEntry {
     expiry: Instant,
     /// 最近一次**成功解析**的时刻。仅用于保活刷新失败时判断还能容忍多久的陈旧。
     resolved_at: Instant,
+    /// 最近一次竞速胜出 IP 及钉选有效期; 下次优先独跑 `PIN_ATTEMPT_DELAY`。
+    pin: Option<(IpAddr, Instant)>,
+    /// 后台陈旧刷新单飞去重标志。
+    refreshing: bool,
 }
 
 fn dns_cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
@@ -131,21 +141,30 @@ async fn resolve_fresh(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
     }
 
     ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
+    let mut dedup_seen = HashSet::with_capacity(ips.len());
+    ips.retain(|ip| dedup_seen.insert(*ip));
 
     if let Ok(mut cache) = dns_cache().lock() {
-        if cache.len() >= CACHE_MAX_ENTRIES {
-            let now = Instant::now();
+        let now = Instant::now();
+        if cache.len() >= CACHE_MAX_ENTRIES && !cache.contains_key(host) {
             cache.retain(|_, e| e.expiry > now);
             if cache.len() >= CACHE_MAX_ENTRIES {
                 cache.clear();
             }
         }
+        // 保留仍在新解析集合内且未过期的胜者钉选, 避免刷新把热路径打回竞速。
+        let prev_pin = cache
+            .get(host)
+            .and_then(|e| e.pin)
+            .filter(|(ip, until)| *until > now && ips.contains(ip));
         cache.insert(
             host.to_string(),
             CacheEntry {
                 ips: ips.clone(),
-                expiry: Instant::now() + DNS_CACHE_TTL,
-                resolved_at: Instant::now(),
+                expiry: now + DNS_CACHE_TTL,
+                resolved_at: now,
+                pin: prev_pin,
+                refreshing: false,
             },
         );
     }
@@ -303,8 +322,190 @@ pub(crate) async fn resolve_first(host: &str, port: u16) -> io::Result<SocketAdd
     resolve_first_filtered(host, port, |_| true).await
 }
 
+/// 查缓存供拨号使用: 允许乐观复用已过期但未超 `DNS_STALE_CAP` 的条目 (配合后台异步刷新)。
+/// 返回 `(ips, valid_pin, is_expired)`。
+fn cache_lookup_for_dial(host: &str) -> Option<(Vec<IpAddr>, Option<IpAddr>, bool)> {
+    let now = Instant::now();
+    let cache = dns_cache().lock().ok()?;
+    let entry = cache.get(host)?;
+    if entry.ips.is_empty() || now.saturating_duration_since(entry.resolved_at) >= DNS_STALE_CAP {
+        return None;
+    }
+    let valid_pin = entry
+        .pin
+        .and_then(|(ip, until)| (until > now && entry.ips.contains(&ip)).then_some(ip));
+    Some((entry.ips.clone(), valid_pin, entry.expiry <= now))
+}
+
+fn pin_winner(host: &str, winner: IpAddr) {
+    if let Ok(mut cache) = dns_cache().lock() {
+        if let Some(entry) = cache.get_mut(host) {
+            if entry.ips.contains(&winner) {
+                entry.pin = Some((winner, Instant::now() + WINNER_PIN_TTL));
+            }
+        }
+    }
+}
+
+fn unpin_winner(host: &str) {
+    if let Ok(mut cache) = dns_cache().lock() {
+        if let Some(entry) = cache.get_mut(host) {
+            entry.pin = None;
+        }
+    }
+}
+
+fn trigger_background_refresh(host: &str, port: u16) {
+    let should_spawn = dns_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| {
+            let entry = cache.get_mut(host)?;
+            if entry.refreshing {
+                return Some(false);
+            }
+            entry.refreshing = true;
+            Some(true)
+        })
+        .unwrap_or(false);
+    if !should_spawn {
+        return;
+    }
+    let host_owned = host.to_string();
+    tokio::spawn(async move {
+        let _ = resolve_fresh(&host_owned, port).await;
+        if let Ok(mut cache) = dns_cache().lock() {
+            if let Some(entry) = cache.get_mut(&host_owned) {
+                entry.refreshing = false;
+            }
+        }
+    });
+}
+
+fn spawn_connect_attempt(
+    set: &mut tokio::task::JoinSet<(IpAddr, io::Result<TcpStream>)>,
+    ip: IpAddr,
+    port: u16,
+    attempt_timeout: Duration,
+) {
+    let addr = SocketAddr::new(ip, port);
+    set.spawn(async move {
+        let res = match tokio::time::timeout(attempt_timeout, TcpStream::connect(addr)).await {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("connect {addr} timed out after {}s", attempt_timeout.as_secs()),
+            )),
+        };
+        (ip, res)
+    });
+}
+
+fn abort_and_reset_losers(mut set: tokio::task::JoinSet<(IpAddr, io::Result<TcpStream>)>) {
+    set.abort_all();
+    while let Some(res) = set.try_join_next() {
+        if let Ok((_, Ok(stream))) = res {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                crate::net_util::abort_socket(stream.as_raw_fd());
+            }
+            drop(stream);
+        }
+    }
+}
+
+/// 并发竞速连接候选 IP (Happy Eyeballs v2):
+/// - `pinned` 命中候选时, 先独跑 `pin_delay` (默认 250ms); 成功直接返回, 早败或超时则立即并发竞速其余候选
+/// - 首个连上者胜出, 其余在途/晚到连接立即取消并以 RST (`abort_socket`) 丢弃, 不占对端连接资源
+async fn race_connect_candidates(
+    candidates: &[IpAddr],
+    port: u16,
+    pinned: Option<IpAddr>,
+    pin_delay: Duration,
+    attempt_timeout: Duration,
+) -> io::Result<(TcpStream, IpAddr)> {
+    let mut list: Vec<IpAddr> = Vec::with_capacity(candidates.len().min(MAX_RACE_CONCURRENT));
+    let active_pin = pinned.filter(|p| candidates.contains(p));
+    if let Some(pin_ip) = active_pin {
+        list.push(pin_ip);
+    }
+    for &ip in candidates {
+        if list.len() >= MAX_RACE_CONCURRENT {
+            break;
+        }
+        if !list.contains(&ip) {
+            list.push(ip);
+        }
+    }
+    if list.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no candidate addresses to connect",
+        ));
+    }
+
+    // 单候选零额外任务开销。
+    if list.len() == 1 {
+        let ip = list[0];
+        let addr = SocketAddr::new(ip, port);
+        let stream = match tokio::time::timeout(attempt_timeout, TcpStream::connect(addr)).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("connect {addr} timed out after {}s", attempt_timeout.as_secs()),
+                ));
+            }
+        };
+        return Ok((stream, ip));
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    let mut last_err: Option<io::Error> = None;
+
+    if let Some(pin_ip) = active_pin {
+        spawn_connect_attempt(&mut set, pin_ip, port, attempt_timeout);
+        let pin_early = tokio::select! {
+            res = set.join_next() => Some(res),
+            _ = tokio::time::sleep(pin_delay) => None,
+        };
+        if let Some(Some(joined)) = pin_early {
+            match joined {
+                Ok((winner, Ok(stream))) => return Ok((stream, winner)),
+                Ok((_, Err(e))) => last_err = Some(e),
+                Err(e) => last_err = Some(io::Error::other(e.to_string())),
+            }
+        }
+        for &ip in &list[1..] {
+            spawn_connect_attempt(&mut set, ip, port, attempt_timeout);
+        }
+    } else {
+        for &ip in &list {
+            spawn_connect_attempt(&mut set, ip, port, attempt_timeout);
+        }
+    }
+
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((winner, Ok(stream))) => {
+                abort_and_reset_losers(set);
+                return Ok((stream, winner));
+            }
+            Ok((_, Err(e))) => last_err = Some(e),
+            Err(e) => last_err = Some(io::Error::other(e.to_string())),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AddrNotAvailable, "all candidate addresses failed")
+    }))
+}
+
 /// 智能连接 "host:port" 并应用自定义 filter 过滤 (用于服务端出站防 SSRF)。
-/// host 是 IP 字面量则校验 filter 后直连; 是域名则走缓存解析 + IPv4 优先 + 每尝试超时 + 跳过被拒候选。
+/// host 是 IP 字面量则校验 filter 后直连; 是域名则走缓存解析、Happy Eyeballs v2 并发竞速、
+/// 胜者钉选 (250ms 独跑窗口)、过期乐观复用与后台刷新，并跳过被拒候选。
+///
 /// 若全部解析 IP 均被过滤, 返回 io::ErrorKind::PermissionDenied。
 pub async fn connect_smart_filtered<F>(target: &str, mut filter: F) -> io::Result<TcpStream>
 where
@@ -332,36 +533,50 @@ where
         };
     }
 
-    // 域名 → 缓存解析 + 候选逐一试 (跳过被 filter 拒绝的地址)
-    let ips = resolve_cached(host, port).await?;
-    let mut last_err: Option<io::Error> = None;
-    let mut any_allowed = false;
-    for ip in ips {
-        if !filter(ip) {
-            continue;
-        }
-        any_allowed = true;
-        let addr = SocketAddr::new(ip, port);
-        match tokio::time::timeout(PER_ATTEMPT_TIMEOUT, TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => return Ok(s),
-            Ok(Err(e)) => last_err = Some(e),
-            Err(_) => {
-                last_err = Some(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("connect {addr} timed out after {}s", PER_ATTEMPT_TIMEOUT.as_secs()),
-                ))
+    // 域名 → 先查缓存 (允许乐观复用过期但未超 DNS_STALE_CAP 的 IP 并后台刷新)
+    if let Some((cached_ips, valid_pin, is_expired)) = cache_lookup_for_dial(host) {
+        let allowed: Vec<IpAddr> = cached_ips.into_iter().filter(|ip| filter(*ip)).collect();
+        if allowed.is_empty() {
+            if !is_expired {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("all resolved addresses for {host} were filtered"),
+                ));
+            }
+        } else {
+            if is_expired {
+                trigger_background_refresh(host, port);
+            }
+            let pin = valid_pin.filter(|ip| allowed.contains(ip));
+            match race_connect_candidates(&allowed, port, pin, PIN_ATTEMPT_DELAY, PER_ATTEMPT_TIMEOUT).await {
+                Ok((stream, winner)) => {
+                    pin_winner(host, winner);
+                    return Ok(stream);
+                }
+                Err(e) => {
+                    unpin_winner(host);
+                    if !is_expired {
+                        return Err(e);
+                    }
+                }
             }
         }
     }
-    if !any_allowed {
+
+    // 缓存未命中或过期旧 IP 全部失败 → 同步刷新解析并并发竞速
+    let ips = resolve_fresh(host, port).await?;
+    let allowed: Vec<IpAddr> = ips.into_iter().filter(|ip| filter(*ip)).collect();
+    if allowed.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("all resolved addresses for {host} were filtered"),
         ));
     }
-    Err(last_err.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::AddrNotAvailable, format!("all addresses failed for {host}"))
-    }))
+    let (stream, winner) =
+        race_connect_candidates(&allowed, port, None, PIN_ATTEMPT_DELAY, PER_ATTEMPT_TIMEOUT)
+            .await?;
+    pin_winner(host, winner);
+    Ok(stream)
 }
 
 /// 智能连接 "host:port". host 是 IP 字面量则直连; 是域名则走缓存解析 +
@@ -693,6 +908,132 @@ mod dns_tcp_tests {
         let ips = resolve_via_tcp("example.com", up).await.expect("应解出 IP");
         println!("example.com via TCP 1.1.1.1 → {ips:?}");
         assert!(ips.iter().any(|ip| ip.is_ipv4()), "至少一个 A 记录");
+    }
+}
+
+#[cfg(test)]
+mod race_dial_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn race_connect_beats_unreachable_first_candidate() {
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = lis.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = lis.accept().await;
+        });
+
+        // 首个候选是 RFC 5737 TEST-NET-1 黑洞/不可达地址, 第二个是本机健康监听:
+        // 并发竞速应在远小于 attempt_timeout (2s) 内直接连上 127.0.0.1。
+        let candidates = vec![
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ];
+        let t0 = Instant::now();
+        let (_stream, winner) = race_connect_candidates(
+            &candidates,
+            port,
+            None,
+            Duration::from_millis(250),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("并发竞速应通过健康候选建连成功");
+        assert_eq!(winner, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "并发竞速不应串行等待黑洞 IP 超时: elapsed={:?}",
+            t0.elapsed()
+        );
+        let _ = accept_task.await;
+    }
+
+    #[tokio::test]
+    async fn race_pinned_winner_prefers_pin_and_falls_back_when_pin_dead() {
+        let lis1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = lis1.local_addr().unwrap().port();
+        let ok_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let dead_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+
+        // 1. 钉选健康地址: 直接命中 pinned
+        let accept1 = tokio::spawn(async move {
+            let _ = lis1.accept().await;
+            let _ = lis1.accept().await;
+        });
+        let (_s1, w1) = race_connect_candidates(
+            &[dead_ip, ok_ip],
+            port,
+            Some(ok_ip),
+            Duration::from_millis(250),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("pinned 健康地址应直连成功");
+        assert_eq!(w1, ok_ip);
+
+        // 2. 钉选黑洞/失效地址: 至多等 pin_delay (100ms) 或早败后立刻并发竞速到 ok_ip
+        let t0 = Instant::now();
+        let (_s2, w2) = race_connect_candidates(
+            &[dead_ip, ok_ip],
+            port,
+            Some(dead_ip),
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("pinned 失效时应回落并发竞速成功");
+        assert_eq!(w2, ok_ip);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "pinned 失效回落不应等到 attempt_timeout: elapsed={:?}",
+            t0.elapsed()
+        );
+        let _ = accept1.await;
+    }
+
+    #[test]
+    fn winner_pin_and_stale_cache_lookup_lifecycle() {
+        let host = "race-pin-lifecycle.test";
+        let ip1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+        let now = Instant::now();
+
+        {
+            let mut cache = dns_cache().lock().unwrap();
+            cache.insert(
+                host.to_string(),
+                CacheEntry {
+                    ips: vec![ip1, ip2],
+                    expiry: now + DNS_CACHE_TTL,
+                    resolved_at: now,
+                    pin: None,
+                    refreshing: false,
+                },
+            );
+        }
+
+        pin_winner(host, ip2);
+        let (ips, pin, expired) = cache_lookup_for_dial(host).expect("fresh entry");
+        assert_eq!(ips, vec![ip1, ip2]);
+        assert_eq!(pin, Some(ip2));
+        assert!(!expired);
+
+        // 模拟 TTL 过期但仍在 DNS_STALE_CAP 内: 仍可乐观复用, is_expired = true
+        {
+            let mut cache = dns_cache().lock().unwrap();
+            cache.get_mut(host).unwrap().expiry = now - Duration::from_secs(1);
+        }
+        let (_, pin2, expired2) = cache_lookup_for_dial(host).expect("stale entry");
+        assert_eq!(pin2, Some(ip2));
+        assert!(expired2);
+
+        unpin_winner(host);
+        let (_, pin3, _) = cache_lookup_for_dial(host).expect("unpinned entry");
+        assert_eq!(pin3, None);
+
+        // 清理测试条目
+        dns_cache().lock().unwrap().remove(host);
     }
 }
 
