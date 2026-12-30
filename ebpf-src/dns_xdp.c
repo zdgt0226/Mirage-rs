@@ -289,7 +289,8 @@ int mirage_xdp_dns(struct xdp_md *ctx) {
     if (tot_len < sizeof(*iph) + sizeof(*udph) + sizeof(*dns)) return XDP_PASS; // < 40
     if (udp_len < sizeof(*udph) + sizeof(*dns)) return XDP_PASS;                 // < 20
     if (tot_len != sizeof(*iph) + udp_len) return XDP_PASS;                      // IP 载荷长度须与 UDP 长度精确一致
-    if (data + sizeof(*eth) + tot_len > data_end) return XDP_PASS;               // 声明 IP 包超出帧
+    // 用标量差值 (data_end - data) 校验总长, 避免 tot_len 溢出栈后 data + tot_len 触发 BPF verifier 拒载
+    if ((long)(data_end - data) < (long)(sizeof(*eth) + tot_len)) return XDP_PASS; // 声明 IP 包超出帧
 
     __u32 offset = sizeof(*eth) + sizeof(*iph) + sizeof(*udph) + sizeof(*dns);
 
@@ -343,6 +344,9 @@ int mirage_xdp_dns(struct xdp_md *ctx) {
     if ((void *)(iph + 1) > data_end) return XDP_PASS;
     if ((void *)(udph + 1) > data_end) return XDP_PASS;
     if ((void *)(dns + 1) > data_end) return XDP_PASS;
+    // 跨 bpf_xdp_adjust_tail 调用后显式重声明 answer_offset 上界 (≤ 54 + 256 + 4 = 314),
+    // 防止 verifier 对栈回载标量报 unbounded min/max value。
+    if (answer_offset > 512) return XDP_PASS;
     if (data + answer_offset + 16 > data_end) return XDP_PASS;
 
     // 1. Swap MAC addresses

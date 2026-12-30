@@ -239,7 +239,7 @@ fn multi_enc_pfs_padding_tcp_and_udp_e2e() {
     let mut rep = [0u8; 10];
     u.read_exact(&mut rep).unwrap();
     assert_eq!(rep[0], 0x05, "SOCKS5 版本应为 5");
-    assert_eq!(rep[1], 0x00, "UDP ASSOCIATE 应成功 (REP=0), 实际 REP={:#02x}", rep[1]);
+    assert_eq!(rep[1], 0x00, "UDP ASSOCIATE 应成功 (REP=0), 实际 REP={:#04x}", rep[1]);
     assert_eq!(rep[2], 0x00, "RSV 应为 0");
     assert_eq!(rep[3], 0x01, "BND.ATYP 应为 0x01 (IPv4)");
     assert_eq!(&rep[4..8], &[127, 0, 0, 1], "BND.ADDR 应为 127.0.0.1");
