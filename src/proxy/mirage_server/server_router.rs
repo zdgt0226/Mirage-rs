@@ -31,6 +31,7 @@ pub struct ServerRouterState {
     /// `UpstreamOutlet`: WG 出口重建会以同一私钥另起会话, 对端漫游到新会话, 旧连接随之断。
     fingerprints: HashMap<String, String>,
     /// 本次构建新建 (非复用) 的 WG 出口, 装表时预热 (见 set_server_router_state)。
+    #[cfg_attr(not(feature = "wg-upstream"), allow(dead_code))] // 未编 wg-upstream: 无 WG 出口, 无读取点
     fresh_wg: Vec<Arc<crate::proxy::upstream::UpstreamOutlet>>,
 }
 
@@ -49,6 +50,7 @@ pub fn set_server_router_state(state: Arc<ServerRouterState>) {
     }
     // 本次新建的 WG 出口立即后台握手: 否则要等第一个请求来才建隧道, 那批请求要排队等握手,
     // 线路抖动时会顶到隧道内建连超时 (15s)。失败不缓存, 请求时还会再试。
+    #[cfg(feature = "wg-upstream")]
     if let Some(h) = RUNTIME.get() {
         for outlet in &state.fresh_wg {
             let outlet = outlet.clone();
@@ -82,6 +84,7 @@ impl ServerRouterState {
             if let Some(outlet) = self.inbound_upstreams.get(ib) {
                 let tag = match &**outlet {
                     crate::proxy::upstream::UpstreamOutlet::Shadowsocks(_) => "ss-upstream",
+                    #[cfg(feature = "wg-upstream")]
                     crate::proxy::upstream::UpstreamOutlet::Wireguard(_) => "wg-upstream",
                 };
                 return ServerRouteDecision {
@@ -174,6 +177,7 @@ pub async fn server_route(
     } else if let Some(up) = fallback_upstream {
         let tag = match &**up {
             crate::proxy::upstream::UpstreamOutlet::Shadowsocks(_) => "ss-upstream",
+            #[cfg(feature = "wg-upstream")]
             crate::proxy::upstream::UpstreamOutlet::Wireguard(_) => "wg-upstream",
         };
         ServerRouteDecision {
@@ -285,6 +289,7 @@ fn outlet_for(
     let shared = if reused.is_none() { shared_tunnel() } else { None };
     let outlet = match (reused, shared.as_deref(), up_cfg) {
         (Some(o), _, _) => Some(o),
+        #[cfg(feature = "wg-upstream")]
         (
             None,
             Some(crate::proxy::upstream::UpstreamOutlet::Wireguard(base)),
@@ -292,9 +297,12 @@ fn outlet_for(
         ) => Some(Arc::new(crate::proxy::upstream::UpstreamOutlet::Wireguard(base.with_udp(*udp)))),
         _ => {
             let o = crate::build_upstream(Some(up_cfg))?;
+            #[cfg(feature = "wg-upstream")]
             if let Some(o) = o.as_ref().filter(|o| matches!(***o, crate::proxy::upstream::UpstreamOutlet::Wireguard(_))) {
                 fresh_wg.push(o.clone());
             }
+            #[cfg(not(feature = "wg-upstream"))]
+            let _ = fresh_wg; // 未编 wg-upstream: 没有 WG 出口可登记, 参数仅为签名一致
             o
         }
     };
@@ -1135,6 +1143,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&up_tag(&s2, "ss-up"), &up_tag(&s4, "ss-up")), "配置变化的上游出口应重建");
     }
 
+    #[cfg(feature = "wg-upstream")]
     #[test]
     fn test_wg_outlets_differing_only_in_udp_share_tunnel() {
         let (k1, _) = crate::proxy::wg::generate_wg_keypair();

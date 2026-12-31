@@ -1,6 +1,23 @@
 use tokio::net::TcpStream;
 use tracing::debug;
 
+/// transparent 路径的嗅探超时 (M-5): 500ms (从 2s 降下来)。
+///
+/// 权衡: 透明分流里需要嗅探的只有**裸-IP 目标** (fake-IP 反查 miss) ——
+/// TLS/HTTP 客户端几乎立即发首包, 500ms 绰绰有余; 而 server-first 协议
+/// (SSH/SMTP 等, 见 [`server_first_port`]) 根本不发首包, 等多久都是白等 ——
+/// 所以这类端口直接跳过嗅探 (不白等 500ms), 其余端口 500ms 封顶。
+/// 真需宽超时的场景 (如 mixed 入站的 300ms 探测) 仍用 [`sniff_with_timeout`] 自定。
+pub const TRANSPARENT_SNIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// server-first 端口: 服务端先说话 (SSH/SMTP/POP3/IMAP/MySQL/PostgreSQL)。
+/// 这类连接客户端不发任何数据, 嗅探必然等到超时 —— transparent 路径对
+/// 裸-IP 目标命中这些端口时直接跳过嗅探, 用裸 IP 作目标 (M-5)。
+/// TLS/HTTP 端口 (80/443/8080/8443 等) 不在此列, 正常嗅探。
+pub fn server_first_port(port: u16) -> bool {
+    matches!(port, 22 | 25 | 110 | 143 | 3306 | 5432)
+}
+
 /**
  * [协议嗅探核心]
  * 窥探流的首个 KB 数据，尝试提取 TLS ClientHello 中的 SNI 或者 HTTP 的 Host 头。
@@ -123,7 +140,47 @@ fn parse_http_host(data: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_tls_sni;
+    use super::{parse_tls_sni, server_first_port, TRANSPARENT_SNIFF_TIMEOUT};
+
+    #[test]
+    fn server_first_ports_recognized() {
+        // M-5: server-first 端口表 (SSH/SMTP/POP3/IMAP/MySQL/PostgreSQL)
+        for p in [22u16, 25, 110, 143, 3306, 5432] {
+            assert!(server_first_port(p), "端口 {p} 应为 server-first");
+        }
+    }
+
+    #[test]
+    fn client_first_ports_not_server_first() {
+        // TLS/HTTP 等客户端先发端口不得误判 (仍正常嗅探)
+        for p in [80u16, 443, 8080, 8443, 53, 9090, 12345] {
+            assert!(!server_first_port(p), "端口 {p} 不应为 server-first");
+        }
+    }
+
+    #[test]
+    fn transparent_sniff_timeout_is_500ms() {
+        // M-5: transparent 路径嗅探超时从 2s 降到 500ms
+        assert_eq!(TRANSPARENT_SNIFF_TIMEOUT, std::time::Duration::from_millis(500));
+    }
+
+    /// 静默流 (server-first 行为): 嗅探必须在超时后立即返回 None, 不挂死。
+    #[tokio::test]
+    async fn sniff_on_silent_stream_times_out_fast() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (_server, _) = listener.accept().await.unwrap(); // 服务端持有不发数据
+        let start = std::time::Instant::now();
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(2000), // 外层保险: 内层 500ms 必须先到
+            super::sniff_with_timeout(&client, TRANSPARENT_SNIFF_TIMEOUT),
+        )
+        .await
+        .expect("嗅探必须在 500ms 超时返回, 不得挂死");
+        assert_eq!(r, None, "静默流嗅不到任何东西");
+        assert!(start.elapsed() < std::time::Duration::from_millis(1500), "应≈500ms 返回");
+    }
 
     #[test]
     fn tls_sni_exactly_43_bytes_no_panic() {

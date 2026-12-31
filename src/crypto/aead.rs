@@ -165,9 +165,14 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
         }
     }
 
-    /// 显式设置 padding (测试/需要绕过全局开关时用; 生产由 new() 从全局取)。
-    #[cfg(test)]
-    pub fn set_padding(&mut self, on: bool) {
+    /// 显式设置 padding (运行期协商命中 CAP_TLS_PADDING 后对后续业务帧动态启用, 无需重造
+    /// CryptoWriter; 也供测试绕过全局开关)。生产默认由 new() 从全局取。
+    pub(crate) fn set_padding(&mut self, on: bool) {
+        // 动态启用 padding (off → on): 重置记录计数, 确保后续业务帧完整享受全部
+        // scheme 整形槽位 (不被协商前已发的 TIME_SYNC / CAP_REQ / CAP_ACK 记录吃掉前几槽)。
+        if on && !self.padding {
+            self.records_sent = 0;
+        }
         self.padding = on;
     }
 
@@ -293,6 +298,49 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
             self.writer.write_all(&self.buffer).await?;
         }
         // 显式 flush 保证数据推向 OS 网络层
+        self.writer.flush().await?;
+        self.last_send = Some(tokio::time::Instant::now());
+        Ok(())
+    }
+
+    /// 发送**单条** TLS 1.3 格式记录 `[plaintext][0x17][0x00 * pad_bytes]`: 收端恒剥尾零,
+    /// 原样还原 `plaintext`。用于 `proto_ver >= 0x03` 下随机散布控制帧 (如 TIME_SYNC) 密文
+    /// 长度, 消灭定长指纹; `plaintext.len() + 1 + pad_bytes` 超 [`MAX_RECORD_SIZE`] 时钳制
+    /// `pad_bytes`。与 [`send_data`](Self::send_data) 同走 nonce 守卫 / AEAD 加密 / BufWriter
+    /// 写入与 flush / 统计计数 / `last_send` 更新。
+    pub(crate) async fn send_data_with_zero_pad(&mut self, plaintext: &[u8], pad_bytes: usize) -> Result<()> {
+        let plaintext_len = plaintext.len();
+        if self.is_initiator {
+            crate::monitor::add_up(plaintext_len as u64);
+        } else {
+            crate::monitor::add_down(plaintext_len as u64);
+        }
+
+        // 钳制填充: 记录体 [plaintext][0x17][pad] 不超 MAX_RECORD_SIZE。
+        let pad_bytes = pad_bytes.min(MAX_RECORD_SIZE.saturating_sub(plaintext_len + 1));
+
+        self.buffer.clear(); // 复用 Buffer, 零分配
+        self.buffer.extend_from_slice(plaintext);
+        self.buffer.push(0x17); // inner content type = application_data
+        self.buffer.resize(plaintext_len + 1 + pad_bytes, 0); // 尾零填充 (收端恒剥尾零)
+
+        // nonce 用尽守卫 (与 send_data 一致): (key,nonce) 复用会毁 AEAD 安全。
+        if self.nonce == u64::MAX {
+            return Err(anyhow!("AEAD nonce exhausted, refusing reuse"));
+        }
+        let nonce_bytes = format_nonce(self.nonce);
+        self.nonce += 1;
+        self.records_sent = self.records_sent.saturating_add(1);
+
+        self.cipher
+            .seal_in_place_append_tag(nonce_bytes, aead::Aad::empty(), &mut self.buffer)
+            .map_err(|e| anyhow!("encryption failed: {:?}", e))?;
+
+        // header + body 分写进 BufWriter (合并同 send_data), 随后 flush。
+        let bl = (self.buffer.len() as u16).to_be_bytes();
+        let header = [0x17, 0x03, 0x03, bl[0], bl[1]];
+        self.writer.write_all(&header).await?;
+        self.writer.write_all(&self.buffer).await?;
         self.writer.flush().await?;
         self.last_send = Some(tokio::time::Instant::now());
         Ok(())
@@ -976,6 +1024,89 @@ mod padding_tests {
             let mut skip = vec![0u8; body];
             b.read_exact(&mut skip).await.unwrap(); // 跳到下一条头
         }
+    }
+
+    /// `send_data_with_zero_pad` 线长度 = 5 (记录头) + plaintext.len() + 1 (0x17) + pad + 16 (tag),
+    /// 且收端恒剥尾零精确还原原 plaintext (含 content 自身尾零字节不误剥)。
+    #[tokio::test]
+    async fn zero_pad_wire_length_and_roundtrip() {
+        // 10B TIME_SYNC 形态帧, content 自身以 0x00 结尾 (剥零逻辑不得误删)。
+        let plain: &[u8] = b"\x01\x03\x00\x00\x00\x00\x12\x34\x56\x00";
+        let pad = 37usize;
+
+        // 1. 原始线长度 (直接读记录头, 不经 CryptoReader)。
+        let (a, mut b) = duplex(64 * 1024);
+        let master = [21u8; 32];
+        let mut w = CryptoWriter::new(a, &master, true);
+        w.send_data_with_zero_pad(plain, pad).await.unwrap();
+        let mut h = [0u8; 5];
+        b.read_exact(&mut h).await.unwrap();
+        assert_eq!(h[..3], [0x17, 0x03, 0x03]);
+        let body_len = u16::from_be_bytes([h[3], h[4]]) as usize;
+        assert_eq!(body_len, plain.len() + 1 + pad + TAG_SIZE);
+
+        // 2. 往返: 收端精确还原原 plaintext; 同连接后续普通帧继续正常 (nonce / 流连续)。
+        let (a, b) = duplex(64 * 1024);
+        let master = [22u8; 32];
+        let mut w = CryptoWriter::new(a, &master, true);
+        let mut r = CryptoReader::new(b, &master, false);
+        w.send_data_with_zero_pad(plain, pad).await.unwrap();
+        assert_eq!(r.recv_data().await.unwrap(), plain);
+        w.send_data(b"after-zero-pad").await.unwrap();
+        assert_eq!(r.recv_data().await.unwrap(), b"after-zero-pad");
+    }
+
+    /// pad_bytes 超限 → 钳制到记录体恰 `MAX_RECORD_SIZE` (不超收端上限), 往返仍精确。
+    #[tokio::test]
+    async fn zero_pad_clamps_oversized_pad() {
+        let plain = b"clamped";
+        // 1. 原始线长度: 钳制后 body = MAX_RECORD_SIZE + tag。
+        let (a, mut b) = duplex(MAX_RECORD_SIZE + 4096);
+        let master = [23u8; 32];
+        let mut w = CryptoWriter::new(a, &master, true);
+        w.send_data_with_zero_pad(plain, MAX_RECORD_SIZE).await.unwrap();
+        let mut h = [0u8; 5];
+        b.read_exact(&mut h).await.unwrap();
+        let body_len = u16::from_be_bytes([h[3], h[4]]) as usize;
+        assert_eq!(body_len, MAX_RECORD_SIZE + TAG_SIZE);
+        // 2. 极端 pad (usize::MAX, 经 saturating 钳制) 往返仍精确。
+        let (a, b) = duplex(MAX_RECORD_SIZE + 4096);
+        let mut w = CryptoWriter::new(a, &master, true);
+        let mut r = CryptoReader::new(b, &master, false);
+        w.send_data_with_zero_pad(plain, usize::MAX).await.unwrap();
+        assert_eq!(r.recv_data().await.unwrap(), plain);
+    }
+
+    /// `set_padding(true)` (off → on): 重置 `records_sent`, 后续业务帧完整享受全部 scheme
+    /// 整形槽位 (不被协商前记录吃掉前几槽); 重复 on 不重置, off → on 再次重置。
+    #[tokio::test]
+    async fn set_padding_on_from_off_resets_records_sent() {
+        let (a, b) = duplex(64 * 1024);
+        let master = [24u8; 32];
+        // 锁全局方案 + 快照 writer (同 scheme_shapes_first_records_and_splits), 避免 racy 全局。
+        let mut w = {
+            let _g = crate::crypto::cipher::PAD_TEST_LOCK.lock().unwrap();
+            crate::crypto::cipher::set_padding_scheme(crate::crypto::cipher::DEFAULT_PAD_SCHEME.to_vec());
+            CryptoWriter::new(a, &master, true)
+        };
+        let mut r = CryptoReader::new(b, &master, false);
+        w.set_padding(false); // 显式关, 不读 racy 全局
+        w.send_data(b"pre-negotiation").await.unwrap();
+        assert_eq!(w.records_sent, 1);
+        assert_eq!(r.recv_data().await.unwrap(), b"pre-negotiation");
+        w.set_padding(true); // off → on: 重置, 后续业务帧完整享受全部整形槽位
+        assert_eq!(w.records_sent, 0);
+        // 动态启用后首条记录走 scheme 槽位 0 (target ∈ [64,256], 14B 明文不拆条)。
+        w.send_data(b"post-negotiation").await.unwrap();
+        assert_eq!(w.records_sent, 1);
+        assert_eq!(r.recv_data().await.unwrap(), b"post-negotiation");
+        // 重复 set_padding(true) (已 on) 不重置。
+        w.set_padding(true);
+        assert_eq!(w.records_sent, 1);
+        // off → on 再次重置。
+        w.set_padding(false);
+        w.set_padding(true);
+        assert_eq!(w.records_sent, 0);
     }
 }
 

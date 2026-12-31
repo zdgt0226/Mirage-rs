@@ -491,6 +491,13 @@ pub enum InboundConfig {
         // **不**继承 `dns` 入站的规则。要专门路由劫持查询, 写 `"inbound":["dns-hijack"]`。
         #[serde(default)]
         dns_hijack: bool,
+        /// IPv6 fail-closed 开关 (H-4, 默认 false = 旧行为 IPv6 一律放行, 向后兼容)。
+        /// 开启后 tc_divert 对转发的 IPv6 流量只放行白名单 (ICMPv6 保 SLAAC/NDP/RA 不断网、
+        /// 链路本地 fe80::/10、组播 ff00::/8、环回 ::1), 其余 (全球单播) 直接丢弃 ——
+        /// 防止 IPv6 流量绕过透明代理裸奔。代理侧仍不支持 IPv6 代理 (架构限制, 同 IPv4
+        /// fake-IP), 故开启即"宁丢不绕"。仅在配了 `interface` (tc_divert 生效) 时有意义。
+        #[serde(default)]
+        ipv6_fail_closed: bool,
     },
 }
 
@@ -600,7 +607,7 @@ impl std::fmt::Debug for InboundConfig {
                     .field("auth", auth)
                     .finish()
             }
-            Self::Transparent { tag, listen, port, interface, proxy_local, dns_hijack } => {
+            Self::Transparent { tag, listen, port, interface, proxy_local, dns_hijack, ipv6_fail_closed } => {
                 f.debug_struct("Transparent")
                     .field("tag", tag)
                     .field("listen", listen)
@@ -608,6 +615,7 @@ impl std::fmt::Debug for InboundConfig {
                     .field("interface", interface)
                     .field("proxy_local", proxy_local)
                     .field("dns_hijack", dns_hijack)
+                    .field("ipv6_fail_closed", ipv6_fail_closed)
                     .finish()
             }
         }
@@ -1516,6 +1524,14 @@ pub struct TuningConfig {
     #[serde(default)]
     pub max_connections: Option<usize>,
 
+    /// **服务端** per-credential 已认证并发连接上限 (M-6)。认证成功、归还单来源
+    /// 未认证名额后, 按凭据 (用户名) 计数; 超限直接安全关连接 + 限频 warn。
+    /// 防单一用户吃满全局名额导致其他用户被拒。不设 = 默认 512; `0` = 不限制
+    /// (大并发单用户压测/可信内网用)。作用域 = **全进程** (多个 mirage_server 入站
+    /// 共享同一计数表)。**重启生效** (启动时一次设进全局)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections_per_user: Option<usize>,
+
     /// DNS-over-TCP 解析上游 (如 `1.1.1.1` 或 `1.1.1.1:53`)。设了则**本进程所有域名解析
     /// 走它、经 TCP:53 查**, 不再用系统 getaddrinfo (glibc 默认 UDP)。
     /// 用途: **出向 UDP 被封的 VPS 做服务端** —— 否则 getaddrinfo 用 UDP 查 DNS 会失败,
@@ -1546,6 +1562,20 @@ pub struct TuningConfig {
     /// 不改, 帧在加密信道内, 零指纹影响。
     #[serde(default)]
     pub client_info: bool,
+    /// **服务端** Class 1 统一能力协商灰度开关 (默认 false, Phase 1)。开了则服务端在
+    /// TIME_SYNC 广播 `proto_ver=0x03`, 客户端在加密信道内走单轮 CAP_REQ/CAP_ACK 协商
+    /// (AES-256-GCM rekey / tls_padding 动态开启 / 空闲 reap 对齐, 取代旧 CIPHER_NEGO 与
+    /// CLIENT_INFO 帧)。ClientHello 一字不改, 协商全在 AEAD 信道内 (R1)。**仅在所有客户端
+    /// 都已升到支持 cap 协商的版本时开** —— 老客户端 (v0.15–v0.18.0) 严格只认 0x01|0x02,
+    /// 收到 0x03 会 fail-closed 拒连。服务端收首帧仍按首字节分派 (0xFE 进 CAP_REQ、
+    /// 0xFF 进旧 CIPHER_NEGO、0x00..=0x02 直进业务), probe.rs 等跳过协商的路径无缝通过。
+    #[serde(default)]
+    pub cap_negotiation: bool,
+    /// **服务端** 空闲 reap 上限 (秒, 默认 None → 300)。CAP_IDLE_HINT 命中时服务端把客户端
+    /// 期望值钳制在 `60..=本值` 并回传生效值, 同时刷新 first_chunk deadline。运行期钳制
+    /// `60..=300` (越界配置按边界钳制, 不拒绝启动)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_idle_reap_secs: Option<u16>,
     /// **客户端** UDP 多路复用开关 (默认 false)。开了则透明 UDP 的 Mirage 流不再一流一隧道,
     /// 而是按 flowkey 散列到少量 (udp_mux_tunnels) 长命共享隧道复用, 拿掉"并发 UDP 流 ≤ pool_size"
     /// 的带机量硬伤。**仅在服务端也已升到支持 mux 的版本时开** (老服务端不认 0x01 sentinel, 那些
@@ -1575,6 +1605,23 @@ pub struct TuningConfig {
     /// 否则默认为 "/var/lib/mirage-rs/selector_state.json"。
     #[serde(default)]
     pub selector_persist_path: Option<String>,
+    /// 低内存模式 (N-1, 默认 false = 原行为)。开启后:
+    /// - relay 缓冲上限锁 16KB (阶梯扩容到 64KB 关闭, 见 proxy/relay_buf.rs);
+    /// - 每凭据重放缓存容量收紧 (hello_auth, fail-closed 语义不变);
+    /// - WireGuard 隧道内 socket 上限收紧到 256 (wg/tunnel)。
+    ///
+    /// 适合小内存 VPS / 嵌入式设备, 代价是大传输吞吐与并发上限略降。
+    #[serde(default)]
+    pub low_memory: bool,
+    /// 低端设备预设 (N-1, 默认 false = 原行为)。开启后 WarmPool:
+    /// - 缩容 floor 恒为 2 (不再保持 10 条常温隧道);
+    /// - 空闲隧道 max_age 放宽到 120..240s —— 无流量时不再周期性重建隧道
+    ///   (消除周期性 fake-TLS 握手指纹 + 降低低性能 CPU 消耗)。
+    ///
+    /// 代价: 服务端 60s 会 reap 空闲暖池隧道, 长时间空闲后的首条连接会经
+    /// stale 探测丢弃死隧道并按需重建 (多一次握手延迟, 换无流量零握手)。
+    #[serde(default)]
+    pub low_end: bool,
 }
 
 /// 解析 selector 选择状态的持久化文件路径
@@ -1686,6 +1733,35 @@ fn default_hard_deadline_ms() -> u64 {
 
 fn default_udp_mux_tunnels() -> usize {
     4
+}
+
+// ── 低内存 / 低端设备档位 (N-1; tuning.low_memory / tuning.low_end 的运行期全局) ──
+//
+// 冷启动由 startup.rs 的 scan_runtime_config 设置, 热重载由 config_watcher 同口径更新。
+// 消费方都是运行期按需读 (每连接建 relay 缓冲 / 每 5s pool 决策 / 每次认证 / 每次建 WG
+// socket), 故热重载自然生效。默认 false = 原行为, 未配/旧配置完全向后兼容。
+
+static LOW_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOW_END: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 设置低内存模式 (relay 缓冲封顶 16KB / 重放缓存收紧 / WG socket 上限收紧)。
+pub fn set_low_memory(on: bool) {
+    LOW_MEMORY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 低内存模式是否开启。
+pub fn low_memory() -> bool {
+    LOW_MEMORY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 设置低端设备预设 (WarmPool floor 恒 2 + 空闲隧道 max_age 放宽)。
+pub fn set_low_end(on: bool) {
+    LOW_END.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 低端设备预设是否开启。
+pub fn low_end() -> bool {
+    LOW_END.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -2046,6 +2122,7 @@ fn check_group_unknown_fields(
                 "mixed" => &["type", "tag", "listen", "port", "auth"],
                 "transparent" => &[
                     "type", "tag", "listen", "port", "interface", "proxy_local", "dns_hijack",
+                    "ipv6_fail_closed",
                 ],
                 _ => return None,
             })

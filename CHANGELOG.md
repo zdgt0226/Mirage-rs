@@ -1,5 +1,36 @@
 # Changelog - Mirage-rs
 
+## [Unreleased] - 低性能硬件精简、治理四件套与 Class 1 能力协商 (`proto_ver=0x03`) (2026-12-31)
+
+- **无协议断代**，与 v0.15.x – v0.18.0 两端 100% 互通（服务端 `tuning.cap_negotiation` Phase 1 默认 `false` 灰度守门；客户端无条件支持 `0x01`/`0x02`/`>=0x03`）。
+
+### feat(protocol): Class 1 统一加密能力协商 Phase 1 (`proto_ver=0x03`, `PC-008`)
+- **单轮统一能力协商**（`src/crypto/cap.rs`、`src/proxy/mirage_server/control.rs`、`src/proxy/pool.rs`、`src/proxy/tunnel.rs`、`src/crypto/aead.rs`、`src/config.rs`）：
+  - 在 L4 Bootstrap ChaCha20 加密信道内实现单轮 `CAP_REQ (0xFE)` / `CAP_ACK (0xFD)`（8B 固定头 + `cap_bits: u32 BE` + 有界 TLV `<= 512B`，严格零明文指纹），无额外 RTT 收编 `CAP_AES256GCM`（硬件 AES 单向 rekey）、`CAP_TLS_PADDING`（动态启用后续数据帧尾零整形并重置 `records_sent` 享满整套 `DEFAULT_PAD_SCHEME`）、`CAP_IDLE_HINT`（`TLV 0x02` 对齐服务端 `first_chunk` deadline 与 `low_end` 客户端 `max_age_sec`，钳制 `60..=300s`）及 `TLV 0x01` `CLIENT_VERSION`（替代独立 `0xC1` 帧）。
+  - 严格 fail-closed：子集铁律 `(agreed_caps & !client_caps) == 0`、未知 bit 与未知 TLV 静默跳过、服务端 `CAP_ACK` 单次 `send_data` 发送 + 客户端 `recv_cap_ack_frame` 跨记录流式重组（记录边界无关）、禁止 `CAP_ACK` 前非法管线尾字节；`probe.rs` 跳过 `0xFE` 透传兼容。
+- **消除 OpenGFW 暴露的控制帧定长指纹**：
+  - `CAP_REQ` / `CAP_ACK` 追加 `TLV_PADDING`（`0x00`，`16..=128B` 真随机字节），`proto_ver=0x03` 下 `TIME_SYNC` 通过 `CryptoWriter::send_data_with_zero_pad` 追加 `8..=120B` 随机 TLS 1.3 尾零填充，彻底消灭定长 4 元组 `[80, 32, 44, 35]`（OpenGFW v0.4.3 实测 `trojan.seq` 唯一度由 `1/60` 升至 **`60/60`**，且 `block-trojan = 0` / `block-fet = 0`）。
+- 新增 13 项 `crypto::cap` / `aead` 单测与 4 项端到端测试 `tests/test_cap_negotiation_e2e.rs`。
+
+### perf,security: 低性能硬件精简与抗统计指纹第一批加固 (`PC-007`)
+- **Feature-gate 与 Headless 构建**（`Cargo.toml`、`src/proxy/wg/`、`src/router/geo_updater.rs`、`src/bin/mirage.rs`）：
+  - `boringtun`+`smoltcp` 迁入可选 `wg-upstream`，`reqwest` 迁入可选 `geo-updater`（`default` 保持默认全含兼容）；`--no-default-features` 产出纯 headless 精简核心（`x86_64-unknown-linux-musl` stripped 体积由 **21.65 MiB → 11.90 MiB，-45.0%**），`crates/mirage-apple/Cargo.lock` 同步瘦身 -1,556 行。
+- **阶梯缓冲与低配档位**（`src/proxy/relay_buf.rs`、`src/proxy/handler.rs`、`src/proxy/mirage_server/tcp_relay.rs`、`src/crypto/hello_auth.rs`）：
+  - 新增 `TieredBuf`（16KB 起步 → 连续 2 次满读升 64KB → `tuning.low_memory` 封顶 16KB）；`low_memory` 收紧重放缓存（5k/桶、20k 总量）与 WG socket 上限（256）。
+- **动态 WarmPool 与 `low_end` 预设**（`src/proxy/pool.rs`、`src/proxy/tunnel.rs`）：
+  - 取消写死保底 10 条：低流量/空闲自动缩容至 floor=2，突发抬升至 `min(10, max_size)`；`low_end` 恒为 2 且放宽空闲 `max_age`，压低无流量周期性握手指纹与低配 CPU 占用。
+- **安全与延迟加固**：
+  - Transparent 裸 IP 嗅探超时 `2s → 500ms`，对 `22/25/110/143/3306/5432` server-first 端口跳过嗅探（`src/proxy/sniff.rs`、`src/proxy/transparent.rs`）。
+  - `ebpf-src/tc_divert.c` 与 `src/ebpf/tc_divert.rs` 新增 24B `DivertCfg::ipv6_fail_closed`（默认关闭兼容，开启后白名单放行 ICMPv6 / `fe80::/10` / `ff00::/8` / `::1`，全球单播 `TC_ACT_SHOT`）；同步修复 `examples/verify_tc_divert{,_tcp,_orphan}.rs` 布局。
+  - 服务端新增 `tuning.max_connections_per_user`（默认 512，0=不限）与 RAII `CredConnGuard`（`src/proxy/mirage_server/mod.rs`、`handshake.rs`）。
+
+### fix(macos): 修复 `mirage_tun_helper` BSD `O_NONBLOCK` 继承问题
+- `crates/mirage-apple/src/bin/mirage_tun_helper.rs`: 在 `handle_client` 入口显式调用 `stream.set_nonblocking(false)`，修复 BSD/macOS 上 `accept()` 继承监听 `UnixListener` `O_NONBLOCK` 标志导致慢客户端立即 `EWOULDBLOCK` 退出的平台缺陷。
+
+### docs & 实测基线
+- 建立四件套核心治理文档并锚定至 `GEMINI.md` / `CLAUDE.md` / `README.md`：`docs/DESIGN_GUIDE.md`、`docs/PROTOCOL.md`、`docs/PROTOCOL_CHANGES.md`、`docs/BENCHMARKS.md`。
+- **三节点海外实机长测 + OpenGFW v0.4.3 对抗汇总**（详述与排查记录见 `docs/BENCHMARKS.md`）：3 节点 211.5s 跨换血周期 **150/150 零失败**，服务端满载 RSS 稳在 **8.80–8.98 MiB**，客户端 3 池全程 RSS **9.69–11.34 MiB**（零泄漏），5MB 吞吐达 **26.4–27.5 Mbps** 且满载零缓冲膨胀；OpenGFW 在线内联 DPI 实测 `block-fet = 0`（345 豁免）、`block-trojan = 0`（60/60 互异序列）、27/27 主动探测全过。
+
 ## [v0.18.0] - 弱网专项优化、深度审计 P0–P2 加固与实机握手对齐 (2026-12-30)
 
 - **无协议断代**, 与 v0.17.x 及更早版本两端互通 (实机远端 Linux 双栈 VPS 隔离部署与公网 TCP/UDP/QUIC/抗探测 13/13 E2E + 52/52 弱网压测 0 失败)。

@@ -14,10 +14,12 @@ use std::sync::Arc;
 /// 上游出口。`None`(不配) = 服务端直连目标, 是原行为。
 pub enum UpstreamOutlet {
     Shadowsocks(Arc<crate::proxy::shadowsocks::SsConfig>),
+    #[cfg(feature = "wg-upstream")]
     Wireguard(WgUpstream),
 }
 
 /// WireGuard 上游。隧道**懒初始化** —— 服务端启动时不建, 第一条要中转的连接才建。
+#[cfg(feature = "wg-upstream")]
 pub struct WgUpstream {
     pub cfg: Arc<crate::proxy::wg::WgConfig>,
     /// 共享的懒建隧道: 同一份隧道参数只配了不同 `udp` 策略的出口共用它 (见 [`Self::with_udp`]) ——
@@ -28,6 +30,7 @@ pub struct WgUpstream {
     pub udp: crate::config::UdpPolicy,
 }
 
+#[cfg(feature = "wg-upstream")]
 impl WgUpstream {
     pub fn new(cfg: crate::proxy::wg::WgConfig, udp: crate::config::UdpPolicy) -> Self {
         Self {
@@ -74,6 +77,7 @@ impl UpstreamOutlet {
                     crate::config::UdpPolicy::Direct
                 }
             }
+            #[cfg(feature = "wg-upstream")]
             Self::Wireguard(wg) => wg.udp,
         }
     }
@@ -87,6 +91,7 @@ impl UpstreamOutlet {
     pub fn describe(&self) -> String {
         match self {
             Self::Shadowsocks(ss) => format!("Shadowsocks {}:{}", ss.server, ss.port),
+            #[cfg(feature = "wg-upstream")]
             Self::Wireguard(wg) => format!("WireGuard {}", wg.cfg.endpoint),
         }
     }

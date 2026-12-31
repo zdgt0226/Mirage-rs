@@ -110,6 +110,21 @@ const REPLAY_BUCKET_CAP: usize = 50_000;
 /// (几百设备 × QUIC 每流一 token) 远达不到 20 万。
 const REPLAY_TOTAL_CAP: usize = 200_000;
 
+/// 低内存档位 (N-1, `tuning.low_memory`) 的收紧上限: 单桶 50k → 5k, 总量 200k → 20k
+/// (单凭据最坏内存 ~10MB → ~1MB)。fail-closed 语义不变 (满则只拒该凭据), 只是阈值
+/// 更低、对合法突发的容忍更小 —— 仅低内存环境建议开。
+const REPLAY_BUCKET_CAP_LOW_MEM: usize = 5_000;
+const REPLAY_TOTAL_CAP_LOW_MEM: usize = 20_000;
+
+/// 生效的重放缓存上限 (低内存模式收紧)。
+fn replay_caps() -> (usize, usize) {
+    if crate::config::low_memory() {
+        (REPLAY_BUCKET_CAP_LOW_MEM, REPLAY_TOTAL_CAP_LOW_MEM)
+    } else {
+        (REPLAY_BUCKET_CAP, REPLAY_TOTAL_CAP)
+    }
+}
+
 /// 重放缓存内部状态: 高水位桶 + 各桶 token 集 + **跨桶总条目数**。
 /// `total_entries` 必须与插入/桶淘汰/清空三条路径严格同步 (精确计数, 供 [`REPLAY_TOTAL_CAP`]
 /// 总量封顶与诊断使用)。
@@ -192,7 +207,8 @@ impl TokenReplayCache {
         state.total_entries = state.total_entries.saturating_sub(evicted);
 
         let bucket = state.buckets.entry(current_bucket).or_default();
-        if bucket.len() >= REPLAY_BUCKET_CAP {
+        let (bucket_cap, total_cap) = replay_caps();
+        if bucket.len() >= bucket_cap {
             // v0.4.5-alpha.7: fail-closed. 老版满桶时 return true (放行) 是"避免误
             // 杀合法请求"取舍, 但攻击者可以拉满桶后无限重放合法 token, 让重放防护
             // 完全失效. 现在满桶 → return false (拒绝). 能写入的只有 tag 校验通过的
@@ -202,10 +218,10 @@ impl TokenReplayCache {
         }
         // 审计 P1-09: 跨桶总量封顶 (见 REPLAY_TOTAL_CAP) —— 容差大时保留桶多, 单桶上限
         // 拦不住总量放大; 满总量同样 fail-closed, 且只拒该凭据 (分区隔离)。
-        if state.total_entries >= REPLAY_TOTAL_CAP {
+        if state.total_entries >= total_cap {
             tracing::warn!(
                 "ReplayCache total entries capped at {} across {} buckets, denying this credential (fail-closed)",
-                REPLAY_TOTAL_CAP,
+                total_cap,
                 state.buckets.len()
             );
             return false;

@@ -32,6 +32,7 @@ pub mod transparent_net;
 pub mod probe;
 pub mod proc_lookup;
 pub mod rate_limit;
+pub mod relay_buf;
 pub mod user_limits;
 pub mod selector_state;
 

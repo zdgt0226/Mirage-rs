@@ -40,6 +40,17 @@ After big code changes, refresh the graph with `graft build` (deterministic,
 no API key, $0).
 <!-- graft:end -->
 
+## Core Governance Docs (必读四件套)
+
+接手本仓库或设计任何协议/架构改动前，优先通读以下 4 份权威文档（与旧 `BRAIN.md` / `docs/phase*.md` 冲突时一律以四件套与源码为准）：
+
+1. **`docs/DESIGN_GUIDE.md`** — 总体设计指导（抗识别 + 低配硬件目标、6 条不可违背红线、Feature 矩阵、严禁误删的核心模块）
+2. **`docs/PROTOCOL.md`** — 协议主体结构、精确线格式、兼容矩阵与 Class 0/1/2 演进扩展规范
+3. **`docs/PROTOCOL_CHANGES.md`** — 协议与架构变更账本（`PC-xxx` ADR 记录）
+4. **`docs/BENCHMARKS.md`** — 弱网 / 低配 / 抗探测 / eBPF 实测基线与验证记录
+
+**同步更新纪律**：改协议/握手必更 `docs/PROTOCOL.md` + `docs/PROTOCOL_CHANGES.md`；跑实机/压测必追加 `docs/BENCHMARKS.md`。
+
 ## Security & Endpoint Guardrails (硬性规则)
 
 - **禁止硬编码敏感信息**：禁止在仓库中提交任何真实服务器地址、节点链接、口令、密钥（包括测试、示例、文档、环境变量默认值等）。

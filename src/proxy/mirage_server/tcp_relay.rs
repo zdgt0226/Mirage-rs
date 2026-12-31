@@ -137,6 +137,7 @@ pub(super) async fn handle_tcp_relay(
                     crate::proxy::upstream::UpstreamOutlet::Shadowsocks(ss) => {
                         relay_via_shadowsocks(target, initial_payload, reader, writer, ss, limits, allow_local_targets, _conn.counter()).await;
                     }
+                    #[cfg(feature = "wg-upstream")]
                     crate::proxy::upstream::UpstreamOutlet::Wireguard(wg) => {
                         relay_via_wireguard(target, initial_payload, reader, writer, wg, limits, _conn.counter()).await;
                     }
@@ -317,10 +318,13 @@ pub(super) async fn handle_tcp_relay(
         // 现成的数据 (可能只有 8KB), 剩余到达的数据只能靠下一轮 poll 才拿到.
         //
         // 方向二 (greedy try_read): blocking read 拿到第一片后, 立刻 try_read
-        // 非阻塞收割 kernel 里更多已到达的数据, 一次填到 64KB 或没更多为止.
+        // 非阻塞收割 kernel 里更多已到达的数据, 一次填到当前容量或没更多为止.
         // 一次 send_data 送出大批 → CryptoWriter 里 BufWriter (alpha.23 加的)
         // 把多帧 syscall 合成一个大 write. 打破"读一片写一片"串行的碎片.
-        let mut buf = vec![0u8; 65536];
+        //
+        // N-1: buf 改阶梯式 (16KB 起步, 连续满读升 64KB, 低内存档封顶 16KB) ——
+        // 小传输连接不白占 64KB, 大传输靠扩容+贪婪收割保住吞吐.
+        let mut buf = crate::proxy::relay_buf::TieredBuf::new();
         let mut clean_eof = false;
         loop {
             if dn_auth.should_stop() {
@@ -347,6 +351,8 @@ pub(super) async fn handle_tcp_relay(
                             Err(_) => break,
                         }
                     }
+                    // 阶梯扩容判定 (贪婪收割后的总读量): 连续满读升 64KB。
+                    buf.note_read(total);
                     // P1-07: 先计用户配额再扣共享 IP 桶 (取更严) —— 超额/吊销会话不消耗共享令牌
                     if dn_auth.charge(total, false).await {
                         break;
@@ -617,6 +623,7 @@ async fn relay_via_shadowsocks(
 ///
 /// 现在用 [`WgStreamCloser`] 显式中止: smoltcp 的 `set_state` 会 wake rx/tx waker,
 /// 所以另一个任务里阻塞的读会立刻醒来退出。这是 `libc::shutdown` 的等价物。
+#[cfg(feature = "wg-upstream")]
 async fn relay_via_wireguard(
     target: String,
     initial_payload: Option<Vec<u8>>,

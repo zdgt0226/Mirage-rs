@@ -32,14 +32,24 @@
 //!   - [ ] 阶段2b: 异步 pump (udp↔tunn↔smoltcp + Tunn 定时器)
 //!   - [ ] 阶段3: connect_tcp / udp 通过 WG 隧道; 接入 outbound + mirage_server.upstream
 //!   - [ ] 阶段4: 真机 e2e 对着真实 WG peer 验证
-
-pub mod device;
-pub mod dns;
-pub mod socket;
-pub mod tunnel;
+//!
+//! **feature 拆分 (v0.18.x)**: 依赖 boringtun/smoltcp 的子模块 (device/dns/socket/tunnel)
+//! 归 `wg-upstream` feature; 本文件的纯配置/密钥部分 (WgConfig / decode_wg_key /
+//! x25519 推导) 不依赖它们, 始终编译 —— 配置校验 (config.rs) 与 CLI 密钥工具
+//! (mirage wg-keygen/wg-pubkey) 在 headless 精简构建下仍可用。未编 `wg-upstream`
+//! 时配置了 wireguard 出站/上游会在构建/连接期得到明确报错 (而非 panic)。
 
 use anyhow::{anyhow, bail, Result};
-use boringtun::x25519::{PublicKey, StaticSecret};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+#[cfg(feature = "wg-upstream")]
+pub mod device;
+#[cfg(feature = "wg-upstream")]
+pub mod dns;
+#[cfg(feature = "wg-upstream")]
+pub mod socket;
+#[cfg(feature = "wg-upstream")]
+pub mod tunnel;
 
 /// WireGuard peer 配置。字段命名对齐标准 wg-quick / sing-box wireguard 出站, 便于用户搬配置。
 ///
@@ -169,10 +179,13 @@ impl WgConfig {
 ///
 /// `index` 是本端的 sender index (WG 协议里区分多 peer/会话), 单 peer 场景固定给一个值即可;
 /// boringtun 内部会 `index << 8`。不设 rate_limiter (仅客户端侧发起, 无需防 DoS 放大)。
+#[cfg(feature = "wg-upstream")]
 pub fn build_tunn(cfg: &WgConfig, index: u32) -> boringtun::noise::Tunn {
+    // 注意: boringtun 内部用的是 x25519-dalek 2.x, 与本 crate 的 3.x 是不同版本的不同类型
+    // (依赖图中两者共存, 见 crypto/pfs.rs), 故这里必须用 boringtun 自己 re-export 的密钥类型。
     boringtun::noise::Tunn::new(
-        StaticSecret::from(cfg.private_key),
-        PublicKey::from(cfg.peer_public_key),
+        boringtun::x25519::StaticSecret::from(cfg.private_key),
+        boringtun::x25519::PublicKey::from(cfg.peer_public_key),
         cfg.preshared_key,
         cfg.persistent_keepalive.filter(|k| *k > 0),
         index,
@@ -184,6 +197,7 @@ pub fn build_tunn(cfg: &WgConfig, index: u32) -> boringtun::noise::Tunn {
 ///
 /// 回落是刻意的: 不配 `dns` 的用户不该被强加一次额外往返。但要清楚代价 —— 本机解析
 /// 意味着查询不经隧道, 且拿到的是本机所在地区的结果 (CDN/流媒体会因此把出口白配)。
+#[cfg(feature = "wg-upstream")]
 pub async fn resolve_target(
     tunnel: &std::sync::Arc<tunnel::WgTunnel>,
     host: &str,
@@ -312,6 +326,7 @@ mod tests {
     /// 阶段1 里程碑: 用配置构造 Tunn, 驱动它产出**第一个握手包**, 验证它是合法的
     /// WireGuard handshake initiation (type=1, 固定长度 148 字节)。这证明 boringtun
     /// 集成、密钥装载、Noise 状态机启动都对 —— 是整条 WG 链路的第一块地基。
+    #[cfg(feature = "wg-upstream")]
     #[test]
     fn tunn_produces_valid_handshake_initiation() {
         let cfg = WgConfig {

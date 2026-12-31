@@ -153,7 +153,9 @@ pub(crate) fn build_upstream(
     cfg: Option<&crate::config::UpstreamConfig>,
 ) -> Result<Option<Arc<crate::proxy::upstream::UpstreamOutlet>>> {
     use crate::config::UpstreamConfig;
-    use crate::proxy::upstream::{UpstreamOutlet, WgUpstream};
+    use crate::proxy::upstream::UpstreamOutlet;
+    #[cfg(feature = "wg-upstream")]
+    use crate::proxy::upstream::WgUpstream;
 
     let Some(cfg) = cfg else { return Ok(None) };
 
@@ -198,6 +200,7 @@ pub(crate) fn build_upstream(
                 },
             )))))
         }
+        #[cfg(feature = "wg-upstream")]
         UpstreamConfig::Wireguard {
             private_key, peer_public_key, preshared_key, endpoint, address, mtu,
             persistent_keepalive, udp, dns,
@@ -245,6 +248,16 @@ pub(crate) fn build_upstream(
                 ),
             }
             Ok(Some(Arc::new(UpstreamOutlet::Wireguard(WgUpstream::new(wg, *udp)))))
+        }
+        #[cfg(not(feature = "wg-upstream"))]
+        UpstreamConfig::Wireguard { .. } => {
+            // 未编 `wg-upstream` feature (boringtun/smoltcp 不在构建里): 明确报错拒绝启动
+            // (热重载则拒绝并保留旧表) —— 绝不静默降级为直连 (出口 IP 会裸奔到本机)。
+            anyhow::bail!(
+                "upstream `wireguard` is configured, but this binary was built without the \
+                 `wg-upstream` feature (boringtun/smoltcp not compiled in); \
+                 refusing to start rather than relaying traffic directly"
+            )
         }
     }
 }
@@ -788,7 +801,7 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
                     }
                 });
             }
-            crate::config::InboundConfig::Transparent { tag, listen, port, interface, proxy_local, dns_hijack } => {
+            crate::config::InboundConfig::Transparent { tag, listen, port, interface, proxy_local, dns_hijack, ipv6_fail_closed } => {
                 let inbound_tag: std::sync::Arc<str> = tag.as_str().into();
                 let listen_addr = crate::net_util::join_host_port(&listen, port);
                 // 本机出向重定向 (cgroup/connect4): 开启后网关本机自身 fake-IP 流量也走代理。
@@ -825,7 +838,7 @@ pub async fn start_proxy(config_path: &str, is_server: bool) -> Result<()> {
                         let (fk_net, fk_prefix) = fake_ip_mapper.as_ref()
                             .map(|fm| (fm.network(), fm.prefix_len()))
                             .unwrap_or((std::net::Ipv4Addr::UNSPECIFIED, 0));
-                        match crate::ebpf::TcDivertEngine::init(port, mtu, fk_net, fk_prefix, dns_hijack) {
+                        match crate::ebpf::TcDivertEngine::init(port, mtu, fk_net, fk_prefix, dns_hijack, ipv6_fail_closed) {
                             Ok(engine) => {
                                 let engine = std::sync::Arc::new(engine);
                                 let cidrs = watcher.state.load().direct_v4_cidrs();

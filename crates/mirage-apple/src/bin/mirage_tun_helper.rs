@@ -473,6 +473,10 @@ fn write_token_file(path: &Path, token: &str) -> std::io::Result<()> {
 }
 
 fn handle_client(mut stream: UnixStream, state: &HelperState) {
+    // BSD/macOS inherits O_NONBLOCK from the listening UnixListener onto accepted
+    // sockets (unlike Linux). Switch back to blocking so read_timeout / write_timeout
+    // govern I/O instead of immediate EWOULDBLOCK on slow clients.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let clone = match stream.try_clone() {

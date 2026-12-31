@@ -136,6 +136,7 @@ enum FlowSink {
     Direct(Arc<UdpSocket>),
     Mirage(tokio::sync::mpsc::Sender<Vec<u8>>),
     /// WireGuard 隧道内的 UDP socket + 已解析的目标地址 (隧道内没 DNS, 地址在建流时定好)。
+    #[cfg(feature = "wg-upstream")]
     Wireguard(Arc<crate::proxy::wg::socket::WgUdpSocket>, SocketAddr),
 }
 
@@ -640,6 +641,7 @@ pub async fn start_transparent_udp(
                     let _ = tx.try_send(buf[..size].to_vec());
                 }
                 // send_to 是同步的 (数据进 smoltcp 缓冲), 不阻塞收包循环。
+                #[cfg(feature = "wg-upstream")]
                 FlowSink::Wireguard(sock, dst) => {
                     let _ = sock.send_to(&buf[..size], dst);
                 }
@@ -746,6 +748,7 @@ async fn setup_flow(
     enum Route {
         Direct,
         Mirage(Arc<crate::proxy::pool::WarmPool>),
+        #[cfg(feature = "wg-upstream")]
         Wireguard(Arc<OutboundNode>),
     }
     let route = match &*leaf {
@@ -755,6 +758,7 @@ async fn setup_flow(
             return;
         }
         OutboundNode::Mirage { pool, .. } => Route::Mirage(pool.clone()),
+        #[cfg(feature = "wg-upstream")]
         OutboundNode::Wireguard { .. } => Route::Wireguard(leaf.clone()),
         other => {
             if other.is_group() {
@@ -872,6 +876,7 @@ async fn setup_flow(
         }
 
         // ── WireGuard 腿: 隧道内 UDP socket。地址在建流时解析好 —— 隧道内没有 DNS ──
+        #[cfg(feature = "wg-upstream")]
         Route::Wireguard(node) => {
             // 先建隧道: 域名可能要经隧道解析 (配了 dns 时), 所以顺序不能反。
             let tunnel = match node.wg_tunnel().await {
