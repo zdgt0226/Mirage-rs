@@ -60,7 +60,7 @@
 | `cgroup_connect` | 64 | ✅ 通过 | — |
 | `transparent` | 32 | ✅ 通过 | — |
 
-### 3.3 `v0.18.1-dev` — 第一批精简、低配体积/内存与 Class 1 (`proto_ver=0x03`) 公网实机验证（2026-12-30）
+### 3.3 `v0.19.0` — 第一批精简、低配体积/内存与 Class 1 (`proto_ver=0x03`) 公网实机验证（2026-12-30）
 
 - **离线编译与测试矩阵**：`--no-default-features`、`--all-targets`、`--features quic`、`--features ebpf`、`--features quic,ebpf`、`crates/mirage-apple` 全部通过，`clippy -D warnings` 0 告警；`cargo test --lib`（含 QUIC 1000 passed）+ 全部 20 套件 + `test_cap_negotiation_e2e`（4/4）+ `test_lite_e2e`（10/10）+ `test_multi_enc_pfs_padding_e2e`（1/1）+ `test_server_routing_e2e`（1/1）+ `test_quic_e2e`（5/5）全绿；`crates/mirage-apple/Cargo.lock` 减少 1,556 行。
 - **二进制体积实测（`x86_64-unknown-linux-musl` release stripped）**：
@@ -91,7 +91,7 @@
     - 修复前 OpenGFW `TrojanAnalyzer` 记录到 `proto_ver=0x03` 控制帧 4 字节流序列恒为常量 `[80, 32, 44, 35]`（60 次握手唯一度 `1/60`）。
     - 落地 `TLV_PADDING`（`0x00`, `16..=128B` 随机）+ `TIME_SYNC` TLS 1.3 尾零随机填充（`8..=120B`）+ `set_padding(true)` 槽位重置后，OpenGFW v0.4.3 三节点实机复测结果：**60/60 业务全通 + 27/27 主动探测全通**，`obs-tls-sni = 254`，`obs-fet-exempt = 345`（`block-fet = 0`），`obs-trojan-negative = 60`（`block-trojan = 0`），**`trojan.seq` 唯一度升至 `60/60`（100% 互异）**：`TIME_SYNC` `43..152B`（47 异值）、`CAP_REQ` `64..174B`（46 异值）、`CAP_ACK` `54..166B`（46 异值），彻底消灭定长特征。
 
-### 3.4 `v0.18.1-dev` — 实机测试与远端 CI 问题排查记录（2026-12-30 ~ 2026-12-31）
+### 3.4 `v0.19.0` — 实机测试与远端 CI 问题排查记录（2026-12-30 ~ 2026-12-31）
 
 | # | 阶段 | 暴露现象 | 根因定位 | 解决与防回归结论 |
 |---|---|---|---|---|

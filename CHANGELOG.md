@@ -1,7 +1,8 @@
 # Changelog - Mirage-rs
 
-## [Unreleased] - 低性能硬件精简、治理四件套与 Class 1 能力协商 (`proto_ver=0x03`) (2026-12-31)
+## [v0.19.0] - 低性能硬件精简、治理四件套与 Class 1 能力协商 (`proto_ver=0x03`) (2026-12-31)
 
+- **Phase 2 三端同步基线版本**：`Mirage-rs` 与 `MirageMac` 同步内置 `proto_ver=0x03` 客户端能力；`Mirage-android` 同步 `vendor-sync.sh` 后即可开启服务端 `tuning.cap_negotiation: true`。
 - **无协议断代**，与 v0.15.x – v0.18.0 两端 100% 互通（服务端 `tuning.cap_negotiation` Phase 1 默认 `false` 灰度守门；客户端无条件支持 `0x01`/`0x02`/`>=0x03`）。
 
 ### feat(protocol): Class 1 统一加密能力协商 Phase 1 (`proto_ver=0x03`, `PC-008`)
