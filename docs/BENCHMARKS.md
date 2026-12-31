@@ -91,6 +91,18 @@
     - 修复前 OpenGFW `TrojanAnalyzer` 记录到 `proto_ver=0x03` 控制帧 4 字节流序列恒为常量 `[80, 32, 44, 35]`（60 次握手唯一度 `1/60`）。
     - 落地 `TLV_PADDING`（`0x00`, `16..=128B` 随机）+ `TIME_SYNC` TLS 1.3 尾零随机填充（`8..=120B`）+ `set_padding(true)` 槽位重置后，OpenGFW v0.4.3 三节点实机复测结果：**60/60 业务全通 + 27/27 主动探测全通**，`obs-tls-sni = 254`，`obs-fet-exempt = 345`（`block-fet = 0`），`obs-trojan-negative = 60`（`block-trojan = 0`），**`trojan.seq` 唯一度升至 `60/60`（100% 互异）**：`TIME_SYNC` `43..152B`（47 异值）、`CAP_REQ` `64..174B`（46 异值）、`CAP_ACK` `54..166B`（46 异值），彻底消灭定长特征。
 
+### 3.4 `v0.18.1-dev` — 实机测试与远端 CI 问题排查记录（2026-12-30 ~ 2026-12-31）
+
+| # | 阶段 | 暴露现象 | 根因定位 | 解决与防回归结论 |
+|---|---|---|---|---|
+| **T-01** | VPS-A 首次公网联调 | 客户端连接 `19443` / `19445` 全数 `SSL_ERROR_SYSCALL`，服务端持续 `auth failed` 并回落伪装站 | 本地容器与远端 VPS-A 系统时钟偏差 **132s**，超出服务端默认 `auth_ts_tolerance_secs = 60`；首跳认证不过导致 `TIME_SYNC` 无法 bootstrap | 测试服务端设 `auth_ts_tolerance_secs: 300` 后首跳即完成 `TIME_SYNC` 偏移同步；VPS-B（-4s）与 VPS-C（-26s）在默认 `±60s` 下一次通过。印证生产主机须保 NTP 同步 |
+| **T-02** | VPS-A 旧 `0x01` 回落联调 | 新客户端开 `client_info: true` 连旧 `proto_ver=0x01`（`client_info: false`）服务端，服务端报 `invalid TCP target_len: 49456` | `49456 = 0xC130` 即旧 `CLIENT_INFO` 哨兵 `0xC1` + 版本首字节 `'0'`；旧 `client_info` 属双边强耦合开关，单边开即 fail-closed | 旧 `0x01` 须两端同开或同关；同时实机印证 `proto_ver=0x03` 的优势——`TLV_CLIENT_VERSION` 随 `CAP_REQ` 携带，即使服务端 `client_info: false` 也零报错正常登记 |
+| **T-03** | Class 1 代码审阅 | 初版 `CAP_ACK` 拆 2 条 `send_data` 发送，客户端用 `recv_exact_control_frame` 强耦合记录边界 | 若任一实现（如 `Mirage-android`/`MirageMac`）单次 `send_data` 发整帧 `CAP_ACK`，客户端会误判 `oversized` | 改为服务端单次 `send_data(&ack)` + 客户端 `recv_cap_ack_frame` 跨记录流式重组，并补单记录/1B 碎片+空记录/尾字节 fail-closed 三重单测 |
+| **T-04** | OpenGFW v0.4.3 初测 | 首轮 OpenGFW 所有 7 条规则命中均显示 `0`（含正对照规则） | OpenGFW `expr` 端口字段为 `port.dst`/`port.src`（非 `tcp.dport`），且未加正对照极易造成"0 拦截假绿" | 保留正对照规则（`obs-tls-sni` / `obs-fet-exempt` / `obs-trojan-negative`）作强制门禁；修正 `expr` 后实测命中 `258 / 351 / 60` 且 `match_errors = 0` |
+| **T-05** | OpenGFW v0.4.3 深度解析 | `block-trojan = 0`，但 `obs-trojan-negative` 暴露 60 次握手的 `trojan.seq` 恒为常量 `[80, 32, 44, 35]` | `TIME_SYNC`（32B）、`CAP_REQ`（44B）、`CAP_ACK`（35B）均为定长密文记录，可被专用规则指纹化 | 落地 `TLV_PADDING` (`0x00`, 16–128B) + `TIME_SYNC` 随机尾零（8–120B）+ `set_padding` 重置；复测 60/60 唯一度 100% 且 `block-trojan = 0` |
+| **T-06** | 远端 CI (`eBPF netns`) | `verify_tc_divert.sh` 失败：`Error: invalid value size 20, expected 24` | `ebpf-src/tc_divert.c` 与 `src/ebpf/tc_divert.rs` 已增 `ipv6_fail_closed: u32`（24B），但 `examples/verify_tc_divert{,_tcp,_orphan}.rs` 本地副本仍为 20B | 同步 3 个示例文件至 24B（`9790c1e`），远端 CI `eBPF netns 验证器` 5/5 全绿 |
+| **T-07** | 远端 macOS CI | `mirage_tun_helper::accept_loop_bounds_concurrent_slow_clients` 在 macOS arm64 连续 2 次必现失败（Linux 恒过） | BSD/macOS 上 `accept()` 继承监听 `UnixListener` 的 `O_NONBLOCK` 标志（Linux 清除），导致 `handle_client` 读慢客户端立即 `EWOULDBLOCK` 退出并释放并发槽位 | 在 `handle_client` 入口显式 `stream.set_nonblocking(false)`（`ed25a2d`），`Build macOS Client` Universal 全绿 |
+
 ---
 
 ## 4. 新记录追加模板

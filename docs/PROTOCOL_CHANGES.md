@@ -15,8 +15,8 @@
 | `PC-004` | v0.15.0 | 历史 | Class 2（断代） | Gen 2 协议新鲜度重构（`client_random` 绑定 + 64B 双向盐） | 是 |
 | `PC-005` | v0.16.x | 历史 | Class 0/扩展 | 实验性 QUIC Model X 传输 + SPKI Pinning + Salamander 混淆 | 可选 |
 | `PC-006` | v0.18.0 | 2026-12-30 | Class 0 | 单 `0x17` 模板合并、移动网 8–12s 超时抖动与弱网四项优化 | 否（全兼容） |
-| `PC-007` | v0.18.1-dev | 2026-12-30 | Class 0 | 低配硬件精简（Feature-gate / `TieredBuf` / 动态 WarmPool / IPv6 fail-closed / `CredConnGuard`） | 否（全兼容） |
-| `PC-008` | v0.18.1-dev | 2026-12-30 | Class 1 | `proto_ver = 0x03` 统一加密能力协商 Phase 1（`CAP_REQ`/`CAP_ACK` 单轮协商） | 渐进（客户端全支持 / 服务端灰度） |
+| `PC-007` | Unreleased (`main`) | 2026-12-30 | Class 0 | 低配硬件精简（Feature-gate / `TieredBuf` / 动态 WarmPool / IPv6 fail-closed / `CredConnGuard`） | 否（全兼容） |
+| `PC-008` | Unreleased (`main`) | 2026-12-31 | Class 1 | `proto_ver = 0x03` 统一加密能力协商 Phase 1 + 随机控制帧填充（消除 `[80, 32, 44, 35]` 定长指纹） | 渐进（客户端全支持 / 服务端灰度） |
 
 ---
 
@@ -68,7 +68,7 @@
 - **关联测试**：`tests/test_multi_enc_pfs_padding_e2e.rs`、`scripts/interop-prev-release.sh`、实机数据见 `docs/BENCHMARKS.md`。
 
 ### PC-007 — 低性能硬件精简与抗统计指纹第一批加固
-- **版本 / 级别**：v0.18.1-dev（未发版）/ `Class 0`（100% 兼容 v0.15–v0.18）
+- **版本 / 级别**：Unreleased（合入 `main`）/ `Class 0`（100% 兼容 v0.15–v0.18）
 - **动机**：解决独立全局审阅暴露的低配内存压力（每连接固定 ~213KB 缓冲、默认编译重型依赖）、客户端 WarmPool 恒定保底 10 条制造的周期握手指纹、IPv6 透明旁路裸奔与单凭据并发耗尽问题。
 - **变更内容**：
   1. **Feature-gate**：`boringtun`/`smoltcp` → `wg-upstream`，`reqwest` → `geo-updater`；`--no-default-features` 产出纯 headless 精简核心；`crates/mirage-apple` 依赖树同步瘦身；
@@ -80,7 +80,7 @@
 - **关联代码**：`Cargo.toml`、`src/proxy/relay_buf.rs`、`src/proxy/pool.rs`、`src/proxy/tunnel.rs`、`src/proxy/sniff.rs`、`src/proxy/transparent.rs`、`ebpf-src/tc_divert.c`、`src/proxy/mirage_server/mod.rs`。
 
 ### PC-008 — `proto_ver = 0x03` 统一加密能力协商（Class 1 标准扩展 Phase 1）
-- **版本 / 级别**：v0.18.1-dev（未发版）/ `Class 1`（零断代，服务端 `tuning.cap_negotiation` 灰度控制，Phase 1 默认 `false`）
+- **版本 / 级别**：Unreleased（合入 `main`）/ `Class 1`（零断代，服务端 `tuning.cap_negotiation` 灰度控制，Phase 1 默认 `false`）
 - **动机**：避免继续用零散哨兵字节（`0xFF` CIPHER_NEGO、`0xC1` CLIENT_INFO、`0x00`/`0x01` UDP 哨兵）堆叠状态机与多轮往返；未来所有 Class 1 扩展（tls_padding 动态开启、空闲 reap 对齐、UDP-over-QUIC 能力位）不再升 `proto_ver`。
 - **变更内容**（全部在 L4 Bootstrap ChaCha20 AEAD 加密信道内，R1 零明文指纹 —— ClientHello / ServerHello / `fake_client_tail` 一字不改）：
   1. 服务端 `tuning.cap_negotiation = true` 时 TIME_SYNC 第 2 字节广播 `proto_ver = 0x03`；收首帧仍按首字节分派（`0xFE` 进 `CAP_REQ`、`0xFF` 进旧 `CIPHER_NEGO`、`0x00..=0x02` 直进业务），`probe.rs` 等跳过协商路径无缝通过；
