@@ -78,4 +78,4 @@ Mirage-rs 的一切架构与取舍，必须同时服务于两根支柱：
 - **改协议 / 握手 / 帧格式 / 密钥派生** → 必须同步更新 `docs/PROTOCOL.md` 与 `docs/PROTOCOL_CHANGES.md`（新增一条 `PC-xxx`）。
 - **做实机测试 / 弱网压测 / 低配基准 / eBPF 指令数调整** → 必须追加记录至 `docs/BENCHMARKS.md`（脱敏合规）。
 - **日常 bugfix、CLI 改动、发版清单** → 继续记在根目录 `CHANGELOG.md`。
-- **历史归档说明**：根目录旧的 `BRAIN.md`、`SPEC-*.md`、`EVIDENCE-*.md` 以及 `docs/phase3~6-*.md`、`docs/plan-*.md`、`docs/version-compatibility.md`、`docs/design-p2-inchannel-capabilities.md` 均保留作历史上下文参考，**冲突时一律以本四件套及当前源码为准**。
+- **专项设计文档**：`docs/` 下保留的专项文档（如 `MACOS_DESIGN_MANUAL.md`、`api-contract.md`、`threat-model.md`、`quic-transport-design.md`、`protocol-freshness-design.md` 等）作为细分领域补充，**与核心契约冲突时一律以本四件套及当前源码为准**。

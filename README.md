@@ -13,7 +13,7 @@
 > [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（实测基线与验证记录）
 
 > ⚠️ **安全与运行声明 (务必先读)**:
-> - 🔴 **v0.15 协议断代 (BREAKING)**: 握手 token 绑定 `ClientHello.random`，会话密钥混入服务端新鲜随机数（防重放），修复 cipher agility 协商 ChaCha 时的 nonce 复用。**与 v0.14 及更早版本（含 Android 客户端）互不兼容，必须两端同时升级**，无兼容开关。版本兼容矩阵与迁移步骤参见 [`docs/version-compatibility.md`](docs/version-compatibility.md)，协议设计见 [`docs/protocol-freshness-design.md`](docs/protocol-freshness-design.md)。
+> - 🔴 **v0.15 协议断代 (BREAKING)**: 握手 token 绑定 `ClientHello.random`，会话密钥混入服务端新鲜随机数（防重放），修复 cipher agility 协商 ChaCha 时的 nonce 复用。**与 v0.14 及更早版本（含 Android 客户端）互不兼容，必须两端同时升级**，无兼容开关。版本兼容矩阵与迁移步骤参见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md#4-版本兼容矩阵)，协议设计见 [`docs/protocol-freshness-design.md`](docs/protocol-freshness-design.md)。
 > - **未经专业安全审计**: 加密分帧 (ChaCha20-Poly1305) 与握手认证自研，仅经 LLM 复核与真机验证，**没有**独立安全公司审计，请勿用于生命安全级场景。
 > - **前向保密 (PFS) 可选 (默认关闭)**: 默认会话密钥由共享口令+双方随机数派生。两端配置 `"pfs": true` 可开启一次性 X25519 ECDH（公钥搭 fake-TLS random 传输，零指纹变化），口令泄露亦无法解密历史录包。**两端必须同开**。PFS 只保护会话内容，**不防口令被猜**：抓到一次握手即可离线逐个试口令，所以无论是否开启 PFS，均应使用高强度随机口令（启动时对少于 16 个字符的服务端口令给出提示）。
 > - **多用户凭据与配额限速 (`mirage_server.users[]`)**: 支持多用户独立口令、per-user 密钥隔离、用量统计、独立限速与按月配额（超额静默回落伪装站，存量连接即断）。改密/删用户在下一数据块或超时内断开会话（QUIC 10s、UDP mux/直连 300s、TCP 1800s）。Console 可通过 `/api/users` 动态管理（绝不回显密码）。不配 `users` 即单共享口令。口令为唯一凭据，无二次因子。
@@ -429,7 +429,7 @@ mirage-rs config -c config.json
 
 ## 版本迭代概览 (Changelog)
 
-详细更新记录请查阅 [`CHANGELOG.md`](CHANGELOG.md)，跨版本兼容矩阵与平滑迁移指引请参阅 [`docs/version-compatibility.md`](docs/version-compatibility.md)。
+详细更新记录请查阅 [`CHANGELOG.md`](CHANGELOG.md)，跨版本兼容矩阵与平滑迁移指引请参阅 [`docs/PROTOCOL.md`](docs/PROTOCOL.md#4-版本兼容矩阵)。
 
 | 版本 | 发布日期 | 核心重大特性与变更 |
 | :--- | :--- | :--- |

@@ -4,8 +4,24 @@ transparent_config.json
 sandbox_config.json
 output.log
 .geosite/
+
+# AI agent instructions, configs, hooks & local worker state (local only, never tracked)
 .antigravity.md
+AGENTS.md
 CLAUDE.md
+CODEX.md
+GEMINI.md
+.cursorrules
+.windsurfrules
+.clinerules
+.cursor/
+.claude/
+.gemini/
+.agents/
+.mcp.json
+.pi-staff/
+.agy-staff/
+.github/copilot-instructions.md
 
 # Debug/scratch artifacts that occasionally end up in working tree
 /test_*.elf
