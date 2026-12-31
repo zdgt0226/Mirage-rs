@@ -474,6 +474,20 @@ impl ConfigWatcher {
                     None => crate::crypto::cipher::set_padding_scheme(crate::crypto::cipher::DEFAULT_PAD_SCHEME.to_vec()),
                 }
             }
+
+            // 自定义 fake-TLS 指纹模板热重载 (PC-009, 免重启): 配了新模板路径且读取
+            // 校验合法 → 原子切换生效; 文件读失败或非法 → fail-closed 保留旧有效模板;
+            // 配置移除 client_hello_template (None) → 清空并回落内置轮换。
+            match config.client_hello_template {
+                Some(ref path) => match crate::startup::apply_tls_fingerprint_template(path) {
+                    Ok(n) => info!("hot reload: applied custom tls fingerprint template {} ({}B)", path, n),
+                    Err(e) => warn!("hot reload: client_hello_template {path} {e} - keeping previous template (fail-closed)"),
+                },
+                None => {
+                    crate::crypto::tls_raw::clear_custom_template();
+                    info!("hot reload: client_hello_template removed, custom template cleared (built-in fingerprint rotation)");
+                }
+            }
         }
 
         // 多用户凭据与限速/配额热重载 (仅在热重载时应用; 冷启动由 lib.rs 的 init_user_limits + register_creds 负责)

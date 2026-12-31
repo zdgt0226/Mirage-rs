@@ -551,20 +551,33 @@ pub(crate) fn spawn_ebpf_monitor_tasks(
     }
 }
 
+/// 读取并校验自定义 fake-TLS 指纹模板文件, 原子装入 tls_raw 全局 (支持热重载复用,
+/// 免重启)。`Ok(n)` = 已装入 (n 字节); `Err(reason)` = 读失败或非法 —— 启动期调用方
+/// 落回内置轮换; 热重载期调用方应 fail-closed 保留旧有效模板。
+pub fn apply_tls_fingerprint_template(path: &str) -> Result<usize, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("failed to read: {e}"))?;
+    if bytes.len() < 44
+        || bytes[0] != 0x16
+        || crate::crypto::tls_raw::build_from_template(&bytes, b"example.com", &[1u8; 32], &[2u8; 32]).is_none()
+    {
+        return Err("invalid (failed ClientHello template replay validation; check SNI / no PSK)".to_string());
+    }
+    let n = bytes.len();
+    crate::crypto::tls_raw::set_custom_template(bytes);
+    Ok(n)
+}
+
 /// 启动装载自定义 fake-TLS 指纹模板 (config `client_hello_template`)。装入 tls_raw 全局后,
 /// 出站握手复刻该真实 ClientHello 的 JA3/JA4。文件缺失/非法只 WARN 并落回内置轮换, 不阻断启动。
 pub fn load_tls_fingerprint_template(config_path: &str) {
     let Ok(content) = std::fs::read_to_string(config_path) else { return };
     let Ok(cfg) = serde_json::from_str::<crate::config::Config>(&content) else { return };
     let Some(path) = cfg.client_hello_template else { return };
-    match std::fs::read(&path) {
-        Ok(bytes) if bytes.len() >= 44 && bytes[0] == 0x16 => {
-            let n = bytes.len();
-            crate::crypto::tls_raw::set_custom_template(bytes);
+    match apply_tls_fingerprint_template(&path) {
+        Ok(n) => {
             info!("loaded custom fake-TLS fingerprint template {} ({}B), outbound handshakes will replicate its JA3/JA4", path, n);
         }
-        Ok(_) => warn!("client_hello_template {} is invalid (not a TLS ClientHello), falling back to built-in fingerprint rotation", path),
-        Err(e) => warn!("failed to read client_hello_template {}: {}, falling back to built-in fingerprint rotation", path, e),
+        Err(reason) => warn!("client_hello_template {path} {reason}, falling back to built-in fingerprint rotation"),
     }
 }
 

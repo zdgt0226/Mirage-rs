@@ -280,11 +280,15 @@ pub(crate) fn template_is_complete(t: &[u8]) -> bool {
 }
 
 /// 并发拉 5 个真实 ServerHello 模板, 收集成功的.
+/// 双路交替拉取 (PC-009): 偶数槽发带 0x11EC 的真 Chrome CH (3/5), 奇数槽发仅
+/// 0x001D/P256/P384 的 OkHttp CH (2/5) —— camouflage 站支持 ML-KEM 时池内同时拥有
+/// 0x11ec 与 0x001d 两桶真实模板; 不支持时两路均协商回 0x001d, 行为自洽无报错.
 async fn fetch_batch(host: &str) -> Vec<Vec<u8>> {
     let mut set = tokio::task::JoinSet::new();
-    for _ in 0..BATCH {
+    for i in 0..BATCH {
         let h = host.to_string();
-        set.spawn(async move { fetch_real_server_hello(&h).await });
+        let prefer_mlkem = i % 2 == 0;
+        set.spawn(async move { fetch_real_server_hello(&h, prefer_mlkem).await });
     }
     let mut out = Vec::new();
     while let Some(res) = set.join_next().await {
@@ -444,29 +448,39 @@ fn client_key_share_groups(client_hello: &[u8]) -> Option<Vec<u16>> {
     result
 }
 
-/// 从池里选模板: 优先选 key_share group 在客户端**实际预发** key_share (0x0033) 集合内的模板
-/// (P0-02: P-256 模板不得回放给 X25519-only 客户端 = 违反 RFC 8446 §4.2.8;
-/// ML-KEM 0x11ec 模板同理按 0x11ec 分桶匹配)。客户端 key_share 解析不出时不限制。
-/// 池内无任何匹配模板返 None (调用方现场合成 fallback)。
+/// 从池里选模板: **按客户端实际预发 key_share (0x0033) 曲线顺序优先匹配** (PC-009)。
+/// 依次遍历 `offered` (Chrome/FF 为 `[0x11ec, 0x001d]`): 优先在匹配 `offered[0]` 的模板中
+/// 随机抽取; 池内无匹配 `offered[0]` 的模板再尝试 `offered[1]`, 以此类推。
+/// - camouflage 站支持 ML-KEM 时 Chrome/FF 客户端 100% 拿到 0x11ec ServerHello (与真站
+///   透明反射行为完全一致; 旧版"所有命中均匀随机"会让主动探针拿到 ~1210B 0x11ec 而合法
+///   客户端拿到 ~122B 0x001d 模板 → 同 IP 同 SNI 100% 可区分的长度/曲线分裂);
+/// - OkHttp 客户端仅预发 `[0x001d]` → 即使池内有 0x11ec 模板也绝不会被选中 (绝不回错曲线)。
+///
+/// P0-02 约束不变: 模板曲线必须在客户端预发集合内 (RFC 8446 §4.2.8)。客户端 key_share
+/// 解析不出时不限制; 池内无任何模板匹配任一 offered 曲线返 None (调用方现场合成 fallback)。
 fn select_template(templates: &[Vec<u8>], client_hello: &[u8]) -> Option<usize> {
-    let offered = client_key_share_groups(client_hello);
-    let matches: Vec<usize> = templates
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| match (&offered, key_share_group(t)) {
-            (None, _) => true,
-            (Some(groups), Some((g, _))) => groups.contains(&g),
-            (Some(_), None) => false,
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if matches.is_empty() {
-        return None;
+    let Some(offered) = client_key_share_groups(client_hello) else {
+        // 无 key_share 扩展: 不限制, 任意模板可匹配。
+        if templates.is_empty() {
+            return None;
+        }
+        return Some(rand::rng().random_range(0..templates.len()));
+    };
+    for &g in &offered {
+        let matches: Vec<usize> = templates
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| key_share_group(t).map(|(tg, _)| tg) == Some(g))
+            .map(|(i, _)| i)
+            .collect();
+        if !matches.is_empty() {
+            return Some(matches[rand::rng().random_range(0..matches.len())]);
+        }
     }
-    Some(matches[rand::rng().random_range(0..matches.len())])
+    None
 }
 
-async fn fetch_real_server_hello(host: &str) -> anyhow::Result<Vec<u8>> {
+async fn fetch_real_server_hello(host: &str, prefer_mlkem: bool) -> anyhow::Result<Vec<u8>> {
     // 解析与连接: 走 resolver 缓存 (尊重 `tuning.dns_tcp_resolver`) 后连 IP。
     // 旧实现直接 `TcpStream::connect(host:443)` 每次走 getaddrinfo —— 出向 UDP 被封的 VPS 上
     // 根本取不到真模板 (只能回落合成模板)。这里顺带把 **connect 耗时**记进本主机的缓存
@@ -493,15 +507,20 @@ async fn fetch_real_server_hello(host: &str) -> anyhow::Result<Vec<u8>> {
 
     let mut session_id = [0u8; 32];
     rand::fill(&mut session_id);
-    // 模板 fetch **固定用 OkHttp CH** (无 MLKEM, 只提供 X25519/P256/P384) —— 这三个曲线是
-    // 所有 profile (Chrome/FF/OkHttp) 的**交集**, camouflage 站据此协商出的曲线 (通常 X25519)
-    // 任何 profile 的客户端都提供过 → 回放的 ServerHello 恒自洽、不会"选了没提供的曲线"= 非法 TLS。
-    // 代价: Chrome/FF 客户端拿到的是 X25519 (而非 MLKEM) ServerHello —— 完全正常的协商 (大量
-    // 服务器不支持 MLKEM), 非可疑。换来对无 MLKEM 的 OkHttp profile 也自洽, 免去对变长 KEM
-    // 密文做 ServerHello 字节手术。
+    // 双路模板 fetch (PC-009): `prefer_mlkem = true` 发带 0x11EC 的真 Chrome CH (~1786B),
+    // `false` 发仅 0x001D/P256/P384 的 OkHttp CH。fetch_batch 交替/配对拉取两路 ——
+    // camouflage 站支持 ML-KEM (Cloudflare/Google/现代 CDN) 时池内同时拥有 0x11ec (~1210B)
+    // 与 0x001d (~122B) 两桶真实模板, `select_template` 按客户端预发曲线顺序优先匹配,
+    // Chrome/FF 客户端 100% 拿到 0x11ec ServerHello (与真站透明反射行为完全一致, 消除同 IP
+    // 同 SNI 的 ServerHello 长度/曲线分裂), OkHttp 客户端 100% 拿到 0x001d (绝不回错曲线)。
+    // 站不支持 ML-KEM 时 Chrome CH 路亦协商回 0x001d (Chrome 同样预发 0x001d, 恒自洽)。
     let mut client_random = [0u8; 32];
     rand::fill(&mut client_random);
-    let ch = crate::crypto::tls_raw::build_okhttp(hostname.as_bytes(), &session_id, &client_random);
+    let ch = if prefer_mlkem {
+        crate::crypto::tls_raw::build_chromium(hostname.as_bytes(), &session_id, &client_random)
+    } else {
+        crate::crypto::tls_raw::build_okhttp(hostname.as_bytes(), &session_id, &client_random)
+    };
 
     stream.write_all(&ch).await?;
 
@@ -1130,7 +1149,7 @@ mod tests {
             // 保持连接开着让后续读走超时路径, 不主动关。
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         });
-        let res = fetch_real_server_hello(&addr.to_string()).await;
+        let res = fetch_real_server_hello(&addr.to_string(), false).await;
         assert!(res.is_err(), "只回 ServerHello 的不完整模板必须被拒, 得到: {:?}", res.map(|b| b.len()));
         // connect 已成功 (耗时已记录), 只是模板不完整被拒 → 每主机 connect 耗时必须已写入。
         assert!(
@@ -1375,7 +1394,7 @@ mod tests {
             let _ = sock.read(&mut buf).await;
             let _ = sock.write_all(&unknown_sh).await;
         });
-        let res = fetch_real_server_hello(&addr.to_string()).await;
+        let res = fetch_real_server_hello(&addr.to_string(), false).await;
         assert!(res.is_err(), "未知 key_share group 模板必须被拒: {:?}", res);
     }
 
@@ -1509,7 +1528,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         });
-        let t = fetch_real_server_hello(&addr.to_string())
+        let t = fetch_real_server_hello(&addr.to_string(), false)
             .await
             .expect("多记录 0x17 flight 必须被完整捕获");
         // 扫记录链: 数 0x17 条数与体总长
@@ -1632,6 +1651,93 @@ mod tests {
         let mut short_ch = vec![0x16, 0x03, 0x01, 0x00, 35, 0x01, 0x00, 0x00, 31];
         short_ch.resize(40, 0);
         assert_eq!(client_key_share_groups(&short_ch), None);
+    }
+
+    /// 构造带指定 key_share group/长度的完整 ServerHello flight 模板 (0x16+0x14+0x17,
+    /// key 内容为占位字节) —— select_template 分桶/优先级测试用。
+    fn make_template_with_key_share(group: u16, klen: usize) -> Vec<u8> {
+        let sid = [0x66u8; 32];
+        let mut hs_body = Vec::new();
+        hs_body.extend_from_slice(&[0x03, 0x03]);
+        hs_body.extend_from_slice(&[0u8; 32]); // random
+        hs_body.push(32);
+        hs_body.extend_from_slice(&sid);
+        hs_body.extend_from_slice(&[0x13, 0x01]);
+        hs_body.push(0x00);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&[0x00, 0x33]);
+        exts.extend_from_slice(&((4 + klen) as u16).to_be_bytes());
+        exts.extend_from_slice(&group.to_be_bytes());
+        exts.extend_from_slice(&(klen as u16).to_be_bytes());
+        exts.extend_from_slice(&vec![0u8; klen]);
+        hs_body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        hs_body.extend_from_slice(&exts);
+        let mut t = Vec::new();
+        t.extend_from_slice(&[0x16, 0x03, 0x03]);
+        t.extend_from_slice(&((4 + hs_body.len()) as u16).to_be_bytes());
+        t.push(0x02);
+        t.extend_from_slice(&(hs_body.len() as u32).to_be_bytes()[1..4]);
+        t.extend_from_slice(&hs_body);
+        t.extend_from_slice(&rec(0x14, 1));
+        t.extend_from_slice(&rec(0x17, 64));
+        t
+    }
+
+    /// PC-009: select_template 按客户端 offered 曲线**顺序优先**匹配 ——
+    /// Chrome/FF (预发 [0x11ec, 0x001d]) 在池内有 0x11ec 模板时 100% 拿到 0x11ec;
+    /// 池内无 0x11ec 时回落 0x001d; OkHttp (仅预发 [0x001d]) 绝不拿 0x11ec。
+    #[test]
+    fn select_template_prefers_client_first_offered_group() {
+        let m_tpl = make_template_with_key_share(0x11ec, MLKEM768_CT_LEN + 32);
+        let x_tpl = make_template_with_key_share(0x001d, 32);
+        let templates = vec![x_tpl.clone(), m_tpl.clone()];
+        let m_len = MLKEM768_CT_LEN + 32;
+
+        // Chrome/FF 客户端: 池内有 0x11ec 模板 → 100% 选 0x11ec (与真站反射一致, 零分裂)。
+        let ch_chrome = make_client_hello_with_key_shares(&[0x11ec, 0x001d]);
+        for _ in 0..30 {
+            let i = select_template(&templates, &ch_chrome).expect("应匹配 0x11ec 模板");
+            assert_eq!(key_share_group(&templates[i]), Some((0x11ec, m_len)));
+        }
+        // 池内无 0x11ec 模板 → 按 offered 顺序回落到下一曲线 0x001d。
+        let only_x = vec![x_tpl];
+        for _ in 0..10 {
+            let i = select_template(&only_x, &ch_chrome).expect("应回落 0x001d 模板");
+            assert_eq!(key_share_group(&only_x[i]), Some((0x001d, 32)));
+        }
+        // OkHttp 客户端: 即使池内有 0x11ec 模板也绝不会被选中 (绝不回错曲线)。
+        let ch_ok = make_client_hello_with_key_shares(&[0x001d]);
+        for _ in 0..30 {
+            let i = select_template(&templates, &ch_ok).expect("应匹配 0x001d 模板");
+            assert_eq!(key_share_group(&templates[i]), Some((0x001d, 32)));
+        }
+        // 两路模板都无匹配曲线 → None (调用方现场合成 fallback)。
+        let ch_other = make_client_hello_with_key_shares(&[0x0018]);
+        assert!(select_template(&templates, &ch_other).is_none());
+    }
+
+    /// PC-009 端到端: 缓存命中路径对预发 [0x11ec, 0x001d] 的客户端必须返回 0x11ec 模板
+    /// (独立 HostCacheRegistry 实例, 零网络)。
+    #[test]
+    fn cached_server_hello_matches_mlkem_first_for_chrome_client() {
+        let reg = HostCacheRegistry::new();
+        let host = "camo-mlkem.example.com";
+        reg.install_templates_for(
+            host,
+            vec![
+                make_template_with_key_share(0x001d, 32),
+                make_template_with_key_share(0x11ec, MLKEM768_CT_LEN + 32),
+            ],
+        );
+        let ch = make_client_hello_with_key_shares(&[0x11ec, 0x001d]);
+        let (flight, _random) = reg
+            .get_server_hello_from_cached(host, &ch, None)
+            .expect("缓存命中");
+        assert_eq!(
+            key_share_group(&flight),
+            Some((0x11ec, MLKEM768_CT_LEN + 32)),
+            "Chrome 客户端必须 100% 拿到 0x11ec ServerHello"
+        );
     }
 
     // ── P1-6: 基于独立 HostCacheRegistry 实例的隔离单测 (完全不碰全局 HOST_CACHES) ──

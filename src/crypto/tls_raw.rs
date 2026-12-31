@@ -20,21 +20,31 @@
 //! OkHttp 无 MLKEM (仅 X25519/P256/P384) —— 为让 ServerHello 模板对它也自洽, 模板 fetch 改用
 //! OkHttp CH (曲线 = 所有 profile 交集), 得 X25519 模板, 对 Chrome/FF/OkHttp 全部一致。
 
+use arc_swap::ArcSwap;
 use rand::RngExt;
 use ring::agreement::{self, EphemeralPrivateKey};
 use ring::rand::SystemRandom;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
+use tracing::warn;
 
 use super::tls_parse;
 
 /// 自定义 ClientHello 模板 (捕获的真实浏览器指纹, 见 `mirage tls-capture` / API)。
-/// 启动时若配置 `client_hello_template` 则装入; 之后 [`build_client_hello_with_random`]
+/// 启动时若配置 `client_hello_template` 则装入; 支持热重载原子换装/清空 (与
+/// `cipher::PADDING_SCHEME` 同模式, 免重启)。之后 [`build_client_hello_with_random`]
 /// 用它替代内置 Chrome/FF/OkHttp 轮换 (仍替换 random/session_id/SNI 三处动态字段)。
-static CUSTOM_TEMPLATE: OnceLock<Vec<u8>> = OnceLock::new();
+static CUSTOM_TEMPLATE: LazyLock<ArcSwap<Option<Vec<u8>>>> =
+    LazyLock::new(|| ArcSwap::from_pointee(None));
 
-/// 装入自定义模板. 启动调一次; 幂等 (重复设置忽略)。
+/// 装入自定义模板 (原子热换装)。启动调一次; 配置热重载时可重复调用切换生效。
 pub fn set_custom_template(bytes: Vec<u8>) {
-    let _ = CUSTOM_TEMPLATE.set(bytes);
+    CUSTOM_TEMPLATE.store(Arc::new(Some(bytes)));
+}
+
+/// 清空自定义模板 → 回落内置指纹轮换 (配置移除 `client_hello_template` 热重载时调)。
+pub fn clear_custom_template() {
+    CUSTOM_TEMPLATE.store(Arc::new(None));
 }
 
 const GREASE_VALUES: &[u16] = &[
@@ -156,6 +166,26 @@ fn p256_public_key() -> [u8; 65] {
         }
     }
     let mut out = [0u8; 65];
+    rand::fill(&mut out);
+    out[0] = 0x04;
+    out
+}
+
+/// 生成一个**合法**的 P-384 公钥 (97B 未压缩点 `0x04 || X || Y`, 在曲线上)。
+/// 供模板回放刷新 key_share P-384 (0x0018, 97B) 条目用 (未来 Chrome 演进可能预发)。
+/// 同 [`p256_public_key`]: ring 生成实际不会失败, 失败退回结构占位保不 panic。
+fn p384_public_key() -> [u8; 97] {
+    let rng = SystemRandom::new();
+    if let Ok(private) = EphemeralPrivateKey::generate(&agreement::ECDH_P384, &rng) {
+        if let Ok(pk) = private.compute_public_key() {
+            if pk.as_ref().len() == 97 {
+                let mut out = [0u8; 97];
+                out.copy_from_slice(pk.as_ref());
+                return out;
+            }
+        }
+    }
+    let mut out = [0u8; 97];
     rand::fill(&mut out);
     out[0] = 0x04;
     out
@@ -613,7 +643,7 @@ pub fn build_client_hello_with_random(
     client_random: &[u8; 32],
 ) -> Vec<u8> {
     // 配了自定义模板 -> 复刻真实抓包指纹 (替换 SNI/session_id/random)。模板异常时落回内置轮换保连通。
-    if let Some(tpl) = CUSTOM_TEMPLATE.get() {
+    if let Some(tpl) = CUSTOM_TEMPLATE.load().as_ref() {
         if let Some(ch) = build_from_template(tpl, server_name.as_bytes(), session_id, client_random) {
             return ch;
         }
@@ -742,8 +772,70 @@ pub fn build_from_template(
         return None;
     }
     let cipher_grease_off = if cs_len >= 2 { Some(76 + 2) } else { None };
+    // 扩展区每连接随机洗牌 (PC-009, 复刻 Chrome 110+ 每连接随机 JA3): 首尾 GREASE 书挡、
+    // 0x0015 padding 与 0x0029 (入口已拦截) 保持原索引位, 其余普通扩展槽随机重排 ——
+    // 否则捕获模板的扩展顺序跨连接恒定 = 易被识别为静态重放。
+    shuffle_extension_slots(&mut out, new_ext_start, new_ext_end);
     refresh_dynamic_fields(&mut out, new_ext_start, new_ext_end, cipher_grease_off);
     Some(out)
+}
+
+/// 扩展槽每连接随机洗牌 (等长重排: 总长度、三层长度字段与 JA4 均不变; JA3 因扩展
+/// 顺序变化而自然随机)。规则 (PC-009):
+/// - 首/尾 GREASE 书挡扩展保持原索引位不动;
+/// - `0x0015` (padding) 若存在保持原位 (原相对尾位) 不动;
+/// - `0x0029` (pre_shared_key, 入口已拦截) 不动;
+/// - 其余普通扩展槽随机重排, 使每次握手 JA3 自然随机变化、JA4 恒定 (JA4 按排序集计扩展)。
+fn shuffle_extension_slots(out: &mut Vec<u8>, ext_start: usize, ext_end: usize) {
+    let mut slots: Vec<(usize, usize)> = Vec::new(); // (起始偏移, 总长)
+    if !tls_parse::walk_extensions(out, ext_start, ext_end, |ext| {
+        slots.push((ext.offset, 4 + ext.data.len()));
+    }) {
+        return; // 扩展链畸形/不恰好走到 ext_end: 不洗 (安全退回)
+    }
+    let n = slots.len();
+    if n < 2 {
+        return;
+    }
+    let type_at = |i: usize| u16::from_be_bytes([out[slots[i].0], out[slots[i].0 + 1]]);
+    let mut pinned = vec![false; n];
+    if is_grease_val(type_at(0)) {
+        pinned[0] = true; // 首 GREASE 书挡
+    }
+    if is_grease_val(type_at(n - 1)) {
+        pinned[n - 1] = true; // 尾 GREASE 书挡
+    }
+    let types: Vec<u16> = (0..n).map(type_at).collect();
+    for (i, &t) in types.iter().enumerate() {
+        if t == 0x0015 || t == 0x0029 {
+            pinned[i] = true; // padding 留尾 / PSK 已拦截, 均不动
+        }
+    }
+    let mut movable: Vec<usize> = (0..n).filter(|i| !pinned[*i]).collect();
+    if movable.len() < 2 {
+        return;
+    }
+    let mut rng = rand::rng();
+    for i in (1..movable.len()).rev() {
+        movable.swap(i, rng.random_range(0..=i));
+    }
+    // 按新顺序重建扩展区 (槽多重集不变 → 总长不变, 三层长度字段无需再修)。
+    let mut order = Vec::with_capacity(n);
+    let mut mi = 0;
+    for (i, &p) in pinned.iter().enumerate() {
+        if p {
+            order.push(i);
+        } else {
+            order.push(movable[mi]);
+            mi += 1;
+        }
+    }
+    let mut area = Vec::with_capacity(ext_end - ext_start);
+    for &i in &order {
+        let (off, len) = slots[i];
+        area.extend_from_slice(&out[off..off + len]);
+    }
+    out.splice(ext_start..ext_end, area);
 }
 
 /// 就地刷新 ClientHello 模板里的"动态字段" (全部**等长**替换, 不动任何长度字段,
@@ -762,14 +854,17 @@ fn refresh_dynamic_fields(
     ext_end: usize,
     cipher_grease_off: Option<usize>,
 ) {
-    // 内容位 GREASE (versions/groups/key_share 首条目) 共用一个刷新值 ——
-    // 与 build_chromium/build_okhttp 的 groups==key_share 约束一致。
-    let g_content = get_grease();
+    // 各槽取**独立随机** GREASE 值 (与真 BoringSSL/Chrome 一致): cipher 首槽 /
+    // supported_versions / supported_groups+key_share 各自独立 (仅后者两者共享同一值,
+    // 与 build_chromium/build_okhttp 的 groups==key_share 约束一致)。
+    let g_cipher = get_grease();
+    let g_sv = get_grease();
+    let g_groups_ks = get_grease();
 
     // cipher 首槽 GREASE (偏移固定, 等长替换)
     if let Some(off) = cipher_grease_off {
         if off + 2 <= out.len() && is_grease_val(u16::from_be_bytes([out[off], out[off + 1]])) {
-            out[off..off + 2].copy_from_slice(&g_content.to_be_bytes());
+            out[off..off + 2].copy_from_slice(&g_cipher.to_be_bytes());
         }
     }
 
@@ -823,16 +918,16 @@ fn refresh_dynamic_fields(
         match s.etype {
             // key_share: 每条目换全新合法临时公钥 (等长替换)。
             0x0033 if d + l <= out.len() => {
-                refresh_key_share_list(&mut out[d..d + l], g_content);
+                refresh_key_share_list(&mut out[d..d + l], g_groups_ks);
             }
             // supported_groups: data = [list_len 2][groups...], 首条目 (GREASE)
             // 在 d+2 —— 与 key_share 共用刷新值。
             0x000a if l >= 4 && is_grease_val(u16::from_be_bytes([out[d + 2], out[d + 3]])) => {
-                out[d + 2..d + 4].copy_from_slice(&g_content.to_be_bytes());
+                out[d + 2..d + 4].copy_from_slice(&g_groups_ks.to_be_bytes());
             }
-            // supported_versions 首条目 GREASE (data: [len][ver...])。
+            // supported_versions 首条目 GREASE (data: [len][ver...]) —— 独立随机值。
             0x002b if l >= 3 && is_grease_val(u16::from_be_bytes([out[d + 1], out[d + 2]])) => {
-                out[d + 1..d + 3].copy_from_slice(&g_content.to_be_bytes());
+                out[d + 1..d + 3].copy_from_slice(&g_sv.to_be_bytes());
             }
             // ECH: 随机化 enc + payload。
             0xfe0d if d + l <= out.len() => {
@@ -844,7 +939,11 @@ fn refresh_dynamic_fields(
 }
 
 /// 把 key_share 扩展 data (list_len + 条目序列) 里的每个条目换成全新合法临时
-/// 公钥 (等长替换)。GREASE 首条目换值; 不支持的 group/长度保持原样。
+/// 公钥 (等长替换)。GREASE 首条目换值; 不支持的 group/长度保持原样 (未知非 GREASE
+/// 曲线一次性 warn, 防静默重放静态公钥)。
+/// 未知非 GREASE 曲线仅告警一次 (进程级), 防模板回放热路径刷屏。
+static UNKNOWN_KEY_SHARE_GROUP_WARNED: AtomicBool = AtomicBool::new(false);
+
 fn refresh_key_share_list(data: &mut [u8], grease_shared: u16) {
     if data.len() < 2 {
         return;
@@ -868,19 +967,32 @@ fn refresh_key_share_list(data: &mut [u8], grease_shared: u16) {
         match (group, klen) {
             (0x001d, 32) => key.copy_from_slice(&x25519_public_key()),
             (0x0017, 65) => key.copy_from_slice(&p256_public_key()),
+            (0x0018, 97) => key.copy_from_slice(&p384_public_key()),
             (0x11ec, HYBRID_KEYSHARE_LEN) => {
                 key[..MLKEM768_EK_LEN].copy_from_slice(&mlkem768_valid_encap_key());
                 key[MLKEM768_EK_LEN..].copy_from_slice(&x25519_public_key());
             }
-            _ => {}
+            _ => {
+                // 未知非 GREASE 曲线 (未来 Chrome 演进): 保持原字节但**一次性**告警 ——
+                // 防静默跨连接重放未来新曲线的静态公钥 (被动指纹)。
+                if !is_grease_val(group)
+                    && !UNKNOWN_KEY_SHARE_GROUP_WARNED.swap(true, Ordering::Relaxed)
+                {
+                    warn!(
+                        "tls_raw: template key_share has unknown non-GREASE group 0x{group:04x} (len {klen}); \
+                         keeping its static key bytes - consider updating Mirage curve support"
+                    );
+                }
+            }
         }
         p += 4 + klen;
     }
 }
 
-/// 随机化 ECH (0xfe0d) 的 enc + payload (等长)。结构:
+/// 随机化 ECH (0xfe0d) 的 config_id + enc + payload (等长)。结构:
 /// `[type 1][kdf 2][aead 2][cid 1][enc_len 2][enc N][payload_len 2][payload M]`
-/// (build_chromium/build_firefox 的 ECH 均此布局)。
+/// (build_chromium/build_firefox 的 ECH 均此布局)。enc 为 32B 时用真 X25519
+/// 公钥 (RFC 9180 DHKEM(X25519) 合法公钥, MSB 恒 0)。
 fn refresh_ech_payload(data: &mut [u8]) {
     // 最小结构: 1+2+2+1+2+2 = 10B (enc_len=0, payload_len=0)
     if data.len() < 10 {
@@ -897,7 +1009,15 @@ fn refresh_ech_payload(data: &mut [u8]) {
     if payload_start + payload_len > data.len() {
         return;
     }
-    rand::fill(&mut data[enc_start..payload_len_off]);
+    // config_id (data[5], 1B) 每连接随机化。
+    rand::fill(&mut data[5..6]);
+    // enc: 32B 时用真 X25519 公钥 (RFC 9180 DHKEM(X25519) 合法公钥, MSB 恒 0 ——
+    // 纯随机字节约 50% MSB=1, 单包即可被被动 DPI 识破); 其他长度保持随机。
+    if enc_len == 32 {
+        data[enc_start..payload_len_off].copy_from_slice(&x25519_public_key());
+    } else {
+        rand::fill(&mut data[enc_start..payload_len_off]);
+    }
     rand::fill(&mut data[payload_start..payload_start + payload_len]);
 }
 
@@ -1424,5 +1544,189 @@ mod template_tests {
         // 255B 边界内仍可用
         let max_sni = vec![b'a'; 255];
         assert!(build_from_template(&tpl, &max_sni, &sid1, &rnd1).is_some());
+    }
+
+    // ── PC-009: 扩展洗牌 / 独立 GREASE / ECH 真 X25519 / P-384 / ArcSwap 热替换 ──────
+
+    /// 收集扩展链上的全部扩展类型序列 (保持顺序)。
+    fn ext_type_seq(ch: &[u8]) -> Vec<u16> {
+        let view = tls_parse::parse_client_hello(ch).expect("合法 CH");
+        let mut out = Vec::new();
+        let ok = tls_parse::walk_extensions(ch, view.extensions_start, view.extensions_end, |ext| {
+            out.push(ext.ext_type);
+        });
+        assert!(ok, "扩展链必须恰好走到 ext_end");
+        out
+    }
+
+    /// PC-009: 模板回放扩展顺序每连接随机变化 (JA3 随机化), 但 JA4 恒定、
+    /// 首尾 GREASE 书挡与 0x0015 padding 保持原索引位不动。
+    #[test]
+    fn build_from_template_shuffles_extension_order_preserving_ja4_and_bookends() {
+        let tpl = build_chromium(b"example.com", &[0x11u8; 32], &[0x22u8; 32]);
+        let sid = [0xABu8; 32];
+        let rnd = [0xCDu8; 32];
+        let base_seq = ext_type_seq(&tpl);
+        assert!(is_grease_val(base_seq[0]) && is_grease_val(*base_seq.last().unwrap()));
+
+        let mut seqs = Vec::new();
+        for _ in 0..20 {
+            let out = build_from_template(&tpl, b"apple.com", &sid, &rnd).expect("replay");
+            // JA4 恒定 (扩展按排序集计, 洗牌不影响)。
+            assert_eq!(ja4(&tpl), ja4(&out), "JA4 must stay constant across replays");
+            let seq = ext_type_seq(&out);
+            // 槽多重集不变 (等长重排, 只换顺序; GREASE 书挡值会被刷新, 排除后比较)。
+            let mut sorted: Vec<u16> = seq.iter().copied().filter(|t| !is_grease_val(*t)).collect();
+            sorted.sort_unstable();
+            let mut base_sorted: Vec<u16> = base_seq.iter().copied().filter(|t| !is_grease_val(*t)).collect();
+            base_sorted.sort_unstable();
+            assert_eq!(sorted, base_sorted, "扩展多重集不变");
+            // 首尾 GREASE 书挡保持原索引位不动。
+            assert!(is_grease_val(seq[0]) && is_grease_val(*seq.last().unwrap()));
+            seqs.push(seq);
+        }
+        // 跨连接扩展顺序必须变化 (否则 = 静态重放指纹)。
+        assert!(
+            seqs.windows(2).any(|w| w[0] != w[1]),
+            "回放扩展顺序必须每连接随机变化"
+        );
+    }
+
+    /// PC-009: 模板回放后各槽 GREASE 取独立随机值 —— cipher 首槽 /
+    /// supported_versions / supported_groups+key_share 独立 (仅 groups==key_share 共享)。
+    #[test]
+    fn build_from_template_uses_independent_grease_values() {
+        let tpl = build_chromium(b"example.com", &[0x11u8; 32], &[0x22u8; 32]);
+        let sid = [0xABu8; 32];
+        let rnd = [0xCDu8; 32];
+        let mut saw_independent = false;
+        for _ in 0..10 {
+            let out = build_from_template(&tpl, b"apple.com", &sid, &rnd).expect("replay");
+            let g_cipher = u16::from_be_bytes([out[78], out[79]]); // cipher 首槽
+            let g_sv = first_version_grease(&out);
+            let g_groups = first_group_value(&out).expect("supported_groups");
+            let ks_first = key_share_entries(&out).into_iter().next().expect("key_share 首条目");
+            assert!(is_grease_val(g_cipher) && is_grease_val(g_sv) && is_grease_val(g_groups));
+            // groups 与 key_share 必须共享同一 GREASE 值 (真浏览器约束)。
+            assert_eq!(g_groups, ks_first.0, "groups 与 key_share 共用同一 GREASE");
+            // versions 与 groups/key_share 独立 (跨迭代至少出现一次不等)。
+            if g_sv != g_groups {
+                saw_independent = true;
+            }
+        }
+        assert!(saw_independent, "supported_versions GREASE 必须独立于 groups/key_share");
+    }
+
+    /// supported_versions (0x002b) 首条目 GREASE 值 (data: [len][ver...], 首 ver 在 d+1)。
+    fn first_version_grease(ch: &[u8]) -> u16 {
+        let view = tls_parse::parse_client_hello(ch).expect("合法 CH");
+        let mut found = None;
+        let _ = tls_parse::walk_extensions(ch, view.extensions_start, view.extensions_end, |ext| {
+            if ext.ext_type == 0x002b && ext.data.len() >= 3 {
+                found = Some(u16::from_be_bytes([ext.data[1], ext.data[2]]));
+            }
+        });
+        found.expect("supported_versions 扩展")
+    }
+
+    /// PC-009: ECH (0xfe0d) 32B `enc` 刷新后必须是真 X25519 公钥 (MSB == 0),
+    /// 且 config_id 每连接随机化。
+    #[test]
+    fn template_replay_ech_enc_uses_valid_x25519() {
+        let tpl = build_chromium(b"example.com", &[0x11u8; 32], &[0x22u8; 32]);
+        let sid = [0xABu8; 32];
+        let rnd = [0xCDu8; 32];
+        let ech_of = |ch: &[u8]| -> (Vec<u8>, Vec<u8>) {
+            // (config_id, enc)
+            let view = tls_parse::parse_client_hello(ch).expect("合法 CH");
+            let mut found = None;
+            let _ = tls_parse::walk_extensions(ch, view.extensions_start, view.extensions_end, |ext| {
+                if ext.ext_type == 0xfe0d && ext.data.len() >= 40 {
+                    let enc_len = u16::from_be_bytes([ext.data[6], ext.data[7]]) as usize;
+                    assert_eq!(enc_len, 32);
+                    found = Some((ext.data[5], ext.data[8..40].to_vec()));
+                }
+            });
+            let (cid, enc) = found.expect("ECH 扩展 (enc 32B)");
+            (vec![cid], enc)
+        };
+        let mut cid_set = std::collections::HashSet::new();
+        for _ in 0..10 {
+            let out = build_from_template(&tpl, b"apple.com", &sid, &rnd).expect("replay");
+            let (cid, enc) = ech_of(&out);
+            assert_eq!(enc[31] & 0x80, 0, "ECH enc 32B 必须是真 X25519 公钥 (MSB==0)");
+            cid_set.insert(cid);
+        }
+        assert!(cid_set.len() > 1, "config_id 必须每连接随机化");
+    }
+
+    /// PC-009: key_share P-384 (0x0018, 97B) 条目刷新为合法曲线点 (ring 校验)。
+    #[test]
+    fn template_replay_refreshes_p384_key_share() {
+        // 造一个含 P-384 占位条目的最小合法 CH 模板。
+        let sid0 = [0x11u8; 32];
+        let rnd0 = [0x22u8; 32];
+        let mut list = Vec::new();
+        list.extend_from_slice(&0x0018u16.to_be_bytes());
+        list.extend_from_slice(&97u16.to_be_bytes());
+        list.extend_from_slice(&[0u8; 97]); // 占位 (非曲线点)
+        let mut ks_data = (list.len() as u16).to_be_bytes().to_vec();
+        ks_data.extend_from_slice(&list);
+        let exts = vec![
+            sni_ext(b"example.com"),
+            ext(0x0033, &ks_data),
+        ];
+        let tpl = assemble(&sid0, &rnd0, &[0x13, 0x01], &concat_exts(&exts));
+
+        let out = build_from_template(&tpl, b"apple.com", &[0xABu8; 32], &[0xCDu8; 32])
+            .expect("replay");
+        let entries = key_share_entries(&out);
+        let p384 = entries.iter().find(|(g, _)| *g == 0x0018).expect("P-384 条目");
+        assert_eq!(p384.1.len(), 97);
+        assert_eq!(p384.1[0], 0x04, "未压缩点前缀");
+        assert_ne!(&p384.1[..], &[0u8; 97], "占位字节必须被刷新");
+        // ring 曲线检查: 刷新后的点必须在 P-384 曲线上。
+        let rng = ring::rand::SystemRandom::new();
+        let priv_key =
+            ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P384, &rng).unwrap();
+        let unparsed = ring::agreement::UnparsedPublicKey::new(&ring::agreement::ECDH_P384, &p384.1);
+        ring::agreement::agree_ephemeral(priv_key, &unparsed, |shared| shared.len())
+            .expect("P-384 公钥必须在曲线上 (ring 检查)");
+    }
+
+    /// 拼接扩展字节串 (测试用)。
+    fn concat_exts(exts: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for e in exts {
+            out.extend_from_slice(e);
+        }
+        out
+    }
+
+    /// PC-009: CUSTOM_TEMPLATE ArcSwap 热替换与清空 (免重启); 非法模板自动回落内置轮换。
+    #[test]
+    fn custom_template_hot_swap_and_clear() {
+        let sid = [0x7Bu8; 32];
+        let rnd = [0x8Cu8; 32];
+        let tpl = build_chromium(b"template.example.com", &sid, &rnd);
+        // 热装入: 出站握手复刻模板指纹 (JA4 一致; SNI 被替换但 JA4 排除 SNI 内容)。
+        set_custom_template(tpl.clone());
+        let out = build_client_hello_with_random("camo.example.com", &sid, &rnd);
+        assert_eq!(ja4(&out), ja4(&tpl), "自定义模板必须生效 (JA4 复刻)");
+        // 热替换: 换另一个模板同样生效。
+        let tpl2 = build_firefox(b"tpl2.example.com", &sid, &rnd);
+        set_custom_template(tpl2.clone());
+        let out2 = build_client_hello_with_random("camo.example.com", &sid, &rnd);
+        assert_eq!(ja4(&out2), ja4(&tpl2), "热替换必须生效");
+        // 非法模板: 自动回落内置轮换 (不 panic, 仍产出合法 CH)。
+        set_custom_template(vec![0u8; 80]);
+        let out3 = build_client_hello_with_random("camo.example.com", &sid, &rnd);
+        assert!(tls_parse::parse_client_hello(&out3).is_some(), "非法模板必须回落内置轮换");
+        // 清空: 回落内置轮换。
+        clear_custom_template();
+        let out4 = build_client_hello_with_random("camo.example.com", &sid, &rnd);
+        assert!(tls_parse::parse_client_hello(&out4).is_some());
+        // 清理全局状态, 避免污染其他测试。
+        clear_custom_template();
     }
 }

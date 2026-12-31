@@ -2214,6 +2214,54 @@ mod pool_handshake_tests {
             "记录数超限必须报错, 实际: {err}"
         );
     }
+
+    /// PC-009: ~1210B X25519MLKEM768 (0x11ec) ServerHello flight 必须无障碍解析 ——
+    /// 服务端模板池双路拉取后, 伪装站支持 ML-KEM 时客户端会收到 ~1210B ServerHello
+    /// (record ~1215B << MAX_HANDSHAKE_RECORD_LEN = 16640), 不得被任何常量误杀。
+    #[tokio::test]
+    async fn read_server_handshake_parses_large_mlkem_serverhello() {
+        let random = [0x5au8; 32];
+        // ServerHello body: version/random/sid(32B)/cipher/compression + key_share(0x11ec, 1120B)。
+        let mut hs_body = vec![0x03, 0x03];
+        hs_body.extend_from_slice(&random);
+        hs_body.push(32); // session_id len
+        hs_body.extend_from_slice(&[0x99u8; 32]);
+        hs_body.extend_from_slice(&0x1301u16.to_be_bytes());
+        hs_body.push(0); // compression
+        const KLEN: usize = 1088 + 32; // ML-KEM-768 ct + X25519 pk
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&[0x00, 0x33]);
+        exts.extend_from_slice(&((4 + KLEN) as u16).to_be_bytes());
+        exts.extend_from_slice(&[0x11, 0xec]);
+        exts.extend_from_slice(&(KLEN as u16).to_be_bytes());
+        exts.extend_from_slice(&[0x77; KLEN]);
+        hs_body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        hs_body.extend_from_slice(&exts);
+
+        let mut flight = Vec::new();
+        let mut hs = vec![0x02u8];
+        hs.extend_from_slice(&(hs_body.len() as u32).to_be_bytes()[1..4]);
+        hs.extend_from_slice(&hs_body);
+        flight.extend_from_slice(&[0x16, 0x03, 0x03]);
+        flight.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        flight.extend_from_slice(&hs);
+        assert!(
+            (1200..=1250).contains(&flight.len()),
+            "0x11ec ServerHello record 应 ~1210B, 实际 {}",
+            flight.len()
+        );
+        // CCS + 首条加密记录。
+        flight.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        flight.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x10]);
+        flight.extend_from_slice(&[0xaa; 16]);
+
+        let mut cursor = Cursor::new(flight);
+        let handshake = read_server_handshake(&mut cursor)
+            .await
+            .expect("~1210B 0x11ec ServerHello flight 必须无障碍解析");
+        assert_eq!(handshake.server_random, random);
+        assert_eq!(handshake.cipher_suite, 0x1301);
+    }
 }
 
 #[cfg(test)]
