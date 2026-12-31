@@ -16,6 +16,7 @@
 | `PC-005` | v0.16.x | 历史 | Class 0/扩展 | 实验性 QUIC Model X 传输 + SPKI Pinning + Salamander 混淆 | 可选 |
 | `PC-006` | v0.18.0 | 2026-12-30 | Class 0 | 单 `0x17` 模板合并、移动网 8–12s 超时抖动与弱网四项优化 | 否（全兼容） |
 | `PC-007` | v0.18.1-dev | 2026-12-30 | Class 0 | 低配硬件精简（Feature-gate / `TieredBuf` / 动态 WarmPool / IPv6 fail-closed / `CredConnGuard`） | 否（全兼容） |
+| `PC-008` | v0.18.1-dev | 2026-12-30 | Class 1 | `proto_ver = 0x03` 统一加密能力协商 Phase 1（`CAP_REQ`/`CAP_ACK` 单轮协商） | 渐进（客户端全支持 / 服务端灰度） |
 
 ---
 
@@ -78,12 +79,29 @@
   6. **Per-credential 并发上限**：`tuning.max_connections_per_user`（默认 512，0=不限）+ RAII `CredConnGuard`。
 - **关联代码**：`Cargo.toml`、`src/proxy/relay_buf.rs`、`src/proxy/pool.rs`、`src/proxy/tunnel.rs`、`src/proxy/sniff.rs`、`src/proxy/transparent.rs`、`ebpf-src/tc_divert.c`、`src/proxy/mirage_server/mod.rs`。
 
+### PC-008 — `proto_ver = 0x03` 统一加密能力协商（Class 1 标准扩展 Phase 1）
+- **版本 / 级别**：v0.18.1-dev（未发版）/ `Class 1`（零断代，服务端 `tuning.cap_negotiation` 灰度控制，Phase 1 默认 `false`）
+- **动机**：避免继续用零散哨兵字节（`0xFF` CIPHER_NEGO、`0xC1` CLIENT_INFO、`0x00`/`0x01` UDP 哨兵）堆叠状态机与多轮往返；未来所有 Class 1 扩展（tls_padding 动态开启、空闲 reap 对齐、UDP-over-QUIC 能力位）不再升 `proto_ver`。
+- **变更内容**（全部在 L4 Bootstrap ChaCha20 AEAD 加密信道内，R1 零明文指纹 —— ClientHello / ServerHello / `fake_client_tail` 一字不改）：
+  1. 服务端 `tuning.cap_negotiation = true` 时 TIME_SYNC 第 2 字节广播 `proto_ver = 0x03`；收首帧仍按首字节分派（`0xFE` 进 `CAP_REQ`、`0xFF` 进旧 `CIPHER_NEGO`、`0x00..=0x02` 直进业务），`probe.rs` 等跳过协商路径无缝通过；
+  2. 新帧格式：`CAP_REQ (C→S) = [0xFE][ver=0x01][client_caps: u32 BE][tlv_len: u16 BE][TLVs]`，`CAP_ACK (S→C) = [0xFD][ver=0x01][agreed_caps: u32 BE][tlv_len: u16 BE][TLVs]`；固定 8B 头 + 有界 TLV（`MAX_CAP_TLV_LEN = 512`，超限/截断 fail-closed）；TLV `0x01` = CLIENT_VERSION（UTF-8 ≤ 32B，替代独立 `0xC1` 帧），TLV `0x02` = IDLE_REAP_SECS（2B u16 BE，服务端钳制 `[60..=300]` 回传生效值）；
+  3. 能力位：Bit0 `CAP_AES256GCM`（取代旧 CIPHER_NEGO 的单轮 rekey）、Bit1 `CAP_TLS_PADDING`（命中后 `CryptoWriter::set_padding` 对后续业务帧动态整形）、Bit2 `CAP_IDLE_HINT`（服务端刷新 first_chunk deadline，客户端 `max_age_sec` 严格小于生效 reap，消除 low_end 冷重建）、Bit3 `CAP_UDP_FRAMED_V2`（预留，Phase 1 不开启）；
+  4. 铁律：`agreed_caps = client_caps & server_caps`；客户端强制校验 `(agreed_caps & !client_caps) == 0`（违者 fail-closed）；未知能力位与未知 TLV type 静默跳过（仍校验边界）；确定性状态切换顺序（rekey → padding → deadline/max_age → 版本登记）两端一致；
+  5. 客户端**无条件支持** `0x01`/`0x02`/`>= 0x03`（`process_time_sync_frame_for` 按 proto_ver 分派 `TimeSyncMode::{Legacy, Agility, Cap}`，`0x00`/非法长度 fail-closed）；`Agility` 保留旧 CIPHER_NEGO/CIPHER_ACK 路径不动。
+- **定长指纹消除（OpenGFW v0.4.3 实测修复，零协议断代）**：实测发现 `proto_ver = 0x03` 握手后紧跟 `fake_client_tail` CCS 的 4 字节流长度序列恒为定长常量 `[80, 32, 44, 35]`（fake_client_tail 80B / TIME_SYNC 32B / CAP_REQ 44B / CAP_ACK 35B），极易被针对 Mirage 的专用规则直接指纹化。消除措施（老模式 `0x01`/`0x02` 路径零改动）：
+  1. `CAP_REQ` / `CAP_ACK` 在 `MAX_CAP_TLV_LEN` 预算允许时追加随机 `TLV 0x00: PADDING`（`16..=128B` 真随机字节；收端按未知 TLV type 静默忽略、仍校验边界，前向兼容所有 `0x03` 对端），随机散布控制帧密文长度；
+  2. `cap_negotiation` 开启（`proto_ver = 0x03`）且服务端未启用全局 `tls_padding` 时，`TIME_SYNC` 改用单条 TLS 1.3 记录 `[10B 帧][0x17][随机 8..=120B 尾零]`（密文记录 `32B` → `40..=152B` 随机散布）；收端 `CryptoReader` 恒剥尾零还原原 10B 帧；
+  3. `CryptoWriter::set_padding(true)` 动态启用（off → on）时重置 `records_sent`，确保后续业务帧（目标头 + 内层 TLS ClientHello）完整享受全部 `DEFAULT_PAD_SCHEME` 整形槽位（不被此前 `TIME_SYNC`/`CAP_REQ`/`CAP_ACK` 占用前几槽）。
+- **兼容验证**：老客户端（仅认 `0x01|0x02`）↔ 老服务端（`cap_negotiation = false`）零改动互通；新客户端 ↔ 老模式服务端（`0x01`/`0x02`）无缝回落；`tests/test_cap_negotiation_e2e.rs` 覆盖三类组合 + `tests/test_cipher_agility.rs` 旧路径回归 + `src/crypto/cap.rs` 单测（编解码往返/未知位剔除/截断与非法长度 fail-closed/reap 钳制边界）。
+- **灰度节奏**：Phase 1 服务端默认关 + 客户端全支持 → Phase 2 三端覆盖 ≥ 2 小版本 → Phase 3 服务端默认开（见 `docs/PROTOCOL.md` §5.2.5）。
+- **关联代码**：`src/crypto/cap.rs`、`src/crypto/aead.rs`（`set_padding` 放开 `pub(crate)`）、`src/proxy/mirage_server/control.rs`、`src/proxy/pool.rs`、`src/proxy/tunnel.rs`、`src/config.rs`、`src/startup.rs`、`src/config_watcher.rs`。
+
 ---
 
 ## 待评估队列（未来 Class 1 / Class 2 候选）
 
 以下项目已在审计中识别，**尚未改动线协议**，待排期按 `docs/PROTOCOL.md` §5 流程立项：
 
-1. **Class 1**：启用 `proto_ver = 0x03` 加密能力帧，协商自动开启 `tls_padding`、`CAP_IDLE_HINT` 与 UDP-over-QUIC。
+1. ~~**Class 1**：启用 `proto_ver = 0x03` 加密能力帧，协商自动开启 `tls_padding`、`CAP_IDLE_HINT` 与 UDP-over-QUIC。~~ 已落地 Phase 1（AES rekey / `tls_padding` 动态开启 / `CAP_IDLE_HINT`），见 `PC-008`；`CAP_UDP_FRAMED_V2`（Bit3）与 UDP-over-QUIC 仍待后续 Phase。
 2. **Class 2（Gen 3 候选）**：凭据加载期一次性 KDF 拉伸 + 每入站盐（修复 H-1 离线弱口令穷举）+ PFS 默认开启（修复 H-2）+ 重放摘要持久化/首跳后收紧容差（H-3）。
 3. **Class 0**：多 `camouflage_host` 自动轮换 + `cam_rtt == 0` 保守延迟地板（M-1）；QUIC 服务端接入 `CredConnGuard`。

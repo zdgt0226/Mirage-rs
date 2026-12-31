@@ -155,6 +155,7 @@
 
 1. **服务端通告与兼容守门**：
    - `TIME_SYNC` 第 2 字节广播 `proto_ver = 0x03`（由服务端 `tuning.cap_negotiation` 灰度控制；Phase 1 默认 `false`，避免现网仅认 `0x01|0x02` 的 v0.15–v0.18.0 客户端 fail-closed 拒连）。
+   - `cap_negotiation` 开启（`proto_ver = 0x03`）且服务端未启用全局 `tls_padding` 时，`TIME_SYNC` 以**单条 TLS 1.3 记录随机尾零填充**发送：`[10B 帧][0x17][随机 8..=120B 尾零]`，密文记录长度随机散布于 `40..=152B`，消灭 `32B` 定长指纹（OpenGFW v0.4.3 实测 `[80, 32, 44, 35]` 控制帧定长序列）；收端 `CryptoReader` 恒剥尾零还原原 10B 帧，零协议断代。`cap_negotiation` 关闭（`0x01`/`0x02`）或全局 `tls_padding` 开启时保持原发送路径不变。
    - 新客户端无条件接受 `0x01`、`0x02` 与 `>= 0x03`；服务端收首帧仍按首字节分派（`0xFE` 进 `CAP_REQ`、`0xFF` 进旧 `CIPHER_NEGO`、`0x00..=0x02` 直进业务），确保 `probe.rs` 等跳过协商的路径无缝通过。
 2. **精确帧格式（Bootstrap ChaCha20 信道内，固定 8B 头 + 有界 TLV）**：
    ```text
@@ -169,11 +170,12 @@
    - `Bit 1`（`1 << 1`）：`CAP_TLS_PADDING` — 双方自动对后续数据帧开启 TLS 1.3 原生尾零整形。
    - `Bit 2`（`1 << 2`）：`CAP_IDLE_HINT` — 协商暖池空闲超时，对齐客户端 `max_age` 与服务端 `first_chunk` deadline。
    - `Bit 3`（`1 << 3`）：`CAP_UDP_FRAMED_V2`（预留）— 显式 2B UDP 控制帧头，淘汰 `0x00`/`0x01` 单字节哨兵。
+   - `TLV 0x00`：`PADDING`（任意长度真随机字节）— 两端在 `MAX_CAP_TLV_LEN` 预算允许时向 `CAP_REQ` / `CAP_ACK` 追加 `16..=128B` 随机填充，随机散布控制帧密文长度、消灭定长指纹；收端按未知 TLV type 静默忽略（仍校验边界），天然前向兼容所有 `0x03` 对端。
    - `TLV 0x01`：`CLIENT_VERSION`（C → S，UTF-8 版本串 ≤ 32B，替代独立 `0xC1` 帧）。
    - `TLV 0x02`：`IDLE_REAP_SECS`（2B `u16 BE`：C 报期望值，S 钳制在 `[60..=300]` 并回传生效值，C 将 `tunnel.max_age_sec` 设为 `(effective - 30)..(effective - 10)`）。
 4. **确定性状态切换顺序（发/收完 `CAP_ACK` 后，业务首帧前）**：
    1. `CAP_AES256GCM` 命中 → 双端 `rekey(Aes256Gcm)`（nonce 归零、`master` 清零）；
-   2. `CAP_TLS_PADDING` 命中 → 双端开启发端 `tls_padding`；
+   2. `CAP_TLS_PADDING` 命中 → 双端开启发端 `tls_padding`（`set_padding(true)` 同时重置记录计数，确保后续业务帧完整享受全部 `DEFAULT_PAD_SCHEME` 整形槽位，不被协商前已发的 `TIME_SYNC` / `CAP_REQ` / `CAP_ACK` 记录占用）；
    3. `CAP_IDLE_HINT` + `TLV 0x02` 命中 → 服务端刷新 `deadline`、客户端调整该隧道 `max_age_sec`；
    4. `TLV 0x01` 存在 → 服务端登记客户端版本；
    5. 进入业务首帧分派。

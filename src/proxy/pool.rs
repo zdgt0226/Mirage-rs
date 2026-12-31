@@ -1457,9 +1457,9 @@ impl WarmPool {
         //    v0.15 改为 fail-closed: v0.15 服务端恒发 TIME_SYNC, 超时 / 解密失败 / 非预期帧
         //    均直接返回错误放弃该连接。杜绝迟到的 TIME_SYNC 帧污染上层数据、认证失败连接
         //    (被转伪装站) 误入连接池等问题。
-        // proto_ver 0x02 = 服务端开了 cipher agility, 需在下方协商。
+        // proto_ver 0x02 = 服务端开了 cipher agility; >= 0x03 = 服务端开了 Class 1 统一能力协商。
         let time_sync_timeout = control_frame_timeout();
-        let server_agility = match recv_exact_control_frame(&mut crypto_reader, 10, time_sync_timeout).await {
+        let time_sync_mode = match recv_exact_control_frame(&mut crypto_reader, 10, time_sync_timeout).await {
             Ok(data) => process_time_sync_frame_for(&data, Some(&cfg_server_key(cfg)))?,
             Err(RecvControlError::Reader(e)) => {
                 // 解密失败 = 服务端很可能拒了本次认证、把连接转发到了伪装站, 我们却在用
@@ -1489,59 +1489,72 @@ impl WarmPool {
             }
         };
 
-        // 6. cipher agility 协商 (仅服务端广播 0x02 时): 发 CIPHER_NEGO(本机AES), 读 CIPHER_ACK,
-        //    两端 rekey 到协商 cipher。协商在加密 ChaCha20 信道内完成, ClientHello 未动 (指纹不变)。
-        //    v0.15 fail-closed: 已发送 CIPHER_NEGO 后, CIPHER_ACK 超时 / 格式异常 / recv 错误
+        // 6. 控制阶段按 proto_ver 分派: Legacy 无协商; Agility 走旧 CIPHER_NEGO/CIPHER_ACK;
+        //    Cap (>= 0x03) 走单轮 CAP_REQ/CAP_ACK 统一协商 (客户端无条件支持, 无需开关)。
+        //    协商均在加密 ChaCha20 信道内完成, ClientHello 未动 (指纹不变)。
+        //    v0.15 fail-closed: 已发协商帧后, ACK 超时 / 格式异常 / recv 错误 / agreed 非子集
         //    均直接报错断开, 避免两端密钥或密码套件状态不同步导致死隧道入池。
-        if server_agility {
-            let nego = crate::crypto::cipher::build_cipher_nego(crate::crypto::cipher::local_supports_aes());
-            crypto_writer.send_data(&nego).await
-                .map_err(|e| anyhow::anyhow!("cipher agility: 发送 CIPHER_NEGO 失败: {e}"))?;
-            let cipher_ack_timeout = control_frame_timeout();
-            let ack = match recv_exact_control_frame(&mut crypto_reader, 2, cipher_ack_timeout).await {
-                Ok(ack) => ack,
-                Err(RecvControlError::Reader(e)) => {
-                    tracing::warn!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
-                    anyhow::bail!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
-                }
-                Err(RecvControlError::Timeout) => {
-                    let secs = cipher_ack_timeout.as_secs_f32();
-                    tracing::warn!("cipher agility: 等待 CIPHER_ACK 超时 ({secs:.1}s)");
-                    anyhow::bail!("cipher agility: 等待 CIPHER_ACK 超时 ({secs:.1}s)");
-                }
-                Err(RecvControlError::Format(m)) => {
-                    tracing::warn!("cipher agility: CIPHER_ACK 格式异常: {m}");
+        let mut negotiated_max_age: Option<u64> = None;
+        match time_sync_mode {
+            TimeSyncMode::Legacy => {}
+            TimeSyncMode::Agility => {
+                let nego = crate::crypto::cipher::build_cipher_nego(crate::crypto::cipher::local_supports_aes());
+                crypto_writer.send_data(&nego).await
+                    .map_err(|e| anyhow::anyhow!("cipher agility: 发送 CIPHER_NEGO 失败: {e}"))?;
+                let cipher_ack_timeout = control_frame_timeout();
+                let ack = match recv_exact_control_frame(&mut crypto_reader, 2, cipher_ack_timeout).await {
+                    Ok(ack) => ack,
+                    Err(RecvControlError::Reader(e)) => {
+                        tracing::warn!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
+                        anyhow::bail!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
+                    }
+                    Err(RecvControlError::Timeout) => {
+                        let secs = cipher_ack_timeout.as_secs_f32();
+                        tracing::warn!("cipher agility: 等待 CIPHER_ACK 超时 ({secs:.1}s)");
+                        anyhow::bail!("cipher agility: 等待 CIPHER_ACK 超时 ({secs:.1}s)");
+                    }
+                    Err(RecvControlError::Format(m)) => {
+                        tracing::warn!("cipher agility: CIPHER_ACK 格式异常: {m}");
+                        anyhow::bail!("cipher agility: CIPHER_ACK 格式异常");
+                    }
+                };
+                if let Some(final_cipher) = crate::crypto::cipher::parse_cipher_ack(&ack) {
+                    if final_cipher != crypto_writer.cipher() {
+                        // 审计 P2: rekey fail-closed (二次调用/已清零会报错), 出错即中止建连,
+                        // 不得带着不同步的密钥入池。
+                        crypto_writer
+                            .rekey(final_cipher)
+                            .map_err(|e| anyhow::anyhow!("cipher agility: writer rekey 失败: {e}"))?;
+                        crypto_reader
+                            .rekey(final_cipher)
+                            .map_err(|e| anyhow::anyhow!("cipher agility: reader rekey 失败: {e}"))?;
+                    }
+                    tracing::debug!("cipher agility 协商为 {:?}", final_cipher);
+                } else {
+                    tracing::warn!("cipher agility: CIPHER_ACK 格式异常");
                     anyhow::bail!("cipher agility: CIPHER_ACK 格式异常");
                 }
-            };
-            if let Some(final_cipher) = crate::crypto::cipher::parse_cipher_ack(&ack) {
-                if final_cipher != crypto_writer.cipher() {
-                    // 审计 P2: rekey fail-closed (二次调用/已清零会报错), 出错即中止建连,
-                    // 不得带着不同步的密钥入池。
-                    crypto_writer
-                        .rekey(final_cipher)
-                        .map_err(|e| anyhow::anyhow!("cipher agility: writer rekey 失败: {e}"))?;
-                    crypto_reader
-                        .rekey(final_cipher)
-                        .map_err(|e| anyhow::anyhow!("cipher agility: reader rekey 失败: {e}"))?;
-                }
-                tracing::debug!("cipher agility 协商为 {:?}", final_cipher);
-            } else {
-                tracing::warn!("cipher agility: CIPHER_ACK 格式异常");
-                anyhow::bail!("cipher agility: CIPHER_ACK 格式异常");
+            }
+            TimeSyncMode::Cap => {
+                negotiated_max_age = negotiate_cap(&mut crypto_reader, &mut crypto_writer).await?;
             }
         }
 
         // 7. 客户端版本识别 (两端 tuning.client_info 同开时): 在加密信道内、target 之前发一帧
         //    CLIENT_INFO(本机版本)。服务端读到即记 IP→版本。ClientHello 未动, 零指纹影响。
-        if crate::client_info::enabled() {
+        //    (Cap 协商路径已把版本合并在 CAP_REQ 的 TLV_CLIENT_VERSION 内, 不再发独立帧。)
+        if time_sync_mode != TimeSyncMode::Cap && crate::client_info::enabled() {
             let frame = crate::client_info::build_frame(crate::client_info::own_version());
             if let Err(e) = crypto_writer.send_data(&frame).await {
                 tracing::debug!("client_info: 发送版本帧失败 (不影响连接): {:?}", e);
             }
         }
 
-        Ok(Tunnel::new(crypto_reader, crypto_writer))
+        let mut tunnel = Tunnel::new(crypto_reader, crypto_writer);
+        if let Some(age) = negotiated_max_age {
+            tunnel.set_max_age_sec(age);
+        }
+        Ok(tunnel)
     }
 
     /// 物理 TCP 建连 + 伪装握手 + 派生密钥 (默认路径; 带 brutal/nodelay/裸 fd 快路径, Tcp 变体)。
@@ -1819,7 +1832,16 @@ async fn recv_exact_control_frame<R: AsyncReadExt + Unpin>(
     expected_len: usize,
     total_timeout: Duration,
 ) -> Result<Vec<u8>, RecvControlError> {
-    let deadline = Instant::now() + total_timeout;
+    recv_exact_control_frame_deadline(reader, expected_len, Instant::now() + total_timeout).await
+}
+
+/// 同 [`recv_exact_control_frame`], 但用**共享 deadline** (而非各自起新超时): CAP_ACK
+/// 两段精确读 (8B 头 + tlv_len 体) 共用同一份 8–12s 抖动预算, 不被拆成双倍等待。
+async fn recv_exact_control_frame_deadline<R: AsyncReadExt + Unpin>(
+    reader: &mut CryptoReader<R>,
+    expected_len: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, RecvControlError> {
     let mut buf = Vec::new();
     let mut empty_streak = 0usize;
     while buf.len() < expected_len {
@@ -1853,28 +1875,199 @@ async fn recv_exact_control_frame<R: AsyncReadExt + Unpin>(
     Ok(buf)
 }
 
-/// 处理接收到的 TIME_SYNC 帧数据, 返回是否启用 cipher agility (bool)。
-/// 抽成独立函数便于单元测试 (不依赖网络 IO)。仅测试入口: 生产路径
-/// (`connect_upstream`) 走带 server_key 的 `process_time_sync_frame_for`。
+/// Class 1 统一能力协商 (客户端, proto_ver >= 0x03): 构造 client_caps + TLVs → 发 CAP_REQ →
+/// 两段精确读 CAP_ACK (8B 头 + tlv_len 体, 共用一份 `control_frame_timeout()` 8–12s 抖动
+/// 预算) → 校验 agreed 子集 → 按确定性顺序切状态。返回协商出的 `max_age_sec` (IDLE_HINT
+/// 未命中或 ACK 无 reap TLV 时为 None)。任何 fail-closed 点 (非法哨兵/版本、超长 TLV、
+/// 截断、agreed 非子集、rekey 失败) 均报错, 调用方中止建连。
+async fn negotiate_cap<R: AsyncReadExt + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+    reader: &mut CryptoReader<R>,
+    writer: &mut CryptoWriter<W>,
+) -> Result<Option<u64>> {
+    use crate::crypto::cap;
+
+    // 1. client_caps: AES 需本机硬件加速; tls_padding (收端恒剥零 + 发端支持动态开启) 与
+    //    IDLE_HINT 无条件置位。未知能力位不会被服务端认可 (交集铁律)。
+    let mut client_caps = cap::CAP_TLS_PADDING | cap::CAP_IDLE_HINT;
+    if crate::crypto::cipher::local_supports_aes() {
+        client_caps |= cap::CAP_AES256GCM;
+    }
+    // 2. TLVs: low_end/low_memory 期望 reap 放宽到 180s (消除冷重建), 否则 60s;
+    //    client_info 开启时版本串合并在 TLV 内 (取代独立 0xC1 帧)。
+    let desired_reap = if crate::config::low_end() || crate::config::low_memory() {
+        cap::LOW_END_DESIRED_REAP_SECS
+    } else {
+        cap::DEFAULT_IDLE_REAP_SECS
+    };
+    let mut tlvs: Vec<(u8, Vec<u8>)> =
+        vec![(cap::TLV_IDLE_REAP_SECS, desired_reap.to_be_bytes().to_vec())];
+    if crate::client_info::enabled() {
+        tlvs.push((
+            cap::TLV_CLIENT_VERSION,
+            crate::client_info::own_version().as_bytes().to_vec(),
+        ));
+    }
+    // 随机填充 TLV (0x00, 预算允许时追加): 散布 CAP_REQ 密文长度, 消灭定长指纹;
+    // 服务端按未知 TLV type 静默忽略 (仍校验边界)。
+    if let Some(pad) = cap::make_padding_tlv(cap::MAX_CAP_TLV_LEN.saturating_sub(cap::encoded_tlvs_len(&tlvs))) {
+        tlvs.push(pad);
+    }
+    let req = cap::encode_cap_req(client_caps, &tlvs)
+        .map_err(|e| anyhow::anyhow!("cap negotiation: 构造 CAP_REQ 失败: {e}"))?;
+    writer
+        .send_data(&req)
+        .await
+        .map_err(|e| anyhow::anyhow!("cap negotiation: 发送 CAP_REQ 失败: {e}"))?;
+
+    // 3. 流式读 CAP_ACK (记录边界无关: 无论单记录、多记录还是 1B padding 碎片均兼容):
+    //    先累积至 >= 8B 解析头 (校验哨兵/ver/tlv_len ≤ 512), 再累积至精确 8 + tlv_len。
+    let ctl_deadline = Instant::now() + control_frame_timeout();
+    let (agreed_caps, ack_tlvs) = recv_cap_ack_frame(reader, ctl_deadline)
+        .await
+        .map_err(|e| cap_control_err("CAP_ACK", e))?;
+
+    // 4. fail-closed: agreed_caps 必须是 client_caps 的子集。
+    cap::validate_agreed_caps(client_caps, agreed_caps)
+        .map_err(|e| anyhow::anyhow!("cap negotiation: {e}"))?;
+
+    // 5. 确定性状态切换 (与服务端同序): rekey → padding → max_age。
+    if agreed_caps & cap::CAP_AES256GCM != 0 {
+        writer
+            .rekey(crate::crypto::cipher::Cipher::Aes256Gcm)
+            .map_err(|e| anyhow::anyhow!("cap negotiation: writer rekey 失败: {e}"))?;
+        reader
+            .rekey(crate::crypto::cipher::Cipher::Aes256Gcm)
+            .map_err(|e| anyhow::anyhow!("cap negotiation: reader rekey 失败: {e}"))?;
+    }
+    if agreed_caps & cap::CAP_TLS_PADDING != 0 {
+        writer.set_padding(true);
+        debug!("cap negotiation: tls_padding enabled for subsequent data frames");
+    }
+    let max_age = if agreed_caps & cap::CAP_IDLE_HINT != 0 {
+        ack_tlvs.idle_reap_secs.map(cap::client_max_age_from_reap)
+    } else {
+        None
+    };
+    debug!(
+        "cap negotiation: agreed_caps={agreed_caps:#x} reap={:?} max_age={max_age:?}",
+        ack_tlvs.idle_reap_secs
+    );
+    Ok(max_age)
+}
+
+/// 跨记录流式接收 `CAP_ACK` (记录边界无关):
+/// - 支持服务端单次 `send_data(&ack)` 发整帧, 也支持 `tls_padding` 拆成任意 1B 碎片 + 空记录;
+/// - 连续空记录上限 16 条, 帧总长硬封顶 `8 + MAX_CAP_TLV_LEN`, 多余尾字节 fail-closed。
+async fn recv_cap_ack_frame<R: AsyncReadExt + Unpin>(
+    reader: &mut CryptoReader<R>,
+    deadline: Instant,
+) -> std::result::Result<(u32, crate::crypto::cap::ParsedTlvs), RecvControlError> {
+    use crate::crypto::cap;
+
+    const MAX_CONSECUTIVE_EMPTY: usize = 16;
+    let max_frame_len = cap::CAP_HEADER_LEN + cap::MAX_CAP_TLV_LEN;
+    let mut buf = Vec::with_capacity(cap::CAP_HEADER_LEN + 16);
+    let mut consecutive_empty = 0usize;
+    let mut parsed_header: Option<(u32, usize)> = None;
+
+    loop {
+        if parsed_header.is_none() && buf.len() >= cap::CAP_HEADER_LEN {
+            let hdr8: [u8; cap::CAP_HEADER_LEN] = buf[..cap::CAP_HEADER_LEN].try_into().unwrap();
+            let (caps, tlv_len) = cap::parse_cap_header(&hdr8, cap::CAP_ACK_SENTINEL)
+                .map_err(|e| RecvControlError::Format(e.to_string()))?;
+            let expected_len = cap::CAP_HEADER_LEN + tlv_len;
+            if buf.len() > expected_len {
+                return Err(RecvControlError::Format(format!(
+                    "CAP_ACK trailing bytes: got {}, expected {expected_len}",
+                    buf.len()
+                )));
+            }
+            parsed_header = Some((caps, expected_len));
+        }
+
+        if let Some((caps, expected_len)) = parsed_header {
+            if buf.len() == expected_len {
+                let tlvs = cap::parse_cap_tlvs(&buf[cap::CAP_HEADER_LEN..expected_len])
+                    .map_err(|e| RecvControlError::Format(e.to_string()))?;
+                return Ok((caps, tlvs));
+            }
+        }
+
+        let target_limit = parsed_header.map_or(max_frame_len, |(_, exp)| exp);
+        match tokio::time::timeout_at(deadline, reader.recv_data()).await {
+            Ok(Ok(v)) if v.is_empty() => {
+                consecutive_empty += 1;
+                if consecutive_empty > MAX_CONSECUTIVE_EMPTY {
+                    return Err(RecvControlError::Format(format!(
+                        "too many consecutive empty padding records (>{MAX_CONSECUTIVE_EMPTY})"
+                    )));
+                }
+            }
+            Ok(Ok(v)) => {
+                consecutive_empty = 0;
+                if buf.len() + v.len() > target_limit {
+                    return Err(RecvControlError::Format(format!(
+                        "CAP_ACK oversized: got {} bytes, limit {target_limit}",
+                        buf.len() + v.len()
+                    )));
+                }
+                buf.extend_from_slice(&v);
+            }
+            Ok(Err(e)) => return Err(RecvControlError::Reader(e)),
+            Err(_) => return Err(RecvControlError::Timeout),
+        }
+    }
+}
+
+/// 控制帧接收错误 → anyhow (保留超时/reader/格式各自的语义文案)。
+fn cap_control_err(stage: &str, e: RecvControlError) -> anyhow::Error {
+    match e {
+        RecvControlError::Timeout => anyhow::anyhow!("cap negotiation: 等待 {stage} 超时"),
+        RecvControlError::Reader(err) => anyhow::anyhow!("cap negotiation: 接收 {stage} 失败: {err}"),
+        RecvControlError::Format(m) => anyhow::anyhow!("cap negotiation: {stage} 格式异常: {m}"),
+    }
+}
+
+/// TIME_SYNC `proto_ver` 分派出的控制阶段模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimeSyncMode {
+    /// `0x01`: 无协商, 首帧直进业务 (老/默认)。
+    Legacy,
+    /// `0x02`: 旧 cipher_agility 协商 (CIPHER_NEGO / CIPHER_ACK)。
+    Agility,
+    /// `>= 0x03`: Class 1 统一能力协商 (CAP_REQ / CAP_ACK, 见 crypto::cap)。
+    Cap,
+}
+
+/// 处理接收到的 TIME_SYNC 帧数据, 按 proto_ver 分派控制阶段模式。抽成独立函数便于
+/// 单元测试 (不依赖网络 IO)。仅测试入口: 生产路径 (`connect_upstream`) 走带 server_key
+/// 的 `process_time_sync_frame_for`。
 #[cfg(test)]
-pub(crate) fn process_time_sync_frame(data: &[u8]) -> anyhow::Result<bool> {
+pub(crate) fn process_time_sync_frame(data: &[u8]) -> anyhow::Result<TimeSyncMode> {
     process_time_sync_frame_for(data, None)
 }
 
 /// 同 [`process_time_sync_frame`], 但把 offset 写入**指定服务器**的每服务器分区
 /// (`server_key` = host:port; None = 旧版进程全局 TIME_OFFSET, 保留给单测)。
-pub(crate) fn process_time_sync_frame_for(data: &[u8], server_key: Option<&str>) -> anyhow::Result<bool> {
-    if data.len() == 10 && data[0] == 0x01
-        && (data[1] == crate::crypto::cipher::PROTO_VER_LEGACY
-            || data[1] == crate::crypto::cipher::PROTO_VER_AGILITY)
-    {
-        let server_agility = data[1] == crate::crypto::cipher::PROTO_VER_AGILITY;
+/// 非法长度 / type / proto_ver (含 0x00) → Err (fail-closed, 不静默回落)。
+pub(crate) fn process_time_sync_frame_for(
+    data: &[u8],
+    server_key: Option<&str>,
+) -> anyhow::Result<TimeSyncMode> {
+    if data.len() == 10 && data[0] == 0x01 && data[1] != 0x00 {
+        // 新客户端无条件支持 0x01 / 0x02 / >= 0x03 (零断代向后兼容)。
+        let mode = match data[1] {
+            crate::crypto::cipher::PROTO_VER_LEGACY => TimeSyncMode::Legacy,
+            crate::crypto::cipher::PROTO_VER_AGILITY => TimeSyncMode::Agility,
+            v if v >= crate::crypto::cap::PROTO_VER_CAP => TimeSyncMode::Cap,
+            _ => anyhow::bail!("TIME_SYNC 非法 proto_ver: {:#04x}", data[1]),
+        };
         let server_time = u64::from_be_bytes(data[2..10].try_into().unwrap());
         match server_key {
             Some(key) => crate::time_sync::set_offset_from_server_time_for(key, server_time),
             None => crate::time_sync::set_offset_from_server_time(server_time),
         }
-        Ok(server_agility)
+        Ok(mode)
     } else {
         tracing::warn!(
             "TIME_SYNC: unexpected frame (len={}, type={:?})",
@@ -1895,31 +2088,36 @@ mod pool_handshake_tests {
     use std::io::Cursor;
 
     #[test]
-    fn process_time_sync_frame_accepts_legacy_and_agility() {
+    fn process_time_sync_frame_dispatches_all_proto_vers() {
         let _g = crate::time_sync::tests::TEST_LOCK.lock().unwrap();
         let _restore = crate::time_sync::tests::OffsetGuard;
         crate::time_sync::tests::reset_offset();
 
         let now = crate::time_sync::local_now_sec();
-        // 1. Legacy version (0x01)
-        let mut frame_legacy = [0u8; 10];
-        frame_legacy[0] = 0x01;
-        frame_legacy[1] = crate::crypto::cipher::PROTO_VER_LEGACY;
-        frame_legacy[2..10].copy_from_slice(&(now + 10).to_be_bytes());
+        let make_frame = |ver: u8, ts: u64| -> [u8; 10] {
+            let mut f = [0u8; 10];
+            f[0] = 0x01;
+            f[1] = ver;
+            f[2..10].copy_from_slice(&ts.to_be_bytes());
+            f
+        };
 
-        let res = process_time_sync_frame(&frame_legacy);
+        // 1. Legacy (0x01)
+        let res = process_time_sync_frame(&make_frame(crate::crypto::cipher::PROTO_VER_LEGACY, now + 10));
         assert!(res.is_ok());
-        assert!(!res.unwrap(), "Legacy proto_ver 不开启 agility");
+        assert_eq!(res.unwrap(), TimeSyncMode::Legacy, "Legacy proto_ver 0x01");
 
-        // 2. Agility version (0x02)
-        let mut frame_agility = [0u8; 10];
-        frame_agility[0] = 0x01;
-        frame_agility[1] = crate::crypto::cipher::PROTO_VER_AGILITY;
-        frame_agility[2..10].copy_from_slice(&(now + 20).to_be_bytes());
-
-        let res = process_time_sync_frame(&frame_agility);
+        // 2. Agility (0x02)
+        let res = process_time_sync_frame(&make_frame(crate::crypto::cipher::PROTO_VER_AGILITY, now + 20));
         assert!(res.is_ok());
-        assert!(res.unwrap(), "Agility proto_ver 必须开启 agility");
+        assert_eq!(res.unwrap(), TimeSyncMode::Agility, "Agility proto_ver 0x02");
+
+        // 3. Cap (0x03) 及未来版本 (0x04+): 新客户端无条件支持。
+        for ver in [crate::crypto::cap::PROTO_VER_CAP, 0x04, 0xFF] {
+            let res = process_time_sync_frame(&make_frame(ver, now + 30));
+            assert!(res.is_ok(), "proto_ver {ver:#04x} 必须被接受");
+            assert_eq!(res.unwrap(), TimeSyncMode::Cap, "proto_ver >= 0x03 必须分派 Cap");
+        }
     }
 
     #[test]
@@ -1932,10 +2130,10 @@ mod pool_handshake_tests {
         let mut bad_type = [0x01u8; 10];
         bad_type[0] = 0x02;
         assert!(process_time_sync_frame(&bad_type).is_err());
-        // 错误协议版本 (ver != 0x01 && ver != 0x02)
+        // 非法 proto_ver 0x00
         let mut bad_ver = [0x01u8; 10];
-        bad_ver[1] = 0x03;
-        assert!(process_time_sync_frame(&bad_ver).is_err());
+        bad_ver[1] = 0x00;
+        assert!(process_time_sync_frame(&bad_ver).is_err(), "proto_ver 0x00 必须 fail-closed");
     }
 
     fn build_mock_server_flight(server_random: &[u8; 32], cipher: u16) -> Vec<u8> {
@@ -2845,6 +3043,68 @@ mod control_frame_tests {
             crate::crypto::cipher::parse_cipher_ack(&got),
             Some(crate::crypto::cipher::Cipher::ChaCha20Poly1305)
         );
+    }
+
+    /// Class 1 CAP_ACK 记录边界无关测试:
+    /// 1) 服务端单次 `send_data(&ack)` 发整帧;
+    /// 2) `tls_padding` 拆成 2 条空记录 + 13 条 1B 碎片;
+    /// 3) 带多余尾字节 → fail-closed。
+    #[tokio::test]
+    async fn cap_ack_stream_reassembly_single_and_fragmented() {
+        use crate::crypto::cap;
+        let ack = cap::encode_cap_ack(
+            cap::CAP_TLS_PADDING | cap::CAP_IDLE_HINT,
+            &[(cap::TLV_IDLE_REAP_SECS, 180u16.to_be_bytes().to_vec())],
+        )
+        .unwrap();
+        assert_eq!(ack.len(), cap::CAP_HEADER_LEN + 5);
+
+        // 1. 单记录整帧发送 (生产默认路径, 零记录边界耦合)。
+        {
+            let master = [33u8; 32];
+            let (a, b) = duplex(64 * 1024);
+            let mut writer = CryptoWriter::new(a, &master, false);
+            let mut reader = CryptoReader::new(b, &master, true);
+            writer.send_data(&ack).await.unwrap();
+            let (caps, tlvs) =
+                recv_cap_ack_frame(&mut reader, Instant::now() + Duration::from_secs(3))
+                    .await
+                    .unwrap();
+            assert_eq!(caps, cap::CAP_TLS_PADDING | cap::CAP_IDLE_HINT);
+            assert_eq!(tlvs.idle_reap_secs, Some(180));
+        }
+
+        // 2. 空记录 + 1B 碎片拆包重组 (8B 头 + 5B 体 = 13B 全拆 1B)。
+        {
+            let master = [34u8; 32];
+            let (a, b) = duplex(64 * 1024);
+            let mut scheme = vec![(1, 1), (1, 1)];
+            scheme.extend(std::iter::repeat_n((2, 2), 13));
+            let mut writer = padded_writer(a, &master, scheme);
+            let mut reader = CryptoReader::new(b, &master, false);
+            writer.send_data(&ack).await.unwrap();
+            let (caps, tlvs) =
+                recv_cap_ack_frame(&mut reader, Instant::now() + Duration::from_secs(3))
+                    .await
+                    .unwrap();
+            assert_eq!(caps, cap::CAP_TLS_PADDING | cap::CAP_IDLE_HINT);
+            assert_eq!(tlvs.idle_reap_secs, Some(180));
+        }
+
+        // 3. 单记录夹带多余尾字节 → fail-closed。
+        {
+            let master = [35u8; 32];
+            let (a, b) = duplex(64 * 1024);
+            let mut writer = CryptoWriter::new(a, &master, false);
+            let mut reader = CryptoReader::new(b, &master, true);
+            let mut bad = ack.clone();
+            bad.push(0x99);
+            writer.send_data(&bad).await.unwrap();
+            let err = recv_cap_ack_frame(&mut reader, Instant::now() + Duration::from_secs(3))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, RecvControlError::Format(_)), "多余尾字节必须 fail-closed, 实际: {err:?}");
+        }
     }
 
     /// 超长帧 (期望 10B 收到 12B) 或超时 → fail-closed。

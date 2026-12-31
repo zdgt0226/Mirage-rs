@@ -109,6 +109,13 @@ impl Tunnel {
         }
     }
 
+    /// 能力协商 (CAP_IDLE_HINT) 命中后覆盖空闲回收寿命: 客户端按服务端生效 reap 算出的
+    /// `max_age_sec` 必须严格小于它 (见 crypto::cap::client_max_age_from_reap), 避免
+    /// "服务端已 reap 但客户端以为还活着" 的冷重建。sweeper / get 派发均读此字段。
+    pub fn set_max_age_sec(&mut self, secs: u64) {
+        self.max_age_sec = secs;
+    }
+
     /// 裸 fd。仅物理 TCP 隧道有; Mirage-over-X 嵌套隧道返 None (无裸 fd → 调用方跳过
     /// brutal / fd 级 shutdown)。
     pub fn get_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {

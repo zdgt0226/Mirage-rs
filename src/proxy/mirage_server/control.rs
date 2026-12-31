@@ -117,6 +117,147 @@ pub(crate) fn is_peer_disconnect(e: &anyhow::Error) -> bool {
     })
 }
 
+/// Class 1 统一能力协商 (proto_ver >= 0x03, PROTOCOL.md §5.2): 流式收满 CAP_REQ →
+/// 解析 client_caps 与 TLVs → 计算 server_caps / agreed → 单次 `send_data` 发 CAP_ACK
+/// (传输无关字节流, 客户端按头内 `tlv_len` 跨记录流式重组) → 按确定性顺序切状态
+/// (rekey → padding → deadline → 版本登记)。
+///
+/// 任何 fail-closed 点 (错误哨兵/版本、超长 TLV、CAP_ACK 前非法管线尾字节、截断、
+/// rekey 失败) 返回 Err, 调用方断连。
+async fn handle_cap_negotiation<R: AsyncReadExt + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+    reader: &mut crate::crypto::aead::CryptoReader<R>,
+    writer: &mut crate::crypto::aead::CryptoWriter<W>,
+    deadline: &mut tokio::time::Instant,
+    mut acc: Vec<u8>,
+    client_ip: Option<std::net::IpAddr>,
+) -> Result<Vec<u8>, anyhow::Error> {
+    use crate::crypto::cap;
+
+    let max_frame_len = cap::CAP_HEADER_LEN + cap::MAX_CAP_TLV_LEN;
+    if acc.len() > max_frame_len {
+        return Err(anyhow::anyhow!(
+            "CAP_REQ exceeds max frame length ({} > {max_frame_len})",
+            acc.len()
+        ));
+    }
+
+    // 1. 累积满 8B 头 (tls_padding 下可能被拆进多条记录)。
+    while acc.len() < cap::CAP_HEADER_LEN {
+        match recv_non_empty_until(reader, *deadline).await {
+            Ok(v) => {
+                if acc.len() + v.len() > max_frame_len {
+                    return Err(anyhow::anyhow!("CAP_REQ exceeds max frame length"));
+                }
+                acc.extend_from_slice(&v);
+            }
+            Err(e) => return Err(cap_recv_err("CAP_REQ header", e)),
+        }
+    }
+    let hdr: [u8; cap::CAP_HEADER_LEN] = acc[..cap::CAP_HEADER_LEN].try_into().unwrap();
+    let (client_caps, tlv_len) = cap::parse_cap_header(&hdr, cap::CAP_REQ_SENTINEL)?;
+
+    // 2. 继续累积直至恰好收满 `8 + tlv_len` 字节 (CAP_ACK 前不允许携带管线尾字节,
+    //    避免 rekey/padding 状态切换前后密钥不同步)。
+    let expected_len = cap::CAP_HEADER_LEN + tlv_len;
+    while acc.len() < expected_len {
+        match recv_non_empty_until(reader, *deadline).await {
+            Ok(v) => {
+                if acc.len() + v.len() > expected_len {
+                    return Err(anyhow::anyhow!(
+                        "CAP_REQ trailing bytes before CAP_ACK ({} > {expected_len})",
+                        acc.len() + v.len()
+                    ));
+                }
+                acc.extend_from_slice(&v);
+            }
+            Err(e) => return Err(cap_recv_err("CAP_REQ TLVs", e)),
+        }
+    }
+    if acc.len() != expected_len {
+        return Err(anyhow::anyhow!(
+            "CAP_REQ trailing bytes before CAP_ACK ({} > {expected_len})",
+            acc.len()
+        ));
+    }
+    let tlvs = cap::parse_cap_tlvs(&acc[cap::CAP_HEADER_LEN..expected_len])?;
+
+    // 3. server_caps: AES 需本机硬件加速; tls_padding 服务端恒支持 (收端剥零 + 发端整形);
+    //    IDLE_HINT 置位。未知客户端位由交集自动剔除 (子集铁律)。
+    let mut server_caps = cap::CAP_TLS_PADDING | cap::CAP_IDLE_HINT;
+    if crate::crypto::cipher::local_supports_aes() {
+        server_caps |= cap::CAP_AES256GCM;
+    }
+    let agreed_caps = cap::negotiate_caps(client_caps, server_caps);
+
+    // 4. IDLE_HINT 命中: 取客户端期望值 (缺省 60), 钳制到 [60, max_idle_reap_secs] 并回传生效值。
+    let effective_reap = if agreed_caps & cap::CAP_IDLE_HINT != 0 {
+        let desired = tlvs.idle_reap_secs.unwrap_or(cap::DEFAULT_IDLE_REAP_SECS);
+        Some(cap::clamp_idle_reap_secs(desired, cap::max_idle_reap_secs()))
+    } else {
+        None
+    };
+    let mut ack_tlvs: Vec<(u8, Vec<u8>)> = Vec::new();
+    if let Some(reap) = effective_reap {
+        ack_tlvs.push((cap::TLV_IDLE_REAP_SECS, reap.to_be_bytes().to_vec()));
+    }
+    // 随机填充 TLV (0x00, 预算允许时追加): 散布 CAP_ACK 密文长度, 消灭定长指纹;
+    // 客户端按未知 TLV type 静默忽略 (仍校验边界)。
+    if let Some(pad) = cap::make_padding_tlv(cap::MAX_CAP_TLV_LEN.saturating_sub(cap::encoded_tlvs_len(&ack_tlvs))) {
+        ack_tlvs.push(pad);
+    }
+    let ack = cap::encode_cap_ack(agreed_caps, &ack_tlvs)?;
+
+    // 5. 发送 CAP_ACK (bootstrap ChaCha20 信道内, 单次 send_data —— 不耦合记录边界;
+    //    客户端流式按头内 tlv_len 重组, 无论单记录、多记录还是 1B padding 碎片均兼容)。
+    writer
+        .send_data(&ack)
+        .await
+        .map_err(|e| anyhow::anyhow!("send CAP_ACK failed: {e:?}"))?;
+
+    // 6. 确定性状态切换 (PROTOCOL.md §5.2.4 顺序, 业务首帧前):
+    //    a) AES rekey (nonce 归零、master 清零; 失败即 fail-closed 断连);
+    //    b) tls_padding 动态开启 (后续业务帧按 scheme 整形);
+    //    c) deadline 刷新为生效 reap;
+    //    d) TLV_CLIENT_VERSION → 登记客户端版本。
+    if agreed_caps & cap::CAP_AES256GCM != 0 {
+        if let Err(e) = writer
+            .rekey(crate::crypto::cipher::Cipher::Aes256Gcm)
+            .and_then(|()| reader.rekey(crate::crypto::cipher::Cipher::Aes256Gcm))
+        {
+            return Err(anyhow::anyhow!("cap negotiation rekey failed: {e}"));
+        }
+    }
+    if agreed_caps & cap::CAP_TLS_PADDING != 0 {
+        writer.set_padding(true);
+    }
+    if let Some(reap) = effective_reap {
+        *deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(u64::from(reap));
+    }
+    if let Some(ver) = tlvs.client_version {
+        if let Some(ip) = client_ip {
+            debug!("Mirage Server: client version {ver} recorded via CAP_REQ");
+            crate::client_info::record_version(ip.to_string(), ver);
+        }
+    }
+    debug!(
+        "Mirage Server: cap negotiation agreed_caps={agreed_caps:#x} effective_reap={effective_reap:?}"
+    );
+
+    // 7. 读下一条真实业务首帧 (用更新后的 deadline)。
+    match recv_non_empty_until(reader, *deadline).await {
+        Ok(v) => Ok(v),
+        Err(e) => Err(cap_recv_err("business first_chunk after CAP_ACK", e)),
+    }
+}
+
+/// 控制帧接收错误 → anyhow (保留超时/reader 语义文案)。
+fn cap_recv_err(stage: &str, e: RecvControlErr) -> anyhow::Error {
+    match e {
+        RecvControlErr::Timeout => anyhow::anyhow!("{stage} read timeout"),
+        RecvControlErr::Reader(err) => err,
+    }
+}
+
 pub(super) async fn dispatch_authenticated(
     read_half: crate::proxy::tunnel::TunnelRead,
     write_half: crate::proxy::tunnel::TunnelWrite,
@@ -176,14 +317,28 @@ pub(super) async fn dispatch_authenticated(
         let now = crate::time_sync::local_now_sec();
         let mut frame = [0u8; 10];
         frame[0] = 0x01; // type = TIME_SYNC
-        // proto_ver: 开了 cipher_agility 才广播 0x02 (老客户端严格只认 0x01, 见 config 注释)。
-        frame[1] = if crate::crypto::cipher::server_cipher_agility() {
+        // proto_ver: cap_negotiation 灰度开 → 0x03 (统一能力协商); 否则开 cipher_agility →
+        // 0x02; 否则 0x01 (老客户端严格只认 0x01|0x02, 见 config 注释)。
+        frame[1] = if crate::crypto::cap::cap_negotiation() {
+            crate::crypto::cap::PROTO_VER_CAP
+        } else if crate::crypto::cipher::server_cipher_agility() {
             crate::crypto::cipher::PROTO_VER_AGILITY
         } else {
             crate::crypto::cipher::PROTO_VER_LEGACY
         };
         frame[2..10].copy_from_slice(&now.to_be_bytes());
-        if let Err(e) = writer.send_data(&frame).await {
+        // proto_ver = 0x03 (cap_negotiation 开) 且未启用全局 tls_padding: 单条 TLS 1.3 记录
+        // [10B 帧][0x17][随机 8..=120B 尾零] 随机散布 TIME_SYNC 密文长度 (32B → 40..=152B),
+        // 消灭定长指纹; 收端 CryptoReader 恒剥尾零还原原 10B 帧, 零协议断代。
+        // cap_negotiation 关 (0x01/0x02) 或全局 padding 开时保持原 send_data 路径不变。
+        let send_result = if crate::crypto::cap::cap_negotiation()
+            && !crate::crypto::cipher::tls_padding_enabled()
+        {
+            writer.send_data_with_zero_pad(&frame, fastrand::usize(8..=120)).await
+        } else {
+            writer.send_data(&frame).await
+        };
+        if let Err(e) = send_result {
             tracing::error!("Mirage Server: failed to send TIME_SYNC frame: {:?}", e);
             return;
         }
@@ -204,8 +359,8 @@ pub(super) async fn dispatch_authenticated(
     // 入, 攻击者拿不到 password 就过不了, 不构成 unauth 资源放大.
     // 控制帧共享 deadline: 首帧、CIPHER_NEGO 累积、CLIENT_INFO 累积、TCP 目标头流式累积
     // 全部共用这一份 60s 预算 (tls_padding 下一帧可能拆成多条记录, 逐帧各给 60s 会放大等待)。
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    let first_chunk = match recv_non_empty_until(&mut reader, deadline).await {
+    let mut deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut first_chunk = match recv_non_empty_until(&mut reader, deadline).await {
         Ok(data) => data,
         Err(RecvControlErr::Reader(e)) => {
             // close_notify 是客户端主动优雅关闭 (warmup expire 时 pool sweeper 触发),
@@ -240,10 +395,27 @@ pub(super) async fn dispatch_authenticated(
         }
     };
 
+    // Class 1 统一能力协商 (proto_ver >= 0x03, `tuning.cap_negotiation` 灰度开): 客户端首帧是
+    // CAP_REQ (0xFE) → 收满头/TLV → 回 CAP_ACK (两条记录: 8B 头 + TLV 体, 客户端两段精确读,
+    // 天然抗 tls_padding 拆包) → 按确定性顺序切状态 → 读真业务首帧。
+    // 首字节非 0xFE (老客户端 / probe.rs 等跳过协商路径) → 不进本分支, 原样走下方旧分派。
+    let mut cap_negotiated = false;
+    if crate::crypto::cap::cap_negotiation() && first_chunk.first() == Some(&crate::crypto::cap::CAP_REQ_SENTINEL) {
+        cap_negotiated = true;
+        match handle_cap_negotiation(&mut reader, &mut writer, &mut deadline, std::mem::take(&mut first_chunk), client_ip).await {
+            Ok(v) => first_chunk = v,
+            Err(e) => {
+                tracing::warn!("Mirage Server: cap negotiation failed (fail-closed, disconnecting): {e}");
+                return;
+            }
+        }
+    }
+
     // cipher agility: 开关开 + 客户端首帧是 CIPHER_NEGO → 协商 AEAD, 回 CIPHER_ACK, 两端 rekey,
     // 再读**真**首帧 (target)。非 NEGO (老客户端发的真 target) → 原样, 维持 ChaCha20。
     // tls_padding 下 3 字节 NEGO 帧可能拆进多条记录: 以 0xFF 哨兵打头时先累积满 3 字节再解析。
-    let first_chunk = if crate::crypto::cipher::server_cipher_agility() {
+    // (cap 协商路径已覆盖 AES rekey, 命中后不再进旧 NEGO/CLIENT_INFO 分支。)
+    let first_chunk = if !cap_negotiated && crate::crypto::cipher::server_cipher_agility() {
         if first_chunk.first() == Some(&0xFF) {
             let mut nego = first_chunk;
             while nego.len() < 3 {
@@ -302,7 +474,8 @@ pub(super) async fn dispatch_authenticated(
     // 客户端版本识别 (两端 client_info 同开时): agility 之后这一帧可能是 CLIENT_INFO。读到即记
     // 客户端 IP → 版本, 再读**真**首帧 (target)。默认关 → 不读, 老客户端不发, 零兼容影响。
     // tls_padding 下 sentinel 可能单独成一条记录, 此时再累积一帧后解析。
-    let first_chunk = if crate::client_info::enabled() {
+    // (cap 协商路径已用 TLV_CLIENT_VERSION 取代独立 0xC1 帧, 命中后不再进本分支。)
+    let first_chunk = if !cap_negotiated && crate::client_info::enabled() {
         let mut client_info = first_chunk;
         if client_info == [crate::client_info::CLIENT_INFO_SENTINEL] {
             match recv_non_empty_until(&mut reader, deadline).await {

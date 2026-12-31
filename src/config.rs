@@ -1562,6 +1562,20 @@ pub struct TuningConfig {
     /// 不改, 帧在加密信道内, 零指纹影响。
     #[serde(default)]
     pub client_info: bool,
+    /// **服务端** Class 1 统一能力协商灰度开关 (默认 false, Phase 1)。开了则服务端在
+    /// TIME_SYNC 广播 `proto_ver=0x03`, 客户端在加密信道内走单轮 CAP_REQ/CAP_ACK 协商
+    /// (AES-256-GCM rekey / tls_padding 动态开启 / 空闲 reap 对齐, 取代旧 CIPHER_NEGO 与
+    /// CLIENT_INFO 帧)。ClientHello 一字不改, 协商全在 AEAD 信道内 (R1)。**仅在所有客户端
+    /// 都已升到支持 cap 协商的版本时开** —— 老客户端 (v0.15–v0.18.0) 严格只认 0x01|0x02,
+    /// 收到 0x03 会 fail-closed 拒连。服务端收首帧仍按首字节分派 (0xFE 进 CAP_REQ、
+    /// 0xFF 进旧 CIPHER_NEGO、0x00..=0x02 直进业务), probe.rs 等跳过协商的路径无缝通过。
+    #[serde(default)]
+    pub cap_negotiation: bool,
+    /// **服务端** 空闲 reap 上限 (秒, 默认 None → 300)。CAP_IDLE_HINT 命中时服务端把客户端
+    /// 期望值钳制在 `60..=本值` 并回传生效值, 同时刷新 first_chunk deadline。运行期钳制
+    /// `60..=300` (越界配置按边界钳制, 不拒绝启动)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_idle_reap_secs: Option<u16>,
     /// **客户端** UDP 多路复用开关 (默认 false)。开了则透明 UDP 的 Mirage 流不再一流一隧道,
     /// 而是按 flowkey 散列到少量 (udp_mux_tunnels) 长命共享隧道复用, 拿掉"并发 UDP 流 ≤ pool_size"
     /// 的带机量硬伤。**仅在服务端也已升到支持 mux 的版本时开** (老服务端不认 0x01 sentinel, 那些

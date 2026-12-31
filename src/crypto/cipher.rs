@@ -166,6 +166,10 @@ pub fn parse_padding_scheme(s: &str) -> Option<Vec<(usize, usize)>> {
 pub const PROTO_VER_LEGACY: u8 = 0x01;
 pub const PROTO_VER_AGILITY: u8 = 0x02;
 
+/// TIME_SYNC 帧 proto_ver: 0x03=Class 1 统一能力协商 (CAP_REQ/CAP_ACK, 见 crypto::cap)。
+/// 定义在 cap.rs (与协商帧格式常量集中), 此处重导出保持协议常量口径统一。
+pub use crate::crypto::cap::PROTO_VER_CAP;
+
 /// 客户端→服务端 CIPHER_NEGO 帧: [0xFF,0xFF,client_aes(0/1)]。前两字节是"不可能的 target_len
 /// (65535)"哨兵, 与真 target 帧区分; 老服务端永不收到 (它没发 proto_ver=0x02)。
 pub const CIPHER_NEGO_SENTINEL: [u8; 2] = [0xFF, 0xFF];

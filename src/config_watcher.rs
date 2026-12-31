@@ -455,6 +455,11 @@ impl ConfigWatcher {
                 // 低内存 / 低端设备档位热重载 (N-1): 消费方均运行期按需读, 自然生效。
                 crate::config::set_low_memory(tuning.low_memory);
                 crate::config::set_low_end(tuning.low_end);
+                // Class 1 统一能力协商灰度开关 + 空闲 reap 上限热重载 (同 startup 口径, 运行期钳制 [60, 300])。
+                crate::crypto::cap::set_cap_negotiation(tuning.cap_negotiation);
+                crate::crypto::cap::set_max_idle_reap_secs(
+                    tuning.max_idle_reap_secs.unwrap_or(300).clamp(60, 300),
+                );
                 match tuning.tls_padding_scheme.as_deref() {
                     Some(s) => match crate::crypto::cipher::parse_padding_scheme(s) {
                         Some(scheme) => {

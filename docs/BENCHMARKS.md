@@ -60,12 +60,36 @@
 | `cgroup_connect` | 64 | ✅ 通过 | — |
 | `transparent` | 32 | ✅ 通过 | — |
 
-### 3.3 `v0.18.1-dev` — 第一批精简与低配优化离线验收（2026-12-30）
+### 3.3 `v0.18.1-dev` — 第一批精简、低配体积/内存与 Class 1 (`proto_ver=0x03`) 公网实机验证（2026-12-30）
 
-- **编译矩阵**：`--no-default-features`（headless 零 `axum`/`tower-http`/`boringtun`/`smoltcp`/`reqwest`）、`--all-targets`、`--features quic`、`--features ebpf`、`--features quic,ebpf`、`crates/mirage-apple` 全部通过，`clippy -D warnings` 0 告警。
-- **测试套件**：`cargo test --lib`（含 QUIC 1000 passed）、全部 20 套件、`test_lite_e2e`（10/10）、`test_multi_enc_pfs_padding_e2e`（1/1）、`test_server_routing_e2e`（1/1）、`test_quic_e2e`（5/5）全绿。
-- **依赖树瘦身**：`crates/mirage-apple/Cargo.lock` 减少 1,556 行；headless 构建彻底剥离 WebUI、用户态 WG 栈与 HTTP 客户端。
-- **待补实机项**：下一轮实机测试需补充 `default` vs `--no-default-features` release 二进制体积对比（MB）及 `low_memory + low_end` 100 并发 `VmRSS` 实测值。
+- **离线编译与测试矩阵**：`--no-default-features`、`--all-targets`、`--features quic`、`--features ebpf`、`--features quic,ebpf`、`crates/mirage-apple` 全部通过，`clippy -D warnings` 0 告警；`cargo test --lib`（含 QUIC 1000 passed）+ 全部 20 套件 + `test_cap_negotiation_e2e`（4/4）+ `test_lite_e2e`（10/10）+ `test_multi_enc_pfs_padding_e2e`（1/1）+ `test_server_routing_e2e`（1/1）+ `test_quic_e2e`（5/5）全绿；`crates/mirage-apple/Cargo.lock` 减少 1,556 行。
+- **二进制体积实测（`x86_64-unknown-linux-musl` release stripped）**：
+
+| 构建配置 | Stripped 字节数 | 体积 | 对比变化 |
+|---|---:|---:|---|
+| `default + quic`（含 WebUI / WG / reqwest / QUIC） | 22,705,832 B | **21.65 MiB** | 基线 |
+| `--no-default-features`（headless 纯核心） | 12,481,448 B | **11.90 MiB** | **-45.0%（-9.75 MiB）** |
+
+- **三节点海外 VPS 隔离实机验证（2026-12-30 ~ 2026-12-31，全部 `/dev/shm` 隔离实例，测后全量清理，0 触碰现网）**：
+  - 统一测试组合：**headless 客户端（`low_memory + low_end + pfs=true + tls_padding=false`）↔ headless 服务端（`cap_negotiation=true + max_idle_reap_secs=240 + low_memory + pfs=true + tls_padding=false + client_info=false`）**。
+  - **三节点一致验证结论**：全部 3 台节点双端日志均命中 `agreed_caps=0x7`（`CAP_AES256GCM | CAP_TLS_PADDING | CAP_IDLE_HINT`）、`tls_padding` 经 `CAP_ACK` 自动激活、`effective_reap=180s` 且客户端自动收敛 `max_age` 至 `158–165s`（严格 `<180s`）、`TLV_CLIENT_VERSION` 正常登记；全部 3 台 **0 业务失败、0 ERROR、0 PANIC**，旧 `proto_ver=0x01` 回落（3×3）、`mirage test` 探测（3/3）、SOCKS5 UDP DNS（3/3）及主动探测（3×3，随机垃圾/截断 `0x16` 零泄露 + 真实伪装站反射）全部通过。
+
+| 节点样本（脱敏） | 基线 RTT / 丢包 | 服务端 RSS（空→载） | 客户端 RSS（空→载） | 冷首包 / Warm 10× med | 5MB 满载小包 5× med | 5MB 吞吐 med（max） | 协商 `max_age` / `probe` HTTP |
+|---|---|---:|---:|---:|---:|---:|---|
+| **VPS-A**（Debian 11, 475 MiB） | 117.3 ms / 0–20% | 8.27 → **8.91 MiB** | 10.01 → **11.23 MiB** | 307.4 ms / 457.3 ms | **345.8 ms** | 13.08 Mbps（15.80） | 165s / 106 ms ✅ |
+| **VPS-B**（Debian 12, 1 vCPU AES-NI, 973 MiB） | 135.8 ms / 0% | 8.38 → **8.90 MiB** | 9.50 → **11.25 MiB** | 383.5 ms / 392.2 ms | **391.6 ms**（0 膨胀） | **26.09 Mbps**（26.72） | 158s / 143 ms ✅ |
+| **VPS-C**（Debian 12, 1 vCPU AES-NI, 1463 MiB） | 172.5 ms / 0% | 7.98 → **8.88 MiB** | 9.64 → **10.98 MiB** | 454.4 ms / 445.5 ms | **456.1 ms**（+10.6 ms） | **15.64 Mbps**（19.02） | 163s / 178 ms ✅ |
+
+- **三节点 211.5s 延长压测 + OpenGFW v0.4.3 在线内联 DPI + 27 项主动探测（2026-12-31）**：
+  - **211.5s 跨 `IDLE_HINT=180s` 换血周期长测**（7 轮 × 30s，3 节点并发）：总计 **150/150 请求 0 失败**（VPS-A/B/C 各 50/50，含 99 小包 + 21×1MB + 9×5MB + 21 UDP DNS）；3 节点服务端终态 RSS 稳在 **8.80–8.98 MiB**（0 ERROR），单客户端 3 池全程 RSS `9.69 → 11.09 → 11.17 → 11.27 → 11.18 → 11.34 MiB`（零内存泄漏）；5MB med：VPS-A `9.74 Mbps`、VPS-B `26.40 Mbps`、VPS-C `18.73 Mbps`。
+  - **OpenGFW v0.4.3 在线内联 NFQUEUE 拦截实测**（对测试端口开启 `block-fet` / `block-trojan` / `block-socks` / `block-ssh` 阻断规则 + 正对照观测规则，60/60 业务请求 0 失败，`ruleset_match_errors = 0`）：
+    - `obs-tls-sni`（解析为真实伪装域名）：**258** 次命中
+    - `obs-fet-exempt`（USENIX '23 全加密检测豁免，`ex5=true`）：**351** 次豁免，**`block-fet = 0`**（0% 检出）
+    - `obs-trojan-negative`（20k 样本 TLS-in-TLS 决策树判否）：**60** 次判否，**`block-trojan = 0`**（0% 检出），`block-socks = 0`，`block-ssh = 0`
+  - **三节点主动探测矩阵（9 项 × 3 节点 = 27/27 PASS）**：真实抓包 ClientHello 立即重放（全部命中防重放并反射真伪装站 `0x16`）、`session_id` / `client_random` 单比特翻转反射、Slowloris 慢速拆包反射、`record_len=0` / 截断 `0x16` / 明文 HTTP（全部 0B 零假 ServerHello 泄露）、5/5 完整 TLS 1.3 真证书握手全部通过。
+  - **定长指纹修复与 OpenGFW 复测验证（已根治）**：
+    - 修复前 OpenGFW `TrojanAnalyzer` 记录到 `proto_ver=0x03` 控制帧 4 字节流序列恒为常量 `[80, 32, 44, 35]`（60 次握手唯一度 `1/60`）。
+    - 落地 `TLV_PADDING`（`0x00`, `16..=128B` 随机）+ `TIME_SYNC` TLS 1.3 尾零随机填充（`8..=120B`）+ `set_padding(true)` 槽位重置后，OpenGFW v0.4.3 三节点实机复测结果：**60/60 业务全通 + 27/27 主动探测全通**，`obs-tls-sni = 254`，`obs-fet-exempt = 345`（`block-fet = 0`），`obs-trojan-negative = 60`（`block-trojan = 0`），**`trojan.seq` 唯一度升至 `60/60`（100% 互异）**：`TIME_SYNC` `43..152B`（47 异值）、`CAP_REQ` `64..174B`（46 异值）、`CAP_ACK` `54..166B`（46 异值），彻底消灭定长特征。
 
 ---
 

@@ -251,6 +251,18 @@ pub(crate) async fn scan_runtime_config(config_path: &str) -> RuntimeScan {
                 }
                 // 客户端版本识别 (两端同开: 客户端发 / 服务端读)。
                 crate::client_info::set_enabled(tuning.client_info);
+                // Class 1 统一能力协商 (proto_ver=0x03) 服务端灰度开关 + 空闲 reap 上限。
+                // 默认关 → 老客户端 100% 互通; 运行期钳制在 [60, 300]。
+                crate::crypto::cap::set_cap_negotiation(tuning.cap_negotiation);
+                crate::crypto::cap::set_max_idle_reap_secs(
+                    tuning.max_idle_reap_secs.unwrap_or(300).clamp(60, 300),
+                );
+                if tuning.cap_negotiation {
+                    warn!(
+                        "cap_negotiation enabled (proto_ver=0x03): requires all clients upgraded to versions supporting CAP_REQ/CAP_ACK. \
+                         Legacy clients (v0.15-v0.18.0) only accept proto_ver 0x01|0x02 and will fail closed."
+                    );
+                }
                 if tuning.client_info {
                     warn!("client_info enabled: requires both ends to enable (one-sided enable will send extra or miss a frame causing connection failure).");
                 }
