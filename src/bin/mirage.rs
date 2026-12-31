@@ -6,6 +6,9 @@ pub mod group_adjust;
 #[path = "mirage/config_edit.rs"]
 mod config_edit;
 
+#[path = "mirage/service.rs"]
+mod service;
+
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("MIRAGE_GIT"), ")");
 
 #[derive(Parser, Debug)]
@@ -220,6 +223,17 @@ enum Mode {
         /// 等待超时秒 (超时未抓到即退出 1)
         #[arg(long, default_value_t = 180)]
         timeout: u64,
+    },
+    /// 系统服务管理 (自动识别 systemd / OpenRC / init.d: 启停、状态查询、日志与启动错误检索、安装卸载)
+    Service {
+        /// 指定 init 系统 (默认 auto 自动探测)
+        #[arg(long, global = true, default_value = "auto", value_parser = ["auto", "systemd", "openrc", "initd"])]
+        init: String,
+        /// 指定服务名 (如 mirage-rs-server; 缺省自动发现已安装的 mirage 服务)
+        #[arg(short = 'n', long, global = true)]
+        name: Option<String>,
+        #[command(subcommand)]
+        action: service::ServiceAction,
     },
 }
 
@@ -1743,6 +1757,9 @@ async fn main() -> anyhow::Result<()> {
         Mode::QuicPin { config } => std::process::exit(run_quic_pin(config)),
         Mode::WgKeygen { psk } => std::process::exit(run_wg_keygen(*psk)),
         Mode::WgPubkey => std::process::exit(run_wg_pubkey()),
+        Mode::Service { init, name, action } => {
+            std::process::exit(service::run(init, name.as_deref(), action))
+        }
         _ => {}
     }
 

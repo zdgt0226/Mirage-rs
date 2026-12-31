@@ -1,5 +1,26 @@
 # Changelog - Mirage-rs
 
+## [Unreleased]
+
+- **无协议断代**，与 v0.15.x – v0.19.0 两端 100% 互通。
+
+### feat(cli): 内置系统服务管理 (`mirage service`)
+- **跨 Init 系统统一管理**（`src/bin/mirage/service.rs`、`src/bin/mirage.rs`，零新增第三方依赖）：
+  - 自动探测宿主机 init 系统（优先级对齐 `install.sh`：`systemd` > `OpenRC` > `init.d` / SysV / BusyBox，支持 `--init` 显式覆写），自动发现 `install.sh` 标准名（`mirage-rs-{server,client,lite-server,lite-client,server-v15}`、`mirage-{server,client}`）及 `mirage*` 自定义服务。
+  - 完整子命令：`status`（状态/PID/自启/定义与配置路径/退出码/重启次数）、`start` / `stop` / `restart`（启停后 600ms 复检，未拉起或秒崩自动触发启动错误诊断）、`enable` / `disable`、`logs [-l N] [-f]`（`journalctl` 或纯 Rust 尾部读取 + 日志轮转续追）、`install` / `uninstall`（安装前默认 `Config::parse_with_diagnostics` 校验拦截，生成对齐 `install.sh` 的 unit/脚本）。
+  - **启动错误检索与根因诊断 (`mirage service errors`)**：同步做内联配置静态预检 + 扫描日志错误上下文，自动归类端口占用、配置解析/未知字段、二进制或配置路径缺失、权限/eBPF memlock、OOM（提示 `low_memory`/`low_end`）与 Rust panic 并给出排障命令。
+  - 严格安全边界：纯 argv 数组调用外部命令（禁用 `sh -c`），严格校验服务名与脚本路径防注入；非 Linux 平台明确提示并通过 `cfg` 门控保持零编译告警。
+- 新增 6 项 `service::tests::*` 单元测试并在 Debian 12 实机 systemd 环境完成端到端冒烟验证。
+
+### feat(tls): 服务端 ML-KEM 伪装模板双路对齐与指纹捕获/回放加固 (`PC-009`)
+- **服务端双路真实伪装站模板池**（`src/crypto/handshake_cache.rs`、`src/proxy/pool.rs`）：
+  - `fetch_real_server_hello` 参数化 `prefer_mlkem`，`fetch_batch` 配对交替拉取 Chrome（含 `X25519MLKEM768` `0x11EC`）与 OkHttp（仅经典 `0x001D`/P256/P384）两路真实伪装站模板，消除现代 CDN 伪装站主动探针（~1210B `0x11EC`）与合法连接（~122B `0x001D`）的 ServerHello 长度与曲线分裂。
+  - `select_template` 改为按客户端 `key_share (0x0033)` 预发顺序优先匹配（同时保持 RFC 8446 §4.2.8 曲线集合约束），客户端补充 ~1210B `0x11EC` ServerHello flight 解析单测。
+- **客户端指纹捕获与回放演进加固**（`src/proxy/tls_capture.rs`、`src/crypto/tls_raw.rs`、`src/startup.rs`、`src/config_watcher.rs`）：
+  - `tls_capture` 切换至 `tls_parse` 统一解析器：强制含合法 SNI、拦截 `pre_shared_key (0x0029)` / `early_data (0x002a)` 并保持 armed 等待新握手、回放前试跑 `build_from_template` 确保捕获即有效；peek 缓冲扩至 8192B 并支持 500ms 跨 TCP 拆包重 peek（覆盖 ~1786B ML-KEM ClientHello）；sidecar JSON 新增 `ja4` 与 `key_share_groups` 并以 `0600` 权限原子落盘。
+  - `build_from_template` 新增 Chrome 110+ 每连接扩展等长洗牌（固定首尾 GREASE 书挡与 `0x0015` padding，保持总长与 JA4 恒定、JA3 每连接自然随机）；补齐多槽位独立 GREASE、真 X25519 ECH `enc`（RFC 9180 MSB 恒 0 + 随机 `config_id`）、P-384 (`0x0018`, 97B) 合法曲线点刷新与未知曲线一次性 `warn!`。
+  - `client_hello_template` 迁至 `ArcSwap` 实现配置热重载免重启（非法模板 fail-closed 保留旧有效模板，移除字段自动回落内置浏览器轮换）。
+
 ## [v0.19.0] - 低性能硬件精简、治理四件套与 Class 1 能力协商 (`proto_ver=0x03`) (2026-12-31)
 
 - **Phase 2 三端同步基线版本**：`Mirage-rs` 与 `MirageMac` 同步内置 `proto_ver=0x03` 客户端能力；`Mirage-android` 同步 `vendor-sync.sh` 后即可开启服务端 `tuning.cap_negotiation: true`。

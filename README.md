@@ -333,6 +333,14 @@ mirage-rs test -c config.json                                 # --tag 只测某�
 
 # 交互式配置管理 (节点增删改查 / 协议参数 / 多用户管理 / 待保存改动 diff / 校验与热重载/重启辅助)
 mirage-rs config -c config.json
+
+# 系统服务管理 (自动识别 systemd / OpenRC / init.d; 启停、状态、日志、启动错误检索与安装卸载)
+mirage-rs service status                                      # 列出所有已发现的 mirage 服务状态与配置路径
+mirage-rs service start  -n mirage-rs-server                  # 启动 (若秒崩/失败自动检索启动错误并给排障建议)
+mirage-rs service restart -n mirage-rs-server                 # 重启 / stop / enable / disable
+mirage-rs service logs   -n mirage-rs-server -l 100 -f        # 查看/持续跟踪日志 (journalctl 或日志文件)
+mirage-rs service errors -n mirage-rs-server                  # 检索启动失败原因 + 内联配置预检 + 根因排障建议
+mirage-rs service install --role server -c /etc/mirage-rs/config_server.json --enable --start
 ```
 
 > **默认出站与出站组**:
@@ -358,6 +366,7 @@ mirage-rs config -c config.json
 | **路由 (Routing)** | `rules` 增删改、`default_outbound` 切换、`profiles` / `device_profiles` 策略、`geo_alias` | **自动热重载** | `config_watcher` 监听文件写入，约 1 秒内重建 `RouterEngine`，已有连接不中断 |
 | **用户与凭据** | `mirage_server` 的 `users` 增删改、密码变动、`rate_limit_kbps` 限速、流量配额及主密码 | **自动热重载** | 动态热替换凭据注册表与限额器；删除或改密后立即吊销对应存量会话 |
 | **Geo 规则数据** | `tuning.geo_sources`、`tuning.geo_update_days` 及本地 `.dat` 文件更新 | **自动热重载** | 重建更新调度器，新 `.dat` 文件落地自动重编路由规则集 |
+| **TLS 指纹模板** | `tuning.client_hello_template` 路径变更、模板文件更新或移除 | **自动热重载** | `ArcSwap` 原子切换自定义 ClientHello 模板；新模板无效时 fail-closed 保留旧有效模板 |
 | **出站 (Outbounds)** | 增删节点、修改端口/密钥/伪装/传输方式/连接池/组成员 | **需重启服务** | 防止在途连接断裂与连接池任务泄漏，热重载保持既有出站不变 |
 | **入站 (Inbounds)** | 监听端口 `port` / `listen`、`transport`、PFS、伪装站、Brutal、`allow_local_targets`、增删入站 | **需重启服务** | 监听 socket 与传输栈在启动阶段绑定，修改后需重启释放或接管端口 |
 | **核心调优 (Tuning)** | `tls_padding`、`cipher_agility`、`ebpf_mode`、`dns_tcp_resolver`、`client_hello_guard` | **需重启服务** | 加密策略与系统级解析器在进程启动初始化阶段生效 |
@@ -373,13 +382,13 @@ mirage-rs config -c config.json
 ### ✅ 已完成
 
 - [x] **透明网关与传输加速**: eBPF 透明网关全链路跑通 (TCP + UDP + 隧道 + 回源)；TCP Brutal 拥塞控制支持 group_id（按客户端 IP 分组共享带宽，v1 模块自动回落）；MSS clamp 内联 `tc_divert` 自动按 MTU 下发防 PMTU 黑洞。
-- [x] **TLS 仿真与抗识别**: TLS 1.3 ClientHello 字节级仿真（三 Profile 轮换 + 后量子 key_share）；指纹捕获与回放（`mirage tls-capture` 提取真浏览器指纹存入 `client_hello_template`）；定长填充整形 (`tls_padding_scheme` 抹除握手 burst 指纹）。
+- [x] **TLS 仿真与抗识别**: TLS 1.3 ClientHello 字节级仿真（三 Profile 轮换 + 后量子 `X25519MLKEM768`）；服务端双路真实伪装站 ServerHello 模板池（Chrome ML-KEM + OkHttp 经典曲线按客户端首选顺序匹配）；指纹捕获与回放（`mirage tls-capture` 跨包重 peek / PSK 拦截 / JA4 元数据 + `client_hello_template` Chrome 110+ 扩展洗牌与热重载）；定长填充整形 (`tls_padding_scheme` + Class 1 动态开启与控制帧随机尾零填充抹除握手 burst 指纹)。
 - [x] **安全与认证体系**: 协议新鲜性加固（v0.15 断代：双随机 master salt 派生 + token tag 绑定 random，防重放与伪造）；可选前向保密 PFS（一次性 X25519 ECDH + Elligator2 编码消除特征）；入站认证（SOCKS5/HTTP 认证防开放代理）；外部审计清零（API 限流、供应链门禁、模板防漂移测试、版本歪斜诊断）。
 - [x] **多用户与配额限速**: `mirage_server.users[]` 多用户凭据与 per-user 密钥隔离；按用户独立限速 (`rate_limit_kbps`) 与按月流量配额 (`quota_gb`, `quota_reset_day`)，超额断连回落；`/api/users` 动态管理与凭据热重载吊销。
 - [x] **出站与中转接入**: 轻量模式 (`lite-server` / `lite-client`)；Shadowsocks 上游 (SIP004/SIP022)；WireGuard 出站与上游中转；统一出站流接口 (`OutboundNode::connect`)；**服务端出站与路由引擎**（顶层 `outbounds` 与 `routing` 生效、多上游分流/落地双模式、`user` 规则条件、配置原子热重载、WG 密钥生成工具）。
 - [x] **高维分流与 DNS**: 路由 inbound 维度、裸 IP SNI 嗅探与 SOCKS5 UDP 逐包路由；DNS 规则层 (`advanced_dns.rules` 分流/静态/拦截)；局域网 53 端口劫持与 IP 版本策略；进程名分流 (`process_name`)；灰域名自适应分类 (`auto_classify`)。
 - [x] **性能调优与架构**: Cipher agility 自动协商硬件加速 AES-256-GCM（`tuning.cipher_agility`）；UDP 多路复用 (`tuning.udp_mux` 突破并发带机量瓶颈)；IPv6 隧道传输支持；隧道 relay 缓冲调优 (上行 64KB buf + greedy `try_read`)。
-- [x] **运维工具与看板**: Web 看板 Mirage Console（双主题、中英双语、分角色视图、可视化规则编辑）；配置工具链 (`check` / `format` / `import` / `test` / `config`)；Geo 规则自动更新与热重载；CI 确定性回归哨兵；cosign keyless 供应链签名与多架构容器镜像。
+- [x] **运维工具与看板**: Web 看板 Mirage Console（双主题、中英双语、分角色视图、可视化规则编辑）；配置工具链 (`check` / `format` / `import` / `test` / `config`)；**内置跨 init 服务管理** (`service`: 自动识别 systemd / OpenRC / init.d，支持启停/自启/状态/日志/启动错误检索与根因诊断/安装卸载)；Geo 规则自动更新与热重载；CI 确定性回归哨兵；cosign keyless 供应链签名与多架构容器镜像。
 - [x] **节点健康判定迟滞 (v0.17.2, 参考 honk)**: 连续失败 3 次判死, 判死后连续成功 2 次才恢复; 网络变化时取消退避立即重建, 判死节点成功 1 次即恢复; urltest 不再黏在已判死的当前节点上。
 - [x] **urltest 真实连接失败降级 (v0.17.6, 参考 honk)**: 跨 3 个不同目标真实连接失败 (0 字节且对端异常结束, 或获取隧道失败; 服务端报告"目标不可达"的不算) 时罚分 300s, 收到首字节即记成功, 连续成功 2 次或 300s 到期后清除罚分 (到期清零失败计数); urltest 优先选未罚分节点且被罚分节点不享受迟滞保护, 全部罚分时回退按延迟选; 罚分不判死不影响其他出站。
 - [x] **urltest 连续明显变慢触发补测 (v0.17.6, 参考 honk)**: 真实连接 (TCP / QUIC) 首字节耗时 (下行首字节即测 TTFB) 超过 max(4×中位延迟, 中位+1500ms) 跨 3 个不同目标触发立即补测 (同节点 60s 冷却); 补测确认变慢则 300s 内按 max(中位, 补测延迟) 参与 urltest 选路 (RTT 测速类型同受约束), 普通探测恢复正常提前解除; 健康检查 interval=0 时不生效。
@@ -433,6 +442,9 @@ mirage-rs config -c config.json
 
 | 版本 | 发布日期 | 核心重大特性与变更 |
 | :--- | :--- | :--- |
+| **v0.19.0** | 2026-12-31 | **无协议断代 (Class 1 Phase 1 + 低配精简)**: 统一加密能力协商 `proto_ver=0x03` (`CAP_REQ`/`CAP_ACK`, 含 `TLV_PADDING` 与 `TIME_SYNC` 随机尾零消除控制帧定长指纹，OpenGFW v0.4.3 实测 0 拦截); 可选 feature `wg-upstream`/`geo-updater` (`--no-default-features` headless -45.0%); `TieredBuf` 阶梯缓冲与 `low_end` 档位; `tc_divert` `ipv6_fail_closed` 与 `CredConnGuard`; 建立治理四件套。 |
+| **v0.18.0** | 2026-12-30 | **无协议断代**: 弱网专项优化（服务端 Happy Eyeballs v2 并发竞速拨号与胜者钉选、随机化 DRS 记录分片、`TCP_NOTSENT_LOWAT=16KB`、首包合并、TLS ClientHello 透明故障转移）；移动网控制帧超时 8–12s 随机抖动；全局深度审计 P0–P2 修复（单 `0x17` 合并模板、统一 `tls_parse`、`dns_xdp` 指令压至 1,371 条、eBPF 指令回归门禁）。 |
+| **v0.17.13** | 2026-12-27 | **无协议断代**: 全局审计 P0–P3 批量加固（`mirage_tun_helper` 随机令牌、WebUI CORS/限流、AEAD 密钥内存清零、每服务器 `time_sync` 偏移隔离）。 |
 | **v0.17.12** | 2026-11-09 | **无协议变更**: 启动 / 热重载写进日志的配置检查提示改为英文 (纯 ASCII), 避免非 UTF-8 环境乱码; `mirage check` 命令行与控制台仍显示中文。 |
 | **v0.17.11** | 2026-11-08 | **无协议断代**: 多模型审计修复: QUIC 节点不再因服务端路由拒绝被误罚; 服务端上游故障仍计节点失败; "目标不可达"一律给本地应用 RST; 服务端首包写目标失败也报告目标不可达; 半关闭收尾计时写成功后也刷新; Mirage TCP / WG 首包计入流量统计。 |
 | **v0.17.10** | 2026-11-08 | **无协议变更**: 服务端上游先结束后, 客户端 30s 不关隧道即断开 (原等 1800s, 主要照顾老客户端); 出站组成员全部判死时日志写明原因; 运行时日志与错误文本全部改为英文 (纯 ASCII), 避免非 UTF-8 环境乱码 (`check` 提示与 `config` 交互仍为中文)。 |

@@ -46,7 +46,7 @@
 ### 2.1 握手阶段（明文 TLS 1.3 外观）
 
 1. **Client → Server：fake `ClientHello`**（`src/crypto/tls_raw.rs` / `src/crypto/hello_auth.rs`）
-   - 浏览器 Profile 轮换（Chrome / Firefox / Android-Conscrypt）或 `client_hello_template` 抓取模板。
+   - 浏览器 Profile 轮换（Chrome / Firefox / Android-Conscrypt）或 `client_hello_template` 抓取模板（`PC-009`：支持 `ArcSwap` 热重载、Chrome 110+ 每连接扩展等长洗牌、独立 GREASE、真 X25519 ECH `enc` 与 P-384 曲线点刷新；`tls_capture` 拦截 PSK/early_data/无 SNI 并支持 8192B 跨包重 peek）。
    - `client_random`（32B）：
      - 非 PFS：真随机 32B。
      - `pfs: true`：Elligator2 编码的一次性 X25519 公钥 representative（32B，torsion-dirty + 高 2 位随机化，统计学均匀不可区分，`src/crypto/pfs.rs`）。
@@ -63,7 +63,7 @@
    - **认证失败**：不落任何异常响应，立即将原始字节透明转发至 `camouflage_host:443`。
 
 2. **Server → Client：fake `ServerHello` Flight**（`src/crypto/handshake_cache.rs`）
-   - 从真实 `camouflage_host` 预抓取的 TLS 1.3 模板中按客户端 `key_share` 曲线匹配选取。
+   - 从真实 `camouflage_host` 预抓取的 TLS 1.3 模板中按客户端 `key_share` 预发曲线首选顺序匹配选取（`PC-009`：双路交替抓取 Chrome `0x11EC` X25519MLKEM768 与 OkHttp 经典 `0x001D` 模板，确保现代 CDN 伪装站下合法连接与透明反射的 ServerHello 曲线/长度一致）。
    - 逐连接重写：`server_random`（非 PFS 为真随机 32B；`pfs: true` 为服务端 Elligator2 representative 32B）、回显客户端 `session_id`、随机化 `key_share` 公钥载荷（`X25519` 32B 或 `X25519MLKEM768` 1120B）、将伪装站多条 `0x17` 加密记录**合并为单条 `0x17` 记录**（封顶 16384B，保证书链尺寸且消除残留记录破坏首帧解密）。
    - 下发前按 `camouflage_rtt` EWMA 注入对齐延迟，使认证成功与失败回落首包 RTT 不可区分。
 
