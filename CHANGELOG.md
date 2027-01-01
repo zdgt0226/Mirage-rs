@@ -4,6 +4,22 @@
 
 - **无协议断代**，与 v0.15.x – v0.19.0 两端 100% 互通。
 
+### refactor(install): 配置构建层重构 + 新增 `mirage init` 子命令
+- **`mirage-rs init`**（`src/bin/mirage/init_config.rs`，零新增依赖）：由二进制自身用 `serde_json` 构建 `server` / `client` / `lite-server` / `lite-client` 配置，彻底取代 `install.sh` 里 bash 字符串拼 JSON。
+  - 口令 / GUI token / 入站认证仅经环境变量（`MIRAGE_INIT_PASSWORD` / `MIRAGE_INIT_GUI_TOKEN` / `MIRAGE_INIT_INBOUND_AUTH=user:pass`）传入，不进 argv；出站 / 规则 / 上游经 `--outbounds-file` / `--rules-file` / `--upstream-file` 传入并逐项校验（tag 唯一、类型合法）。
+  - 写盘前走与 `mirage check` 同一套 `Config::parse_with_diagnostics` 闸门（lite 角色走 serde 校验），有问题拒绝落盘；恒 `0600` 原子写，已存在文件须 `--force` 并自动备份 `.bak`。
+  - 新装服务端默认开启 `tuning.cap_negotiation`（Class 1 能力协商，`tls_padding` / AES-256-GCM / 空闲回收对齐均在加密信道内自动协商，不再写静态 `tls_padding`），默认 `block_private_targets: true`；`--profile auto` 按 `MemTotal <= 256MiB` 自动套 `low_memory` + `low_end`。
+  - 8 项单测（特殊字符口令往返、tag 冲突、缺口令拒绝、网关/路由预设校验、低内存阈值等）。
+- **`install.sh`**：
+  - 新增配置构建层（`mirage_init_supported` / `run_mirage_init` / `write_*_config` / `verify_config_file` / `ask_uint`）：优先调用 `mirage-rs init`；二进制过旧（无 `init`）时回退为 `legacy_write_*`（已修复 GUI token 未转义）。生成后统一再跑 `mirage-rs check` 闸门，未通过须用户确认才继续注册服务。
+  - 服务端部署新增「Class 1 能力协商」询问（默认开，提示需所有客户端 >= v0.19.0）；日志滚动参数改为正整数校验；代理用户名含 `:` 直接拒绝。
+  - 服务注册优先使用 `mirage-rs service install`（systemd / OpenRC / init.d 统一模板 + 启动失败自动根因诊断），旧二进制或 `proxy_local` 客户端（需 resolv.conf 守护）回退脚本内置模板。
+  - **交互与视觉体验重构（UI v2，参考 `pi.dev/install.sh` / `rustup`）**：
+    - 渐进增强：完整 TTY 下支持方向键/数字直选菜单（带 `<TAB>` 分栏说明）、单键确认 (`y`/`n`/`Enter`)、交互后自动折叠为单行结论、下载 spinner（实时显示已用时与已下载体积）、步骤编号 `phase` (`[1/3]`)、`preflight_panel` 环境预检面板、`summary_box` 配置摘要与部署汇总，以及 `EXIT` trap 自动恢复终端光标；非交互/管道/`NO_COLOR`/`TERM=dumb`/`MIRAGE_PLAIN=1` 自动降级为无转义码纯文本，非 UTF-8 终端自动降级为 ASCII 字形。
+  - `tests/install_ui_test.sh` 升级 UI v2 契约并新增 B9 配置构建层（总计 114/114 PASS）。
+- **fix(service)**：`mirage service errors` 不再把 INFO 级 "configuration validation passed (no unknown fields...)" 正常行误报为错误（INFO/DEBUG/TRACE 行仅匹配强错误关键字），并补回归单测。
+- 实机（Debian 12 VPS）验证：`init` 生成配置 → `check` → `service install` → `mirage test` 握手 45ms → `uninstall` 清理，全链路通过。
+
 ### feat(cli): 内置系统服务管理 (`mirage service`)
 - **跨 Init 系统统一管理**（`src/bin/mirage/service.rs`、`src/bin/mirage.rs`，零新增第三方依赖）：
   - 自动探测宿主机 init 系统（优先级对齐 `install.sh`：`systemd` > `OpenRC` > `init.d` / SysV / BusyBox，支持 `--init` 显式覆写），自动发现 `install.sh` 标准名（`mirage-rs-{server,client,lite-server,lite-client,server-v15}`、`mirage-{server,client}`）及 `mirage*` 自定义服务。

@@ -9,6 +9,9 @@ mod config_edit;
 #[path = "mirage/service.rs"]
 mod service;
 
+#[path = "mirage/init_config.rs"]
+mod init_config;
+
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("MIRAGE_GIT"), ")");
 
 #[derive(Parser, Debug)]
@@ -224,6 +227,10 @@ enum Mode {
         #[arg(long, default_value_t = 180)]
         timeout: u64,
     },
+    /// 生成并校验初始配置 (口令经环境变量 MIRAGE_INIT_PASSWORD 传入; 经 check 闸门后 0600 原子写盘)
+    ///
+    ///   MIRAGE_INIT_PASSWORD=... mirage-rs init --role server --camouflage-host www.example.com -o config_server.json
+    Init(Box<init_config::InitArgs>),
     /// 系统服务管理 (自动识别 systemd / OpenRC / init.d: 启停、状态查询、日志与启动错误检索、安装卸载)
     Service {
         /// 指定 init 系统 (默认 auto 自动探测)
@@ -1760,6 +1767,7 @@ async fn main() -> anyhow::Result<()> {
         Mode::Service { init, name, action } => {
             std::process::exit(service::run(init, name.as_deref(), action))
         }
+        Mode::Init(a) => std::process::exit(init_config::run(a)),
         _ => {}
     }
 

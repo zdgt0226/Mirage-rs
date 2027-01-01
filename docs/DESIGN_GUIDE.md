@@ -44,7 +44,7 @@ Mirage-rs 的一切架构与取舍，必须同时服务于两根支柱：
 - **传输与数据面**（`src/proxy/`）：`mirage_server/`（握手、伪装回落、`control.rs`、`tcp_relay.rs`、`udp_relay.rs`）、`pool.rs` / `tunnel.rs`（客户端暖池）、`handler.rs`（SOCKS/HTTP/透明入站转发、首包合并、TLS ClientHello 透明故障转移）、`relay_buf.rs`（`TieredBuf`）、`resolver.rs`（Happy Eyeballs v2 竞速 + 胜者钉选 + SSRF 过滤）、`udp_mux.rs`、`splice.rs`、`quic.rs`（实验传输）。
 - **路由、DNS 与内核加速**（`src/router/`、`src/dns/`、`src/ebpf/`、`ebpf-src/`）：路由规则引擎、Fake-IP 稀疏映射、XDP 极速 DNS 缓存、`tc_divert` 透明分流（支持 `ipv6_fail_closed`）。
 - **外围能力**（严格可裁剪）：WebUI（`src/api/`）、WireGuard 用户态上游（`src/proxy/wg/`）、Geo 在线更新与订阅拉取（`src/router/geo_updater.rs`）。
-- **零额外依赖运维 CLI**（`src/bin/mirage/`）：配置交互编辑与校验（`config_edit.rs` / `group_adjust.rs`）、跨 init 系统服务管理与启动错误检索（`service.rs`，支持 systemd / OpenRC / init.d，纯 `std` 无第三方依赖）。
+- **零额外依赖运维 CLI**（`src/bin/mirage/`）：配置交互编辑与校验（`config_edit.rs` / `group_adjust.rs`）、初始配置生成（`init_config.rs`：唯一的配置构建入口，`install.sh` 不得再新增 bash 拼 JSON）、跨 init 系统服务管理与启动错误检索（`service.rs`，支持 systemd / OpenRC / init.d，纯 `std` 无第三方依赖）。
 
 ### 3.2 Cargo Feature 矩阵（精简与低配指南）
 

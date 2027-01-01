@@ -685,6 +685,24 @@ const ERROR_NEEDLES: &[&str] = &[
     "exit-code",
 ];
 
+/// 即使是 INFO/DEBUG/TRACE 级别日志也值得关注的强错误关键字 (其余关键字如 `unknown field` 会误伤
+/// "configuration validation passed (no unknown fields...)" 这类正常信息行)。
+const STRONG_NEEDLES: &[&str] = &[
+    "panic",
+    "fatal",
+    "address already in use",
+    "permission denied",
+    "operation not permitted",
+    "no such file or directory",
+    "oom-kill",
+    "out of memory",
+    "status=",
+];
+
+fn is_low_severity_log(lower: &str) -> bool {
+    [" info ", " debug ", " trace "].iter().any(|l| lower.contains(l))
+}
+
 /// 从原始日志中提取启动错误行（保留前 1 行上下文、去重、最多返回 40 行）并自动归类排障建议。
 pub fn analyze_startup_errors(raw_log: &str) -> ErrorReport {
     let lines: Vec<&str> = raw_log.lines().collect();
@@ -692,7 +710,13 @@ pub fn analyze_startup_errors(raw_log: &str) -> ErrorReport {
 
     for (idx, line) in lines.iter().enumerate() {
         let lower = line.to_ascii_lowercase();
-        if ERROR_NEEDLES.iter().any(|n| lower.contains(n)) {
+        let low_sev = is_low_severity_log(&lower);
+        let hit = if low_sev {
+            STRONG_NEEDLES.iter().any(|n| lower.contains(n))
+        } else {
+            ERROR_NEEDLES.iter().any(|n| lower.contains(n))
+        };
+        if hit {
             if idx > 0 {
                 selected_indices.insert(idx - 1);
             }
@@ -1648,6 +1672,15 @@ mod tests {
         let r = analyze_startup_errors(clean);
         assert!(r.matched_lines.is_empty());
         assert!(r.hints.is_empty());
+
+        // 回归: INFO 级别的 "no unknown fields" 正常信息行不应误报
+        let info_ok = "x INFO mirage_rs::startup: configuration validation passed (no unknown fields, references intact)\n";
+        let r = analyze_startup_errors(info_ok);
+        assert!(r.matched_lines.is_empty(), "INFO 正常信息行误报: {:?}", r.matched_lines);
+        assert!(r.hints.is_empty());
+        // INFO 级别但含强错误关键字仍应命中
+        let info_bad = "x INFO bind: Address already in use\n";
+        assert!(!analyze_startup_errors(info_bad).matched_lines.is_empty());
     }
 
     #[test]

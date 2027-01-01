@@ -4,40 +4,89 @@
 set -euo pipefail
 
 # ──────────────────────────────────────────────────────────────────────────────
-# 基础 UI 工具
+# 基础 UI 工具 (UI v2)
+#
+# 设计参考 pi 安装脚本 (pi.dev/install.sh) 与 rustup / uv 一类现代安装器:
+#   - 渐进增强: 有 tty + UTF-8 + 彩色 → 方向键菜单 / 单键确认 / spinner / 步骤编号;
+#     管道、重定向、NO_COLOR、TERM=dumb、MIRAGE_PLAIN=1 → 纯文本逐行问答, 输出不含转义码;
+#   - 交互后折叠: 菜单 / 确认选完后折叠成一行 `✓ 问题 › 答案`, 屏幕只留结论, 不留垃圾;
+#   - 安全收尾: 隐藏光标的任何路径 (正常 / Ctrl+C / 报错) 都由 EXIT trap 恢复终端状态。
+# 颜色门控: stderr 是 tty 且未设 NO_COLOR 才上色 (no-color.org: NO_COLOR 存在即生效)。
 # ──────────────────────────────────────────────────────────────────────────────
-# 颜色门控: stderr 是 tty 且未设 NO_COLOR 才上色。输出被管道/重定向或设了 NO_COLOR
-# 时只发纯文本, 免日志里留 \033[..m 转义乱码 (遵循 no-color.org: NO_COLOR 存在即生效)。
 USE_COLOR=1
+UI_CURSOR_HIDDEN=0
+UI_CHARMAP_UTF8=0
 _init_color() {
-    if [[ -t 2 && -z "${NO_COLOR+x}" ]]; then USE_COLOR=1; else USE_COLOR=0; fi
+    if [[ -t 2 && -z "${NO_COLOR+x}" && "${TERM:-}" != dumb ]]; then USE_COLOR=1; else USE_COLOR=0; fi
 }
 _init_color
+# locale 变量没写 UTF-8 时再问一次 `locale charmap` (部分 VPS 的 LANG 为空但系统是 UTF-8)。
+if [[ "$(LC_ALL='' locale charmap 2>/dev/null || true)" == UTF-8 ]]; then UI_CHARMAP_UTF8=1; fi
 _c() {
     if [[ "${USE_COLOR:-1}" == 1 ]]; then printf "\033[%sm%s\033[0m" "$1" "$2"; else printf "%s" "$2"; fi
 }
-info()  { echo "$(_c 36 "[*]") $*" >&2; }
-ok()    { echo "$(_c 32 "[✓]") $*" >&2; }
-warn()  { echo "$(_c 33 "[!]") $*" >&2; }
-err()   { echo "$(_c 31 "[✗]") $*" >&2; exit 1; }
-UI_WIDTH=56
-_rule() { # char [count]
-    local n=${2:-$UI_WIDTH} out=""
-    while (( n-- > 0 )); do out+=$1; done
-    printf "%s" "$out"
+# Unicode 终端判定 (pi 同款: locale 含 UTF-8, 或已知的 UTF-8 终端程序)。
+_unicode() {
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+        *UTF-8*|*utf-8*|*UTF8*|*utf8*) return 0 ;;
+    esac
+    case "${TERM_PROGRAM:-}" in
+        Apple_Terminal|iTerm.app|vscode|WezTerm) return 0 ;;
+    esac
+    [[ "$UI_CHARMAP_UTF8" == 1 ]]
 }
-# 主步骤标题: 上下两条 ═ 线, 加粗品红
-title() {
-    local line; line=$(_rule '═')
-    printf "\n%s\n" "$(_c '1;35' "$line
-  $*
-$line")" >&2
-    echo >&2
+# 字形表: 一处定义, 全局一致; 非 Unicode 终端降级为 ASCII。
+_glyph() {
+    if _unicode; then
+        case $1 in
+            info) printf '›' ;; ok) printf '✓' ;; warn) printf '!' ;; err) printf '✗' ;;
+            ask) printf '?' ;; ptr) printf '❯' ;; mark) printf '◆' ;; sub) printf '◇' ;;
+            rule) printf '─' ;; tl) printf '┌' ;; bar) printf '│' ;; bl) printf '└' ;; dot) printf '·' ;;
+        esac
+    else
+        case $1 in
+            info) printf '>' ;; ok) printf '+' ;; warn) printf '!' ;; err) printf 'x' ;;
+            ask) printf '?' ;; ptr) printf '>' ;; mark) printf '*' ;; sub) printf '-' ;;
+            rule) printf -- '-' ;; tl) printf '+' ;; bar) printf '|' ;; bl) printf '+' ;; dot) printf '.' ;;
+        esac
+    fi
+}
+# 交互能力: 完整 TTY (stderr + /dev/tty 可读写) 且非 dumb 终端, 且未显式要求纯文本。
+_interactive() {
+    [[ -z "${MIRAGE_PLAIN:-}" && -t 2 && "${TERM:-}" != dumb ]] && ( : </dev/tty ) 2>/dev/null
 }
 
-# 子步骤标题: 一条 ── 线带标题, 不另起框
+info()  { echo "  $(_c 36 "$(_glyph info)") $*" >&2; }
+ok()    { echo "  $(_c 32 "$(_glyph ok)") $*" >&2; }
+warn()  { echo "  $(_c 33 "$(_glyph warn)") $*" >&2; }
+err()   { echo "  $(_c 31 "$(_glyph err)") $*" >&2; exit 1; }
+UI_WIDTH=56
+_rule() { # [count]  (字符随字形表: ─ / -)
+    local n=${1:-$UI_WIDTH} out="" g
+    g=$(_glyph rule)
+    while (( n-- > 0 )); do out+=$g; done
+    printf "%s" "$out"
+}
+
+# 步骤编号: main 按流程设 PHASE_TOTAL; phase 递增并打印 `◆ [n/N] 标题`。未设总数时等同 title。
+PHASE_N=0
+PHASE_TOTAL=0
+# 主标题: 品红加粗 + 暗色分隔线
+title() {
+    printf "\n  %s\n  %s\n" "$(_c '1;35' "$(_glyph mark) $*")" "$(_c 2 "$(_rule $((UI_WIDTH - 2)))")" >&2
+}
+phase() {
+    if (( PHASE_TOTAL > 0 )); then
+        PHASE_N=$((PHASE_N + 1))
+        title "[${PHASE_N}/${PHASE_TOTAL}] $*"
+    else
+        title "$*"
+    fi
+}
+
+# 子步骤标题
 section() {
-    printf "\n%s\n" "$(_c '1;36' "── $* $(_rule '─' 12)")" >&2
+    printf "\n  %s\n" "$(_c '1;36' "$(_glyph sub) $*")" >&2
 }
 
 # 说明文字 (stdin): 暗色, 与提问区分开; 用于选项前的简短背景说明
@@ -52,49 +101,228 @@ section_box() {
     note
 }
 
+# ── 终端 IO 原语 ──────────────────────────────────────────────────────────────
+# 读一个按键 (含方向键等转义序列) 到 stdout; Enter 输出空串; EOF/无 tty 返回非 0。
+_read_key() {
+    local k rest
+    IFS= read -rsn1 k </dev/tty || return 1
+    if [[ "$k" == $'\033' ]]; then
+        IFS= read -rsn2 -t 0.05 rest </dev/tty || true
+        k+=$rest
+    fi
+    printf '%s' "$k"
+}
+_cursor_hide() { UI_CURSOR_HIDDEN=1; printf '\033[?25l' >&2; }
+_cursor_show() { UI_CURSOR_HIDDEN=0; printf '\033[?25h' >&2; }
+# EXIT trap: 任何退出路径都恢复光标与自动换行 (main 里注册; 被 source 测试时不注册)。
+_ui_cleanup() {
+    if [[ "$UI_CURSOR_HIDDEN" == 1 ]]; then printf '\033[?25h\033[?7h' >&2 || true; fi
+}
+# 显示宽度估算 (按字节: ASCII 1 列, 3 字节 CJK 2 列): 供 CJK 标签对齐。
+_dispw() {
+    local LC_ALL=C s=$1 a
+    a=${s//[! -~]/}
+    echo $(( ${#a} + (${#s} - ${#a}) * 2 / 3 ))
+}
+_pad() { # text width → text + 空格补到 width 列
+    local s=$1 w=$2 cur
+    cur=$(_dispw "$s")
+    printf '%s%*s' "$s" $(( w > cur ? w - cur : 0 )) ''
+}
+
 ask() {
     local prompt=$1 default=${2:-} val
     local hint=""
-    [[ -n "$default" ]] && hint=" [$default]"
-    read -rp "  ${prompt}${hint}: " val </dev/tty
+    [[ -n "$default" ]] && hint=" $(_c 2 "($default)")"
+    read -rp "  $(_c 36 "$(_glyph ask)") ${prompt}${hint} $(_c 2 "$(_glyph info)") " val </dev/tty
     echo "${val:-$default}"
 }
 
+# 是/否: 交互终端下单键即答 (y / n / Enter=默认), 答完折叠成一行结论; 否则按行读取。
 ask_yn() {
-    local prompt=$1 default=${2:-y} hint val
+    local prompt=$1 default=${2:-y} hint val key ans
     hint=$( [[ "$default" == y ]] && echo "Y/n" || echo "y/N" )
+    if _interactive; then
+        printf '  %s %s %s ' "$(_c 36 "$(_glyph ask)")" "$prompt" "$(_c 2 "[$hint]")" >&2
+        while :; do
+            key=$(_read_key) || key=$'\003'
+            case "$key" in
+                y|Y) ans=y; break ;;
+                n|N) ans=n; break ;;
+                ""|" ") ans=$default; break ;;
+                $'\003'|$'\004') printf '\n' >&2; exit 130 ;;
+            esac
+        done
+        printf '\r\033[K  %s %s %s\n' "$(_c 32 "$(_glyph ok)")" "$prompt" \
+            "$(_c 2 "$(_glyph info) $([[ "$ans" == y ]] && echo 是 || echo 否)")" >&2
+        [[ "$ans" == y ]]
+        return
+    fi
     read -rp "  ${prompt} (${hint}): " val </dev/tty
     val="${val:-$default}"
     [[ "$val" =~ ^[Yy] ]]
 }
 
-# 渲染带序号的选项列表到 stderr; 第 1 项 (默认项) 行尾标 (默认), 一眼可见。
-# 纯渲染无 IO, 供 ask_choice 调用 + 单测 (见 tests/install_ui_test.sh)。
+# 渲染带序号的选项列表到 stderr (非交互回退 + 单测用); 第 1 项 (默认项) 行尾标 (默认)。
+# 选项支持 "名称<TAB>说明" 写法: 说明以暗色附在名称后。
 _render_choice() {
     local prompt=$1; shift
     local options=("$@")
-    local n=${#options[@]} i mark
+    local n=${#options[@]} i mark label desc
     echo "  $prompt" >&2
     for ((i = 0; i < n; i++)); do
         mark=""; (( i == 0 )) && mark=" (默认)"
-        printf "    %d) %s%s\n" $((i + 1)) "${options[$i]}" "$mark" >&2
+        label=${options[$i]%%$'\t'*}; desc=""
+        [[ "${options[$i]}" == *$'\t'* ]] && desc=" - ${options[$i]#*$'\t'}"
+        printf "    %d) %s%s%s\n" $((i + 1)) "$label" "$desc" "$mark" >&2
     done
+}
+
+# 菜单重绘: 在原位覆盖 (调用方已把光标移回菜单首行), 行内禁自动换行保证每项恰占一行。
+_menu_draw() { # prompt sel options...
+    local prompt=$1 sel=$2; shift 2
+    local options=("$@") n=$# i label desc
+    printf '\033[?7l' >&2
+    printf '\r\033[K  %s %s\n' "$(_c 36 "$(_glyph ask)")" "$prompt" >&2
+    for ((i = 0; i < n; i++)); do
+        label=${options[$i]%%$'\t'*}; desc=""
+        [[ "${options[$i]}" == *$'\t'* ]] && desc=${options[$i]#*$'\t'}
+        printf '\r\033[K' >&2
+        if (( i == sel )); then
+            printf '    %s %s' "$(_c '1;36' "$(_glyph ptr)")" "$(_c 1 "$label")" >&2
+        else
+            printf '      %s' "$label" >&2
+        fi
+        [[ -n "$desc" ]] && printf '  %s' "$(_c 2 "$desc")" >&2
+        printf '\n' >&2
+    done
+    printf '\r\033[K    %s\n' "$(_c 2 "↑/↓ 选择 $(_glyph dot) Enter 确认 $(_glyph dot) 数字直选")" >&2
+    printf '\033[?7h' >&2
 }
 
 ask_choice() {
     local prompt=$1; shift
     local options=("$@")
     local n=${#options[@]} val
-    _render_choice "$prompt" "${options[@]}"
+    if ! _interactive; then
+        _render_choice "$prompt" "${options[@]}"
+        while :; do
+            read -rp "  选择 [1-$n]: " val </dev/tty
+            val="${val:-1}"
+            if [[ "$val" =~ ^[0-9]+$ ]] && (( val >= 1 && val <= n )); then
+                echo "$val"
+                return
+            fi
+            echo "  无效输入, 请输入 1-$n。" >&2
+        done
+    fi
+
+    local sel=0 key idx lines=$((n + 2)) label
+    _cursor_hide
+    _menu_draw "$prompt" "$sel" "${options[@]}"
     while :; do
-        read -rp "  选择 [1-$n]: " val </dev/tty
-        val="${val:-1}"
-        if [[ "$val" =~ ^[0-9]+$ ]] && (( val >= 1 && val <= n )); then
-            echo "$val"
-            return
-        fi
-        echo "  无效输入, 请输入 1-$n。" >&2
+        key=$(_read_key) || key=$'\003'
+        case "$key" in
+            $'\033[A'|k) sel=$(( (sel + n - 1) % n )) ;;
+            $'\033[B'|j) sel=$(( (sel + 1) % n )) ;;
+            $'\033[H') sel=0 ;;
+            $'\033[F') sel=$((n - 1)) ;;
+            ""|" ") break ;;
+            [1-9])
+                idx=$((key - 1))
+                if (( n <= 9 && idx < n )); then sel=$idx; break; fi
+                ;;
+            $'\003'|$'\004') _cursor_show; printf '\033[?7h\n' >&2; exit 130 ;;
+        esac
+        printf '\033[%dA' "$lines" >&2
+        _menu_draw "$prompt" "$sel" "${options[@]}"
     done
+    # 折叠: 回到菜单首行, 清到屏幕尾, 只留一行结论
+    printf '\033[%dA\033[J' "$lines" >&2
+    label=${options[$sel]%%$'\t'*}
+    printf '  %s %s %s\n' "$(_c 32 "$(_glyph ok)")" "$prompt" "$(_c 2 "$(_glyph info) ${label}")" >&2
+    _cursor_show
+    echo $((sel + 1))
+}
+
+# ── 进度反馈 ──────────────────────────────────────────────────────────────────
+_spin_frame() { # step
+    if _unicode; then
+        local f=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+        printf '%s' "${f[$(( $1 % 10 ))]}"
+    else
+        local f=('-' '\' '|' '/')
+        printf '%s' "${f[$(( $1 % 4 ))]}"
+    fi
+}
+_human_size() { # bytes → 12.3 MiB
+    local b=${1:-0}
+    if (( b >= 1048576 )); then
+        printf '%d.%d MiB' $((b / 1048576)) $(( (b % 1048576) * 10 / 1048576 ))
+    else
+        printf '%d KiB' $((b / 1024))
+    fi
+}
+# run_step "说明" 命令 参数...  —— 命令输出落临时日志, 前台显示 spinner (+ 已用时, 可选已下载大小);
+# 成功折叠为一行 ✓, 失败展开日志尾部并返回原退出码。非交互终端直接透传输出。
+# 可选: STEP_WATCH_FILE=<路径> 在 spinner 旁显示该文件当前大小 (用于下载)。
+run_step() {
+    local label=$1; shift
+    if ! _interactive; then
+        info "${label}..."
+        "$@"
+        return
+    fi
+    local log pid rc i=0 start=$SECONDS extra=""
+    log=$(mktemp "${TMPDIR:-/tmp}/mirage-step.XXXXXX") || { "$@"; return; }
+    "$@" >"$log" 2>&1 &
+    pid=$!
+    _cursor_hide
+    while kill -0 "$pid" 2>/dev/null; do
+        extra=""
+        if [[ -n "${STEP_WATCH_FILE:-}" && -f "$STEP_WATCH_FILE" ]]; then
+            extra=" $(_human_size "$(stat -c %s "$STEP_WATCH_FILE" 2>/dev/null || echo 0)")"
+        fi
+        printf '\r\033[K  %s %s %s' "$(_c 36 "$(_spin_frame "$i")")" "$label" \
+            "$(_c 2 "$((SECONDS - start))s${extra}")" >&2
+        i=$((i + 1))
+        sleep 0.1
+    done
+    wait "$pid" && rc=0 || rc=$?
+    printf '\r\033[K' >&2
+    _cursor_show
+    if (( rc == 0 )); then
+        ok "${label} $(_c 2 "($((SECONDS - start))s)")"
+    else
+        warn "${label} 失败 (exit ${rc}), 输出尾部:"
+        tail -n 15 "$log" 2>/dev/null | sed 's/^/      /' >&2
+    fi
+    rm -f "$log"
+    return "$rc"
+}
+
+# ── 信息展示 ──────────────────────────────────────────────────────────────────
+# 一行带状态的键值 (预检面板): kv ok|warn|info 标签(2 字) 值
+kv() {
+    local kind=$1 key=$2 val=$3 color=36
+    case $kind in ok) color=32 ;; warn) color=33 ;; esac
+    local g; g=$(_glyph "$kind")
+    printf '  %s %s %s\n' "$(_c "$color" "$g")" "$(_c 2 "$(_pad "$key" 8)")" "$val" >&2
+}
+# 摘要框: summary_box "标题" 键1 值1 键2 值2 ...  (左侧竖线, 不做右边框, 避免 CJK 宽度错位)
+summary_box() {
+    local ttl=$1; shift
+    printf '\n  %s %s\n' "$(_c 2 "$(_glyph tl)")" "$(_c 1 "$ttl")" >&2
+    while (( $# >= 2 )); do
+        printf '  %s %s %s\n' "$(_c 2 "$(_glyph bar)")" "$(_c 2 "$(_pad "$1" 12)")" "$2" >&2
+        shift 2
+    done
+    printf '  %s\n' "$(_c 2 "$(_glyph bl)$(_rule $((UI_WIDTH - 3)))")" >&2
+}
+# 口令脱敏: 前 2 + **** + 后 2 (短于 8 位全遮)。
+mask_secret() {
+    local s=$1
+    if (( ${#s} < 8 )); then printf '%s' '****'; else printf '%s****%s' "${s:0:2}" "${s: -2}"; fi
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -182,8 +410,8 @@ ask_gui() {
     fi
     local scope listen_addr token="-"
     scope=$(ask_choice "GUI 监听范围" \
-        "仅本机 127.0.0.1" \
-        "全网开放 0.0.0.0 (LAN/远程访问)")
+        $'仅本机\t127.0.0.1 (推荐)' \
+        $'全网开放\t0.0.0.0 (LAN/远程，自动生成 API Token)')
     case "$scope" in
         1) listen_addr="127.0.0.1" ;;
         2) listen_addr="0.0.0.0" ;;
@@ -834,18 +1062,18 @@ detect_arch() {
 # 探测架构并从 Release 下载二进制到 $1, 带完整性校验. MIRAGE_TAG 空=latest.
 # 下载成功(且校验通过)返回 0; 下载失败返回 1 (由调用方决定回退).
 fetch_release_binary() {
-    local dest=$1 arch
+    local dest=$1 arch label
     arch=$(detect_arch)
     # 文件名跟 release.yml 上传命名严格一致 (mirage-rs-<arch>-musl).
     local download_url
     if [[ -n "$MIRAGE_TAG" ]]; then
         download_url="https://github.com/zdgt0226/Mirage-rs/releases/download/${MIRAGE_TAG}/mirage-rs-${arch}-musl"
-        info "下载指定版本 ${MIRAGE_TAG}: $download_url"
+        label="Mirage-rs ${MIRAGE_TAG} (${arch})"
     else
         download_url="https://github.com/zdgt0226/Mirage-rs/releases/latest/download/mirage-rs-${arch}-musl"
-        info "下载最新版本: $download_url"
+        label="Mirage-rs latest (${arch})"
     fi
-    if ! curl -# -fLo "$dest" "$download_url"; then
+    if ! STEP_WATCH_FILE="$dest" run_step "下载 ${label}" curl -fsSL -o "$dest" "$download_url"; then
         warn "从 GitHub Releases 下载失败, 请检查网络或手动下载编译。"
         return 1
     fi
@@ -920,6 +1148,298 @@ json_escape() {
         s=${s//"$ctl"/"$esc"}
     done
     printf '%s' "$s"
+}
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 配置构建层 (config build layer)
+#
+# 配置文件统一交给二进制自身的 `mirage-rs init` 生成: serde 序列化 (引号/换行/反斜杠天然安全)、
+# 写盘前走与 `check` 同一套校验闸门、0600 原子落盘 + .bak 备份、小内存机型自动套 low_* 档位。
+# 口令 / GUI token / 入站认证只经环境变量传入 (不进 argv, `ps` 不可见);
+# 出站 / 规则 / 上游等复杂片段经 0700 临时目录里的 JSON 文件传入。
+#
+# 仅当本机二进制过旧 (无 `init` 子命令, 例如 MIRAGE_TAG 钉住旧版或 main 先于 release) 时,
+# 才回退到下方 legacy_write_* (bash 拼 JSON, 已知局限: 不含 v0.19 新配置项)。
+# 各 write_*_config 读取调用方 (config_*) 的局部变量 —— bash 动态作用域。
+# ──────────────────────────────────────────────────────────────────────────────
+INIT_SUPPORTED=""
+mirage_init_supported() {
+    if [[ -z "$INIT_SUPPORTED" ]]; then
+        if [[ -x "$BIN_PATH" ]] && "$BIN_PATH" init --help >/dev/null 2>&1; then
+            INIT_SUPPORTED=1
+        else
+            INIT_SUPPORTED=0
+        fi
+    fi
+    [[ "$INIT_SUPPORTED" == 1 ]]
+}
+
+# 正整数输入 (带默认值), 非法重问; 防止把 "abc" / 空值写进 JSON 数值字段。
+ask_uint() { # prompt default
+    local v
+    while :; do
+        v=$(ask "$1" "$2")
+        [[ "$v" =~ ^[0-9]+$ ]] && { echo "$v"; return; }
+        warn "请输入非负整数 (收到: ${v:-空})" >&2
+    done
+}
+
+# 调用 `mirage-rs init`; 机密经全局 INIT_PWD / INIT_GUI_TOKEN / INIT_IB_AUTH 以环境变量传入。
+run_mirage_init() { # args...
+    MIRAGE_INIT_PASSWORD="${INIT_PWD:-}" \
+    MIRAGE_INIT_GUI_TOKEN="${INIT_GUI_TOKEN:-}" \
+    MIRAGE_INIT_INBOUND_AUTH="${INIT_IB_AUTH:-}" \
+        "$BIN_PATH" init --force --etc-dir "$ETC_DIR" --state-dir "$STATE_DIR" --log-dir "$LOG_DIR" "$@"
+}
+
+init_tmpdir() { # → stdout 0700 临时目录 (调用方负责 rm -rf)
+    local d
+    d=$(mktemp -d "${TMPDIR:-/tmp}/mirage-init.XXXXXX") || return 1
+    chmod 700 "$d"
+    echo "$d"
+}
+
+# 生成后用 `check` 再核一次 (init 已校验; 此处同时覆盖 legacy 回退路径与手改残留), 失败须用户确认才继续。
+verify_config_file() { # file
+    local f=$1 out
+    [[ -x "$BIN_PATH" ]] || return 0
+    if out=$("$BIN_PATH" check -c "$f" 2>&1); then
+        ok "配置校验通过 (mirage-rs check)"
+        return 0
+    fi
+    warn "配置校验未通过:"
+    printf '%s\n' "$out" | sed 's/^/      /' >&2
+    ask_yn "仍要继续注册服务?" n || err "已中止: 请修正 ${f} 后重试 (mirage-rs check -c ${f})"
+}
+
+write_server_config() { # file  (读 config_server 局部变量)
+    local f=$1
+    if ! mirage_init_supported; then
+        warn "本机二进制不支持 \`init\` 子命令, 回退旧版 bash 模板 (不含 v0.19 新配置项, 升级二进制后可重跑)。"
+        legacy_write_server_config
+        chmod 600 "$f"
+        return
+    fi
+    local tmp
+    tmp=$(init_tmpdir) || err "无法创建临时目录"
+    printf '[%s]\n' "${up_objs#,}" > "${tmp}/outbounds.json"
+    printf '%s\n' "$routing_rules" > "${tmp}/rules.json"
+    local -a a=(--role server -o "$f" --port "$port" --camouflage-host "$sni"
+        --log-level "$log_str" --default-outbound "$routing_default"
+        --outbounds-file "${tmp}/outbounds.json" --rules-file "${tmp}/rules.json"
+        --cap-negotiation "$cap_neg_bool" --gui-listen "$server_gui_listen")
+    [[ "$brutal_rate_mbps" =~ ^[0-9]+$ ]] && (( brutal_rate_mbps > 0 )) && a+=(--brutal-rate-mbps "$brutal_rate_mbps")
+    (( pfs_enabled )) && a+=(--pfs)
+    [[ "$server_gui_enabled" == true ]] && a+=(--gui)
+    local tok=""; [[ "$server_gui_token" != "-" ]] && tok=$server_gui_token
+    INIT_PWD=$pwd INIT_GUI_TOKEN=$tok run_mirage_init "${a[@]}" \
+        || { rm -rf "$tmp"; err "服务端配置生成失败 (见上方原因)"; }
+    rm -rf "$tmp"
+}
+
+write_client_config() { # file  (读 config_client 局部变量)
+    local f=$1
+    if ! mirage_init_supported; then
+        warn "本机二进制不支持 \`init\` 子命令, 回退旧版 bash 模板 (不含 v0.19 新配置项, 升级二进制后可重跑)。"
+        legacy_write_client_config
+        chmod 600 "$f"
+        return
+    fi
+    [[ "${ib_user:-}" == *:* ]] && err "代理用户名不能包含冒号 ':' (RFC 1929 user:pass 拆分歧义)"
+    local tmp
+    tmp=$(init_tmpdir) || err "无法创建临时目录"
+    local -a a=(--role client -o "$f" --server "$srv_host" --server-port "$srv_port"
+        --camouflage-host "$sni" --log-level "$log_str" --pool-size "$pool_size"
+        --listen "$inbound_listen" --port "$inbound_port" --gui-listen "$client_gui_listen")
+    [[ "$client_gui_enabled" == true ]] && a+=(--gui)
+    [[ "$udp_mux_bool" == true ]] && a+=(--udp-mux)
+    [[ -n "$pfs_line" ]] && a+=(--pfs)
+    [[ -n "${rmb:-}" ]] && a+=(--log-rotate-mb "$rmb" --log-keep-archives "${rkeep:-10}")
+    [[ -n "$cht_line" ]] && a+=(--client-hello-template "$cht_path")
+    case "$routing_preset" in
+        1) a+=(--routing cn) ;;
+        2) a+=(--routing global) ;;
+        4) a+=(--routing none) ;;
+        3)
+            local rules_inner="" r
+            for r in "${ROUTE_ADV_RULES[@]}"; do rules_inner+="${rules_inner:+,}${r}"; done
+            printf '[%s]\n' "$rules_inner" > "${tmp}/rules.json"
+            a+=(--routing custom --rules-file "${tmp}/rules.json" --default-outbound "$ROUTE_ADV_DEFAULT")
+            ;;
+    esac
+    if [[ "$CLIENT_IS_GATEWAY" == true ]]; then
+        a+=(--gateway --transparent-port "$transparent_port" --lan-iface "$lan_iface"
+            --dns-listen "$dns_listen" --dns-port "$dns_port" --fakeip-range "$fakeip_range"
+            --direct-dns "$direct_dns" --remote-dns "$remote_dns")
+        [[ -n "${direct_dns2:-}" ]] && a+=(--direct-dns "$direct_dns2")
+        [[ "$proxy_local" == true ]] && a+=(--proxy-local)
+        [[ "$dns_hijack" == true ]] && a+=(--dns-hijack)
+    fi
+    local tok=""; [[ "$client_gui_token" != "-" ]] && tok=$client_gui_token
+    INIT_PWD=$pwd INIT_GUI_TOKEN=$tok INIT_IB_AUTH=${ib_auth_pair:-} run_mirage_init "${a[@]}" \
+        || { rm -rf "$tmp"; err "客户端配置生成失败 (见上方原因)"; }
+    rm -rf "$tmp"
+}
+
+write_lite_server_config() { # file  (读 config_lite_server 局部变量)
+    local f=$1
+    if ! mirage_init_supported; then
+        legacy_write_lite_server_config
+        chmod 600 "$f"
+        return
+    fi
+    local tmp
+    tmp=$(init_tmpdir) || err "无法创建临时目录"
+    local -a a=(--role lite-server -o "$f" --port "$port" --camouflage-host "$sni")
+    (( pfs_enabled )) && a+=(--pfs)
+    if [[ -n "$ss_up" ]]; then
+        printf '%s\n' "$ss_up" > "${tmp}/upstream.json"
+        a+=(--upstream-file "${tmp}/upstream.json")
+    fi
+    INIT_PWD=$pwd run_mirage_init "${a[@]}" || { rm -rf "$tmp"; err "轻量服务端配置生成失败 (见上方原因)"; }
+    rm -rf "$tmp"
+}
+
+write_lite_client_config() { # file  (读 config_lite_client 局部变量)
+    local f=$1
+    if ! mirage_init_supported; then
+        legacy_write_lite_client_config
+        chmod 600 "$f"
+        return
+    fi
+    [[ "${u:-}" == *:* ]] && err "代理用户名不能包含冒号 ':' (RFC 1929 user:pass 拆分歧义)"
+    local -a a=(--role lite-client -o "$f" --server "$server" --server-port "$server_port"
+        --camouflage-host "$sni" --listen "$listen" --port "$lport")
+    [[ -n "$pfs_line" ]] && a+=(--pfs)
+    INIT_PWD=$pwd INIT_IB_AUTH=${ib_auth_pair:-} run_mirage_init "${a[@]}" \
+        || err "轻量客户端配置生成失败 (见上方原因)"
+}
+
+# ── 旧版 bash 拼 JSON 模板 (仅回退使用; 勿在此新增配置项) ──
+legacy_write_server_config() {  # 读取调用方局部变量 (动态作用域); 仅旧二进制无 `init` 子命令时回退使用
+    install -m 600 /dev/null "${ETC_DIR}/config_server.json"
+    cat > "${ETC_DIR}/config_server.json" <<EOF
+{
+    "schema_version": 1,
+    "log_level": "${log_str}",
+    "log_file": "${LOG_DIR}/server.log",
+    "inbounds": [
+        {
+            "type": "mirage_server",
+            "tag": "mirage-in",
+            "listen": "0.0.0.0",
+            "port": ${port},
+            "password": "$(json_escape "$pwd")",
+            "camouflage_host": "$(json_escape "$sni")"${brutal_line}${pfs_line}
+        }
+    ],
+    "outbounds": ${outbound_list},
+    "gui": {
+        "enabled": ${server_gui_enabled},
+        "listen": "${server_gui_listen}"${server_gui_token_line},
+        "stats_persist_path": "/var/lib/mirage-rs/stats_server.json"
+    },
+    "routing": {
+        "default_outbound": "$(json_escape "$routing_default")",
+        "rules": ${routing_rules}
+    },
+    "tuning": {
+        "geodata_dir": "${ETC_DIR}/geosite",
+        "block_private_targets": true
+    }
+}
+EOF
+    # 审计 P1: block_private_targets 默认开 —— 多用户公网服务端防认证客户端借机跳向内网。
+    chmod 600 "${ETC_DIR}/config_server.json"
+}
+
+legacy_write_client_config() {  # 读取调用方局部变量 (动态作用域); 仅旧二进制无 `init` 子命令时回退使用
+    install -m 600 /dev/null "${ETC_DIR}/config_client.json"
+    cat > "${ETC_DIR}/config_client.json" <<EOF
+{
+    "schema_version": 1,
+    "log_level": "${log_str}",
+    "log_file": "${LOG_DIR}/client.log",${log_rotate_line}${cht_line}
+    "inbounds": [
+        ${inbounds_json}
+    ],
+    "outbounds": [
+        {
+            "type": "mirage",
+            "tag": "proxy",
+            "server": "$(json_escape "$srv_host")",
+            "server_port": ${srv_port},
+            "password": "$(json_escape "$pwd")",
+            "camouflage_host": "$(json_escape "$sni")",
+            "pool_size": ${pool_size}${pfs_line}
+        },
+        {
+            "type": "direct",
+            "tag": "direct"
+        },
+        {
+            "type": "block",
+            "tag": "block"
+        }
+    ],
+    "gui": {
+        "enabled": ${client_gui_enabled},
+        "listen": "${client_gui_listen}"${client_gui_token_line},
+        "stats_persist_path": "/var/lib/mirage-rs/stats_client.json"
+    },
+    ${routing_json},
+    ${advanced_dns_line}
+    "tuning": {
+        "ebpf_mode": "auto",
+        "udp_mux": ${udp_mux_bool},
+        "geodata_dir": "${ETC_DIR}/geosite",
+        "geo_sources": [
+            {
+                "name": "geosite",
+                "kind": "geosite",
+                "url": "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat",
+                "via": "proxy"
+            },
+            {
+                "name": "geoip",
+                "kind": "geoip",
+                "url": "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat",
+                "via": "proxy"
+            }
+        ]
+    }
+}
+EOF
+}
+
+legacy_write_lite_server_config() {  # 读取调用方局部变量 (动态作用域); 仅旧二进制无 `init` 子命令时回退使用
+    install -m 600 /dev/null "${ETC_DIR}/lite_server.json"
+    cat > "${ETC_DIR}/lite_server.json" <<EOF
+{
+    "listen": "0.0.0.0",
+    "port": ${port},
+    "password": "$(json_escape "$pwd")",
+    "sni": "$(json_escape "$sni")",
+    "auth_ts_tolerance_secs": 60,
+    "log_level": "info"${upstream_line}${pfs_line}
+}
+EOF
+}
+
+legacy_write_lite_client_config() {  # 读取调用方局部变量 (动态作用域); 仅旧二进制无 `init` 子命令时回退使用
+    install -m 600 /dev/null "${ETC_DIR}/lite_client.json"
+    cat > "${ETC_DIR}/lite_client.json" <<EOF
+{
+    "listen": "${listen}",
+    "port": ${lport},
+    "server": "$(json_escape "$server")",
+    "server_port": ${server_port},
+    "password": "$(json_escape "$pwd")",
+    "sni": "$(json_escape "$sni")",
+    "pool_size": 4,
+    "log_level": "info"${auth_json}${pfs_line}
+}
+EOF
 }
 
 json_get() { # file key
@@ -1554,12 +2074,46 @@ stop_other_mode_service() {
     ok "已停用 ${other} (如需切回, 重新运行安装并选择对应形态即可)"
 }
 
+# 优先用二进制内置的 `mirage-rs service install` 注册 (systemd / OpenRC / init.d 统一模板, 安装前配置预检,
+# 启动失败自动输出根因诊断)。以下情形回退到脚本自带的 setup_systemd/openrc/sysv:
+#   - 二进制无 `service` 子命令 (旧版本);
+#   - proxy_local 客户端需要 resolv.conf 守护的 ExecStartPost/ExecStopPost (内置模板不支持)。
+setup_service_via_cli() { # role → 0=已处理, 1=需回退
+    local role=$1 init_arg svc _subcmd _cfgpath
+    [[ -x "$BIN_PATH" ]] && "$BIN_PATH" service --help >/dev/null 2>&1 || return 1
+    [[ "$role" == "client" && "$CLIENT_PROXY_LOCAL" == true ]] && return 1
+    case "$INIT_SYS" in
+        systemd) init_arg=systemd ;;
+        openrc)  init_arg=openrc ;;
+        sysvinit) init_arg=initd ;;
+        *) return 1 ;;
+    esac
+    svc=$(svc_name "$role")
+    _subcmd=$(svc_subcmd "$role")
+    _cfgpath=$(svc_cfg "$role")
+    mkdir -p "$LOG_DIR" "$STATE_DIR"
+    # 配置已在生成阶段校验过, 这里 --skip-check 避免重复报错 (lite 配置格式也不走完整 check)。
+    "$BIN_PATH" service --init "$init_arg" --name "$svc" install \
+        --role "$_subcmd" -c "$_cfgpath" --bin "$BIN_PATH" --workdir "$STATE_DIR" --enable --skip-check \
+        || return 1
+    # restart 兼容首装与升级 (已运行时让新配置生效); 失败会自动检索启动错误并给出排障建议。
+    if "$BIN_PATH" service --init "$init_arg" --name "$svc" restart; then
+        ok "服务已创建并启用: ${svc} (${INIT_SYS})"
+    else
+        warn "服务 ${svc} 已安装但未能启动, 上方为自动诊断; 可用 \`${BIN_PATH} service --name ${svc} errors\` 再次查看。"
+    fi
+    [[ "$INIT_SYS" == systemd ]] && journald_limit_hint
+    [[ "$INIT_SYS" == sysvinit ]] && warn "SysV 无进程守护, 崩溃不会自动重启 (如需守护请用 systemd/OpenRC 系统)。"
+    return 0
+}
+
 setup_service() {
     local role=$1
     stop_other_mode_service "$role"
     local _subcmd _cfgpath
     _subcmd=$(svc_subcmd "$role")
     _cfgpath=$(svc_cfg "$role")
+    setup_service_via_cli "$role" && return 0
     case "$INIT_SYS" in
         systemd)  setup_systemd "$role" ;;
         openrc)   setup_openrc  "$role" ;;
@@ -2734,7 +3288,7 @@ print("\n".join(o.get("tag") for o in d.get("outbounds", []) if o.get("tag")))
 # 轻量模式配置 (平铺格式, 无 inbounds/outbounds/routing)
 # ──────────────────────────────────────────────────────────────────────────────
 config_lite_server() {
-    title "配置 Mirage-rs 服务端 (轻量模式)"
+    phase "配置 Mirage-rs 服务端 (轻量模式)"
     note <<'EOM'
   只做「收隧道 → 全部转发」, 无看板 / DNS / eBPF; 协议与完整版互通。
 EOM
@@ -2771,17 +3325,7 @@ EOM
     mkdir -p "$ETC_DIR"
     # 审计 P1: 先以 600 建空文件再写内容, 消除 "已写入但仍是默认权限" 的竞态窗口
     # (密码/SNI 在文件里, 不能先落盘再 chmod)。
-    install -m 600 /dev/null "${ETC_DIR}/lite_server.json"
-    cat > "${ETC_DIR}/lite_server.json" <<EOF
-{
-    "listen": "0.0.0.0",
-    "port": ${port},
-    "password": "$(json_escape "$pwd")",
-    "sni": "$(json_escape "$sni")",
-    "auth_ts_tolerance_secs": 60,
-    "log_level": "info"${upstream_line}${pfs_line}
-}
-EOF
+    write_lite_server_config "${ETC_DIR}/lite_server.json"
     ok "轻量服务端配置已保存至: ${ETC_DIR}/lite_server.json"
 
     setup_service "server"
@@ -2812,7 +3356,7 @@ local_node_uri() {
 }
 
 config_lite_client() {
-    title "配置 Mirage-rs 客户端 (轻量模式)"
+    phase "配置 Mirage-rs 客户端 (轻量模式)"
     note <<'EOM'
   本机开一个 SOCKS5 入站, 全部流量走隧道; 不分流 / 无 DNS / 无透明网关 / 无看板。
   仅 TCP: QUIC 会自动回落 TCP, 依赖 UDP 的应用不可用 (需要请用完整版)。
@@ -2847,7 +3391,7 @@ EOM
     lport=$(ask_port "本地 SOCKS5 监听端口" "1080" tcp)
 
     # 与完整版同一策略: 非回环监听必须设认证, 否则是开放代理。
-    local auth_json=""
+    local auth_json="" ib_auth_pair=""
     if [[ "$listen" != "127.0.0.1" && "$listen" != "::1" && "$listen" != "localhost" ]]; then
         warn "非本机监听必须设认证, 否则任何人都能借你的隧道出网"
         local u p
@@ -2856,6 +3400,7 @@ EOM
         [[ -z "$p" ]] && { p=$(generate_password); info "已自动生成代理密码: $p"; }
         auth_json=",
     \"auth\": { \"username\": \"$(json_escape "$u")\", \"password\": \"$(json_escape "$p")\" }"
+        ib_auth_pair="${u}:${p}"
         ok "SOCKS5 认证已启用 (RFC 1929)"
     fi
 
@@ -2869,19 +3414,7 @@ EOM
 
     mkdir -p "$ETC_DIR"
     # 审计 P1: 先以 600 建空文件再写内容 (内含认证密码), 消除写后 chmod 的竞态窗口。
-    install -m 600 /dev/null "${ETC_DIR}/lite_client.json"
-    cat > "${ETC_DIR}/lite_client.json" <<EOF
-{
-    "listen": "${listen}",
-    "port": ${lport},
-    "server": "$(json_escape "$server")",
-    "server_port": ${server_port},
-    "password": "$(json_escape "$pwd")",
-    "sni": "$(json_escape "$sni")",
-    "pool_size": 4,
-    "log_level": "info"${auth_json}${pfs_line}
-}
-EOF
+    write_lite_client_config "${ETC_DIR}/lite_client.json"
     ok "轻量客户端配置已保存至: ${ETC_DIR}/lite_client.json"
 
     setup_service "client"
@@ -2941,7 +3474,7 @@ ask_rule_json() { # targets...
 }
 
 config_server() {
-    title "配置 Mirage-rs 服务端"
+    phase "配置 Mirage-rs 服务端"
     
     local port rand_pwd pwd
     port=$(ask_port "监听端口" "443" tcp)
@@ -3054,50 +3587,42 @@ EOM
     local log_str="info"
     case $log_level in 1) log_str="info";; 2) log_str="warn";; 3) log_str="debug";; 4) log_str="error";; esac
 
+    # Class 1 能力协商 (v0.19+): 默认开。tls_padding / AES-256-GCM / 空闲回收对齐全在加密信道内自动协商, 无需再写静态 tls_padding。
+    local cap_neg_bool=true
+    section_box "Class 1 能力协商 (cap_negotiation)" <<'EOM'
+  开启后客户端与服务端在加密信道内单轮协商: TLS 记录填充整形 (抗包长序列识别)、
+  硬件 AES-256-GCM 切换、空闲回收时长对齐; 明文握手一字不改, 指纹不受影响。
+  前提: 所有客户端已升到 >= v0.19.0 (Android/Mac 客户端需已同步内核);
+  旧客户端 (v0.15~v0.18) 收到新版本标记会拒连。客户端未全部升级时选 n, 之后可改 tuning.cap_negotiation。
+EOM
+    if ! ask_yn "开启能力协商? (所有客户端须 >= v0.19.0)" y; then
+        cap_neg_bool=false
+        info "已关闭 cap_negotiation, 保持与 v0.15~v0.18 客户端完全互通。"
+    fi
+
     local server_gui_enabled server_gui_listen server_gui_token server_gui_token_line=""
     local server_gui_out
     server_gui_out=$(ask_gui 9090) || exit 1  # ask_gui 在子 shell 里, 其中 err 的 exit 只退出子 shell
     read server_gui_enabled server_gui_listen server_gui_token <<< "$server_gui_out"
     [[ "$server_gui_token" != "-" && -n "$server_gui_token" ]] && server_gui_token_line=",
-        \"token\": \"${server_gui_token}\""
+        \"token\": \"$(json_escape "$server_gui_token")\""
+
+    # 写入前打印配置摘要, 一眼确认关键参数
+    summary_box "服务端配置摘要" \
+        "监听端口" "${port}/tcp" \
+        "认证密码" "$(mask_secret "$pwd")" \
+        "伪装 SNI" "${sni}" \
+        "前向保密" "$( (( pfs_enabled )) && echo "开启 (PFS)" || echo "关闭" )" \
+        "能力协商" "$( [[ "$cap_neg_bool" == true ]] && echo "开启 (v0.19+)" || echo "关闭 (兼容 v0.15~v0.18)" )" \
+        "默认出站" "${routing_default}" \
+        "Web 看板" "$( [[ "$server_gui_enabled" == true ]] && echo "${server_gui_listen}" || echo "关闭" )" \
+        "配置文件" "${ETC_DIR}/config_server.json"
 
     # 先建空文件并设 600 再写: 配置里有口令 / WG 私钥, 不留"已写入但仍是默认权限"的窗口
-    install -m 600 /dev/null "${ETC_DIR}/config_server.json"
-    cat > "${ETC_DIR}/config_server.json" <<EOF
-{
-    "schema_version": 1,
-    "log_level": "${log_str}",
-    "log_file": "${LOG_DIR}/server.log",
-    "inbounds": [
-        {
-            "type": "mirage_server",
-            "tag": "mirage-in",
-            "listen": "0.0.0.0",
-            "port": ${port},
-            "password": "$(json_escape "$pwd")",
-            "camouflage_host": "$(json_escape "$sni")"${brutal_line}${pfs_line}
-        }
-    ],
-    "outbounds": ${outbound_list},
-    "gui": {
-        "enabled": ${server_gui_enabled},
-        "listen": "${server_gui_listen}"${server_gui_token_line},
-        "stats_persist_path": "/var/lib/mirage-rs/stats_server.json"
-    },
-    "routing": {
-        "default_outbound": "$(json_escape "$routing_default")",
-        "rules": ${routing_rules}
-    },
-    "tuning": {
-        "geodata_dir": "${ETC_DIR}/geosite",
-        "block_private_targets": true
-    }
-}
-EOF
-    # 审计 P1: block_private_targets 默认开 —— 多用户公网服务端防认证客户端借机跳向内网。
-    chmod 600 "${ETC_DIR}/config_server.json"
+    write_server_config "${ETC_DIR}/config_server.json"
     
     ok "服务端配置文件已保存至: ${ETC_DIR}/config_server.json"
+    verify_config_file "${ETC_DIR}/config_server.json"
     setup_service "server"
 
     # ── 节点导出 (供客户端导入) ──
@@ -3210,7 +3735,7 @@ client_import_additional_nodes() {
 }
 
 config_client() {
-    title "配置 Mirage-rs 客户端"
+    phase "配置 Mirage-rs 客户端"
 
     local srv_host srv_port pwd sni pfs_default="n"
 
@@ -3220,8 +3745,8 @@ config_client() {
 
     local source
     source=$(ask_choice "节点参数获取方式" \
-        "粘贴服务端导出的 mirage:// 节点串" \
-        "手动逐项输入")
+        $'粘贴节点串\t导入服务端导出的 mirage:// 链接' \
+        $'手动输入\t逐项填写地址、端口、密码与 SNI')
 
     if [[ "$source" == "1" ]]; then
         while :; do
@@ -3260,7 +3785,7 @@ config_client() {
     # 默认回环: 监听 0.0.0.0 而不鉴权 = 开放代理, 任何能连到的人都能白嫖隧道,
     # 出口 IP 会被滥用/拉黑 (对抗审查部署尤其致命)。要 LAN 共享就必须设凭据。
     inbound_listen=$(ask "本地代理监听地址 (本机 127.0.0.1 / 局域网共享 0.0.0.0)" "127.0.0.1")
-    local inbound_auth_json=""
+    local inbound_auth_json="" ib_auth_pair=""
     if [[ "$inbound_listen" != "127.0.0.1" && "$inbound_listen" != "::1" && "$inbound_listen" != "localhost" ]]; then
         warn "非本机监听: 不设认证就是开放代理, 出口 IP 可能被滥用甚至拉黑"
         if ask_yn "设置账号密码保护这个入站? (强烈建议 y)" y; then
@@ -3270,6 +3795,7 @@ config_client() {
             [[ -z "$ib_pass" ]] && { ib_pass=$(generate_password); info "已自动生成代理密码: $ib_pass"; }
             inbound_auth_json=',
             "auth": { "username": "'"$(json_escape "$ib_user")"'", "password": "'"$(json_escape "$ib_pass")"'" }'
+            ib_auth_pair="${ib_user}:${ib_pass}"
             ok "入站认证已启用 (SOCKS5 走 RFC 1929, HTTP 走 Proxy-Authorization: Basic)"
         else
             # 逃生阀: 明确知情后允许开放代理 (例如纯可信 LAN)。二次确认防手滑。
@@ -3284,6 +3810,7 @@ config_client() {
                 [[ -z "$ib_pass" ]] && { ib_pass=$(generate_password); info "已自动生成代理密码: $ib_pass"; }
                 inbound_auth_json=',
             "auth": { "username": "'"$(json_escape "$ib_user")"'", "password": "'"$(json_escape "$ib_pass")"'" }'
+                ib_auth_pair="${ib_user}:${ib_pass}"
                 ok "入站认证已启用"
             fi
         fi
@@ -3297,8 +3824,8 @@ config_client() {
     local inbounds_json advanced_dns_line=""
     local deploy_mode
     deploy_mode=$(ask_choice "部署模式" \
-        "本地代理 (SOCKS5/HTTP, 应用手动指向本机:${inbound_port})" \
-        "透明网关 (fake-IP + sk_lookup 拦截 LAN 流量, 需内核≥5.9 + eBPF)")
+        $"本地代理\tSOCKS5/HTTP (${inbound_listen}:${inbound_port})" \
+        $'透明网关\tfake-IP + sk_lookup 拦截 LAN (需内核 ≥5.9 + eBPF)')
 
     if [[ "$deploy_mode" == "2" ]]; then
         CLIENT_IS_GATEWAY=true
@@ -3398,10 +3925,10 @@ config_client() {
 
     local routing_preset
     routing_preset=$(ask_choice "客户端路由 (分流) 策略" \
-        "国内直连 / 局域网直连, 其余走代理 (经典中国分流, 推荐)" \
-        "全部流量走代理 (全局代理)" \
-        "自定义分流 (交互选配常用 Geo Tag 去向)" \
-        "不设规则 (含局域网, 全部走代理)")
+        $'国内直连\t国内与局域网直连，其余走代理 (推荐)' \
+        $'全局代理\t仅局域网直连，其余走代理' \
+        $'自定义分流\t逐项选配常用 Geo Tag 去向' \
+        $'无规则\t全部走代理 (含局域网)')
         
     local routing_json=""
     case $routing_preset in
@@ -3493,8 +4020,8 @@ config_client() {
     local log_rotate_line=""
     if ask_yn "自定义日志滚动设置? (默认 10MB/份, 保留 10 份 gzip)" n; then
         local rmb rkeep
-        rmb=$(ask "单文件滚动阈值 (MB)" "10")
-        rkeep=$(ask "保留 gzip 归档份数 (0=滚动即删旧)" "10")
+        rmb=$(ask_uint "单文件滚动阈值 (MB)" "10")
+        rkeep=$(ask_uint "保留 gzip 归档份数 (0=滚动即删旧)" "10")
         log_rotate_line='
     "log_rotate_mb": '"${rmb}"',
     "log_keep_archives": '"${rkeep}"','
@@ -3507,67 +4034,13 @@ config_client() {
     client_gui_out=$(ask_gui 9090) || exit 1  # ask_gui 在子 shell 里, 其中 err 的 exit 只退出子 shell
     read client_gui_enabled client_gui_listen client_gui_token <<< "$client_gui_out"
     [[ "$client_gui_token" != "-" && -n "$client_gui_token" ]] && client_gui_token_line=",
-        \"token\": \"${client_gui_token}\""
+        \"token\": \"$(json_escape "$client_gui_token")\""
 
     # 审计 P1: 先以 600 建空文件再写内容 (内含密码/认证), 消除写后 chmod 的竞态窗口。
-    install -m 600 /dev/null "${ETC_DIR}/config_client.json"
-    cat > "${ETC_DIR}/config_client.json" <<EOF
-{
-    "schema_version": 1,
-    "log_level": "${log_str}",
-    "log_file": "${LOG_DIR}/client.log",${log_rotate_line}${cht_line}
-    "inbounds": [
-        ${inbounds_json}
-    ],
-    "outbounds": [
-        {
-            "type": "mirage",
-            "tag": "proxy",
-            "server": "$(json_escape "$srv_host")",
-            "server_port": ${srv_port},
-            "password": "$(json_escape "$pwd")",
-            "camouflage_host": "$(json_escape "$sni")",
-            "pool_size": ${pool_size}${pfs_line}
-        },
-        {
-            "type": "direct",
-            "tag": "direct"
-        },
-        {
-            "type": "block",
-            "tag": "block"
-        }
-    ],
-    "gui": {
-        "enabled": ${client_gui_enabled},
-        "listen": "${client_gui_listen}"${client_gui_token_line},
-        "stats_persist_path": "/var/lib/mirage-rs/stats_client.json"
-    },
-    ${routing_json},
-    ${advanced_dns_line}
-    "tuning": {
-        "ebpf_mode": "auto",
-        "udp_mux": ${udp_mux_bool},
-        "geodata_dir": "${ETC_DIR}/geosite",
-        "geo_sources": [
-            {
-                "name": "geosite",
-                "kind": "geosite",
-                "url": "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat",
-                "via": "proxy"
-            },
-            {
-                "name": "geoip",
-                "kind": "geoip",
-                "url": "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat",
-                "via": "proxy"
-            }
-        ]
-    }
-}
-EOF
+    write_client_config "${ETC_DIR}/config_client.json"
 
     ok "客户端配置文件已保存至: ${ETC_DIR}/config_client.json"
+    verify_config_file "${ETC_DIR}/config_client.json"
 
     # 多节点导入与出站组 (由 mirage-rs import 交互建组)
     client_import_additional_nodes "${ETC_DIR}/config_client.json"
@@ -3583,10 +4056,12 @@ EOF
         gui_url="http://${gui_host}:${gui_port}"
         [[ -n "$client_gui_token" && "$client_gui_token" != "-" ]] && gui_url="${gui_url}/?token=${client_gui_token}"
     fi
-    section "客户端信息"
-    echo -e "  代理入站:   $(_c 36 "${inbound_listen}:${inbound_port}") (mixed: SOCKS5/HTTP)" >&2
-    echo -e "  Web 看板:   $(_c 36 "${gui_url}") (Mirage Console)" >&2
-    echo -e "  配置文件:   $(_c 36 "${ETC_DIR}/config_client.json")" >&2
+    summary_box "客户端信息" \
+        "远端节点" "${srv_host}:${srv_port} (SNI ${sni})" \
+        "部署模式" "$( [[ "$CLIENT_IS_GATEWAY" == true ]] && echo "透明网关" || echo "本地代理" )" \
+        "代理入站" "${inbound_listen}:${inbound_port} (SOCKS5/HTTP)" \
+        "Web 看板" "${gui_url}" \
+        "配置文件" "${ETC_DIR}/config_client.json"
     if [[ "$client_gui_enabled" == "true" ]]; then
         echo "  $(_c 2 "按设备限速 / 用户策略可在 Web 看板 Admin 区管理, 无需改配置文件。")" >&2
     fi
@@ -4087,30 +4562,60 @@ edit_config_interactive() {
     "$BIN_PATH" config -c "$target_cfg"
 }
 
+# ── 启动预检面板 (环境一眼看清) ──
+preflight_panel() {
+    local arch kern mem_kib=0 mem_mib=0 mem_str ver_str
+    arch=$(uname -m 2>/dev/null || echo unknown)
+    kern=$(uname -r 2>/dev/null | cut -d- -f1 || echo unknown)
+    mem_kib=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
+    mem_mib=$(( ${mem_kib:-0} / 1024 ))
+    if (( mem_mib > 0 && mem_mib <= 256 )); then
+        mem_str="${mem_mib} MiB (小内存, 自动启用 low_memory + low_end)"
+    elif (( mem_mib > 0 )); then
+        mem_str="${mem_mib} MiB"
+    else
+        mem_str="未知"
+    fi
+    if ver_str=$(local_version 2>/dev/null); then
+        ver_str="v${ver_str} (${BIN_PATH})"
+    else
+        ver_str="未安装"
+    fi
+
+    printf "\n  %s\n  %s\n\n" \
+        "$(_c '1;35' "$(_glyph mark) Mirage-rs 安装向导")" \
+        "$(_c 2 "抗识别代理 · 零依赖配置构建与跨 init 服务管理")" >&2
+    kv info "系统" "${arch} · Linux ${kern}"
+    kv "$( (( mem_mib > 0 && mem_mib <= 256 )) && echo warn || echo info )" "内存" "$mem_str"
+    kv "$( [[ "$INIT_SYS" == none ]] && echo warn || echo ok )" "Init" "$INIT_SYS"
+    kv "$( [[ "$ver_str" == "未安装" ]] && echo info || echo ok )" "本机" "$ver_str"
+    echo >&2
+}
+
 main() {
-    title "Mirage-rs 安装向导"
+    trap _ui_cleanup EXIT
     if [[ $EUID -ne 0 ]]; then
         err "需要 Root 权限。请使用 sudo bash install.sh 运行。"
     fi
 
-    # 探测 init 系统 (systemd / openrc / none), 供服务注册 + 提示分派.
+    # 探测 init 系统 (systemd / openrc / sysvinit / none), 供预检面板 + 服务注册分派.
     INIT_SYS=$(detect_init)
-    [[ "$INIT_SYS" == systemd ]] || info "检测到 init 系统: ${INIT_SYS}"
+    preflight_panel
     if [ "$INIT_SYS" = none ]; then
         warn "未检测到 systemd / OpenRC / SysV init, 服务将不会自动注册 (可手动前台运行)。"
     fi
 
     local mode
     mode=$(ask_choice "请选择操作" \
-        "部署服务端" \
-        "部署客户端" \
-        "部署服务端 + 客户端 (同机)" \
-        "更新到最新版" \
-        "查看服务端节点信息 (导入串 / 二维码)" \
-        "卸载" \
-        "家庭 WireGuard 服务端 (干净设备接入)" \
-        "修改现有配置" \
-        "管理服务端出口与路由")
+        $'部署服务端\t配置并启动 Mirage 服务端' \
+        $'部署客户端\t本地代理或透明网关' \
+        $'部署服务端 + 客户端\t同机同时部署双端' \
+        $'更新二进制\t升级到最新或指定版本' \
+        $'查看服务端节点信息\t导入串与二维码' \
+        $'卸载\t停止服务并清理安装文件' \
+        $'家庭 WireGuard 服务端\t干净设备接入透明网关' \
+        $'修改现有配置\t交互编辑完整版配置' \
+        $'管理服务端出口与路由\t出站、默认出口与分流规则')
 
     case "$mode" in
         4) update_binary; return ;;
@@ -4122,17 +4627,15 @@ main() {
     esac
 
     # 部署路径 (1/2/3): 先选形态 —— 完整版还是轻量版
-    section_box "部署形态" <<'EOM'
-  完整版: 分流 + fake-IP DNS + 透明网关 (可选) + Web 看板 + UDP, 配置项较多。
-  轻量版: 本机 SOCKS5 全部走隧道, 仅 TCP, 填三五项即可用。
-  两者协议互通。
-EOM
     local form
-    form=$(ask_choice "选择部署形态" "完整版" "轻量版")
+    form=$(ask_choice "选择部署形态" \
+        $'完整版\t分流 · fake-IP DNS · 透明网关 · Web 看板 · UDP' \
+        $'轻量版\t纯 SOCKS5 全部转发 · 仅 TCP · 填几项即用')
     [[ "$form" == "2" ]] && LITE_MODE=true
-    if [[ "$LITE_MODE" == true ]]; then
-        ok "已选择轻量版: SOCKS5 全部转发, 仅 TCP"
-    fi
+
+    PHASE_N=0
+    PHASE_TOTAL=$( [[ "$mode" == "3" ]] && echo 4 || echo 3 )
+    phase "准备环境与二进制"
 
     # 选择安装版本 (留空 = latest)
     select_version
@@ -4164,23 +4667,22 @@ EOM
             ;;
     esac
 
-    title "安装完成"
-    local roles=()
+    phase "安装完成"
+    local roles=() rows=("配置目录" "${ETC_DIR}" "数据目录" "${STATE_DIR}")
     case $mode in
         1) roles=(server) ;;
         2) roles=(client) ;;
         3) roles=(server client) ;;
     esac
-    echo "  配置目录: $(_c 36 "${ETC_DIR}")" >&2
-    echo "  数据目录: $(_c 36 "${STATE_DIR}")" >&2
     local r label
     for r in "${roles[@]}"; do
         label="服务端"; [[ "$r" == client ]] && label="客户端"
-        echo "  ${label}启动: $(_c 36 "$(svc_start_hint "$r")")" >&2
-        echo "  ${label}日志: $(_c 36 "$(svc_log_hint "$r")")" >&2
+        rows+=("${label}启动" "$(svc_start_hint "$r")" "${label}日志" "$(svc_log_hint "$r")")
     done
+    rows+=("服务管理" "${BIN_PATH} service status / errors / logs")
+    summary_box "部署摘要" "${rows[@]}"
     echo >&2
-    echo "  感谢使用 Mirage-rs, 极致性能尽在掌握。" >&2
+    echo "  $(_c 2 "感谢使用 Mirage-rs。")" >&2
 }
 
 # source-guard: 直接执行 (`bash install.sh`) 时跑 main; 被 `source` 时不自动跑,

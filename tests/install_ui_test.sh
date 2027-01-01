@@ -16,7 +16,7 @@ has_()  { if [[ "$2" == *"$3"* ]]; then ok_ "$1"; else bad_ "$1" "*$3*" "$2"; fi
 no_()   { if [[ "$2" != *"$3"* ]]; then ok_ "$1"; else bad_ "$1" "NOT *$3*" "$2"; fi; }
 # 在 pty 下 (即 -t 2 为真) 取 _init_color 算出的 USE_COLOR, 使 NO_COLOR 成为唯一变量。
 # 非 tty 环境下 USE_COLOR 恒 0, NO_COLOR 分支测不出真伪, 故必须借 pty 隔离。
-pty_color() { script -qec "bash -c 'source \"$INSTALL_SH\"; printf %s \"\$USE_COLOR\"'" /dev/null 2>/dev/null | tr -d '\r\n'; }
+pty_color() { TERM="${1:-xterm-256color}" script -qec "bash -c 'source \"$INSTALL_SH\"; printf %s \"\$USE_COLOR\"'" /dev/null 2>/dev/null | tr -d '\r\n'; }
 
 # ── B3: source-guard (先验, 因为其余测试都靠 source 安全性) ──────────────
 # 安全: 绝不 source 会跑真 main 的东西。用中和 main 的临时副本证明 guard 效果 + 控制可红。
@@ -69,45 +69,64 @@ section_b1() {
     # B1.3 NO_COLOR 存在即关 (pty 下 -t 2 为真, 隔离出 NO_COLOR 是唯一决定因素)
     eq_ "B1.3  pty + NO_COLOR=1 → 0"      "$(NO_COLOR=1  pty_color)" "0"
     eq_ "B1.3b pty + NO_COLOR='' → 0"     "$(NO_COLOR="" pty_color)" "0"
-    # B1.6 pty + 未设 NO_COLOR → 1 (开色正路的正向检测)
+    # B1.6 pty + 未设 NO_COLOR → 1 (开色正路的正向检测); B1.7 TERM=dumb → 0
     eq_ "B1.6  pty + 未设 NO_COLOR → 1"   "$(unset NO_COLOR; pty_color)" "1"
+    eq_ "B1.7  pty + TERM=dumb → 0"       "$(unset NO_COLOR; pty_color dumb)" "0"
     # B1.4 stderr 非 tty → 关 (fd2 指到 /dev/null 即非 tty; 本测试进程本身即非 tty)
     if ( unset NO_COLOR; _init_color 2>/dev/null; [[ "${USE_COLOR:-x}" == 0 ]] ); then ok_ "B1.4  stderr 非 tty → USE_COLOR=0"; else bad_ "B1.4  stderr 非 tty → USE_COLOR=0" 0 "?"; fi
-    # B1.5 配色值不变
-    eq_ "B1.5a info=36"  "$(USE_COLOR=1 info X 2>&1)"  "${ESC}[36m[*]${ESC}[0m X"
-    eq_ "B1.5b ok=32"    "$(USE_COLOR=1 ok X 2>&1)"    "${ESC}[32m[✓]${ESC}[0m X"
-    eq_ "B1.5c warn=33"  "$(USE_COLOR=1 warn X 2>&1)"  "${ESC}[33m[!]${ESC}[0m X"
-    has_ "B1.5d title=1;35" "$(USE_COLOR=1 title T 2>&1)" "${ESC}[1;35m"
+    # B1.5 配色值不变 (UTF-8 字形)
+    eq_ "B1.5a info=36"  "$(LC_ALL=C.UTF-8 USE_COLOR=1 info X 2>&1)"  "  ${ESC}[36m›${ESC}[0m X"
+    eq_ "B1.5b ok=32"    "$(LC_ALL=C.UTF-8 USE_COLOR=1 ok X 2>&1)"    "  ${ESC}[32m✓${ESC}[0m X"
+    eq_ "B1.5c warn=33"  "$(LC_ALL=C.UTF-8 USE_COLOR=1 warn X 2>&1)"  "  ${ESC}[33m!${ESC}[0m X"
+    has_ "B1.5d title=1;35" "$(LC_ALL=C.UTF-8 USE_COLOR=1 title T 2>&1)" "${ESC}[1;35m"
 }
 
 # ── B2: ask_choice 默认项标记 (渲染与 IO 分离; 测纯渲染函数) ─────────────
 section_b2() {
-    echo "[B2] _render_choice 默认标记"
+    echo "[B2] _render_choice 默认标记与说明"
     local out; out=$(USE_COLOR=0 _render_choice "选操作" A B C 2>&1)
     has_ "B2.1  第 1 项标 (默认)"     "$out" "1) A (默认)"
     no_  "B2.2  第 2 项不带 (默认)"   "$(printf '%s\n' "$out" | grep '2)')" "(默认)"
     has_ "B2.3a 选项 3 正常渲染"      "$out" "3) C"
+    local tab_out; tab_out=$(USE_COLOR=0 _render_choice "选形态" $'完整版\t含分流与看板' $'轻量版\t纯转发' 2>&1)
+    has_ "B2.4  TAB 说明渲染"         "$tab_out" "1) 完整版 - 含分流与看板 (默认)"
 }
 
-# ── B4: info/ok/warn/err/title 格式契约 (回归护甲, USE_COLOR=0 看结构) ───
+# ── B4: UI v2 格式契约与组件 (回归护甲, USE_COLOR=0 看结构) ─────────────
 section_b4() {
-    echo "[B4] tag 格式契约"
-    eq_ "B4.1a info → [*]"  "$(USE_COLOR=0 info hi 2>&1)"  "[*] hi"
-    eq_ "B4.1b ok → [✓]"    "$(USE_COLOR=0 ok hi 2>&1)"    "[✓] hi"
-    eq_ "B4.1c warn → [!]"  "$(USE_COLOR=0 warn hi 2>&1)"  "[!] hi"
+    echo "[B4] UI v2 格式契约"
+    eq_ "B4.1a info → › (UTF-8)"  "$(LC_ALL=C.UTF-8 USE_COLOR=0 info hi 2>&1)"  "  › hi"
+    eq_ "B4.1b ok → ✓ (UTF-8)"    "$(LC_ALL=C.UTF-8 USE_COLOR=0 ok hi 2>&1)"    "  ✓ hi"
+    eq_ "B4.1c warn → !"          "$(LC_ALL=C.UTF-8 USE_COLOR=0 warn hi 2>&1)"  "  ! hi"
+    eq_ "B4.1d ASCII 降级 info"   "$(LC_ALL=C LANG=C TERM_PROGRAM='' UI_CHARMAP_UTF8=0 USE_COLOR=0 info hi 2>&1)" "  > hi"
+    eq_ "B4.1e ASCII 降级 ok"     "$(LC_ALL=C LANG=C TERM_PROGRAM='' UI_CHARMAP_UTF8=0 USE_COLOR=0 ok hi 2>&1)"   "  + hi"
     local ec; (USE_COLOR=0 err boom 2>/dev/null); ec=$?
     eq_ "B4.2  err 退出码=1"  "$ec" "1"
-    eq_ "B4.2b err → [✗]"    "$(USE_COLOR=0 bash -c "source '$INSTALL_SH'; err boom" 2>&1 || true)" "[✗] boom"
-    local t; t=$(USE_COLOR=0 title T 2>&1)
-    local nlines; nlines=$(printf '%s\n' "$t" | grep -c '═') || true
-    eq_ "B4.3  title 有 2 条 ═ 分隔线" "$nlines" "2"
-    has_ "B4.3b title 含标题文字" "$t" "T"
+    eq_ "B4.2b err → ✗"       "$(LC_ALL=C.UTF-8 USE_COLOR=0 bash -c "source '$INSTALL_SH'; err boom" 2>&1 || true)" "  ✗ boom"
+    local t; t=$(LC_ALL=C.UTF-8 USE_COLOR=0 title T 2>&1)
+    has_ "B4.3a title 含 ◆ 标记与标题" "$t" "◆ T"
+    has_ "B4.3b title 含 ─ 分隔线"     "$t" "────"
     no_  "B4.3c USE_COLOR=0 时 title 无转义码" "$t" "${ESC}["
-    local sec; sec=$(USE_COLOR=0 section S 2>&1)
-    has_ "B4.4  section 单行 ── 标题" "$sec" "── S ──"
+    local sec; sec=$(LC_ALL=C.UTF-8 USE_COLOR=0 section S 2>&1)
+    has_ "B4.4  section 含 ◇ 标题" "$sec" "◇ S"
     no_  "B4.4b USE_COLOR=0 时 section 无转义码" "$sec" "${ESC}["
     eq_  "B4.5  note 原样逐行输出" "$(printf '  a\n  b\n' | USE_COLOR=0 note 2>&1)" "$(printf '  a\n  b')"
     has_ "B4.5b USE_COLOR=1 时 note 为暗色" "$(echo x | USE_COLOR=1 note 2>&1)" "${ESC}[2m"
+
+    # UI v2 新增组件: phase / kv / summary_box / mask_secret / run_step
+    local ph; ph=$(LC_ALL=C.UTF-8 USE_COLOR=0 bash -c "source '$INSTALL_SH'; PHASE_TOTAL=3; phase 第一步; phase 第二步" 2>&1)
+    has_ "B4.6a phase 步骤编号 [1/3]" "$ph" "[1/3] 第一步"
+    has_ "B4.6b phase 递增 [2/3]"     "$ph" "[2/3] 第二步"
+    local sb; sb=$(LC_ALL=C.UTF-8 USE_COLOR=0 summary_box "测试摘要" "端口" "443" "协议" "v0.19" 2>&1)
+    has_ "B4.7a summary_box 含标题" "$sb" "┌ 测试摘要"
+    has_ "B4.7b summary_box 含键值" "$sb" "│ 端口"
+    has_ "B4.7c summary_box 含底线" "$sb" "└────"
+    eq_  "B4.8a mask_secret 长串脱敏" "$(mask_secret "abcdefgh1234")" "ab****34"
+    eq_  "B4.8b mask_secret 短串全遮" "$(mask_secret "1234567")"      "****"
+    local kv_out; kv_out=$(LC_ALL=C.UTF-8 USE_COLOR=0 kv ok "Init" "systemd" 2>&1)
+    has_ "B4.9  kv 状态行渲染" "$kv_out" "✓ Init"
+    local rs_out; rs_out=$(LC_ALL=C.UTF-8 USE_COLOR=0 run_step "测试步骤" true 2>&1)
+    has_ "B4.10 run_step 非交互回退" "$rs_out" "测试步骤..."
 }
 
 # ── B5: 服务端上游出口改写 (apply_server_upstream / server_upstream_summary) ──
@@ -397,6 +416,94 @@ section_b8() {
     rm -rf "$d"
 }
 
+# ── B9: 配置构建层 (mirage-rs init 接入 + legacy 回退) ──────────────────────────────────────────────────
+section_b9() {
+    echo "[B9] 配置构建层"
+    local d; d=$(mktemp -d)
+
+    # B9.1/2 模块探测: 缺失 / 不支持 init 的二进制 → 不可用; 支持 init --help → 可用
+    ( BIN_PATH="$d/none"; INIT_SUPPORTED=""; mirage_init_supported ) && bad_ "B9.1  二进制不存在 → init 不可用" no yes || ok_ "B9.1  二进制不存在 → init 不可用"
+    printf '#!/bin/sh\nexit 1\n' > "$d/old"; chmod +x "$d/old"
+    ( BIN_PATH="$d/old"; INIT_SUPPORTED=""; mirage_init_supported ) && bad_ "B9.2a 旧二进制 (init --help 失败) → 不可用" no yes || ok_ "B9.2a 旧二进制 (init --help 失败) → 不可用"
+    printf '#!/bin/sh\nexit 0\n' > "$d/new"; chmod +x "$d/new"
+    if ( BIN_PATH="$d/new"; INIT_SUPPORTED=""; mirage_init_supported ); then ok_ "B9.2b 新二进制 (init --help 成功) → 可用"; else bad_ "B9.2b 新二进制 → 可用" yes no; fi
+
+    # B9.3 legacy 回退: 旧二进制时仍能产出合法 JSON 配置, 且权限 600
+    (
+        BIN_PATH="$d/old"; INIT_SUPPORTED=""; ETC_DIR="$d/etc-legacy"; LOG_DIR="$d/log"; mkdir -p "$ETC_DIR"
+        port=443; pwd='p"w\d'; sni=www.example.com; brutal_line=""; pfs_line=""
+        outbound_list='[{"type":"direct","tag":"direct"}]'; routing_default=direct; routing_rules='[]'
+        server_gui_enabled=false; server_gui_listen=127.0.0.1:9090; server_gui_token_line=""; log_str=info
+        write_server_config "$ETC_DIR/config_server.json" 2>/dev/null
+    )
+    if command -v python3 >/dev/null 2>&1; then
+        eq_ "B9.3  legacy 回退产出合法 JSON 且口令往返" \
+            "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["inbounds"][0]["password"])' "$d/etc-legacy/config_server.json" 2>&1)" 'p"w\d'
+    fi
+    eq_ "B9.3b legacy 回退配置权限 600" "$(stat -c %a "$d/etc-legacy/config_server.json" 2>/dev/null)" "600"
+
+    # B9.4+ 需要真实二进制 (环境变量 MIRAGE_TEST_BIN 或 target/{debug,release}/mirage); 找不到则跳过
+    local real="${MIRAGE_TEST_BIN:-}"
+    [[ -z "$real" && -x "$SCRIPT_DIR/target/release/mirage" ]] && real="$SCRIPT_DIR/target/release/mirage"
+    [[ -z "$real" && -x "$SCRIPT_DIR/target/debug/mirage" ]] && real="$SCRIPT_DIR/target/debug/mirage"
+    if [[ -z "$real" ]] || ! "$real" init --help >/dev/null 2>&1; then
+        echo "  SKIP B9.4+ (未找到带 init 子命令的 mirage 二进制; 可设 MIRAGE_TEST_BIN)"
+        rm -rf "$d"; return
+    fi
+    local etc="$d/etc"; mkdir -p "$etc"
+
+    # B9.4 server: 特殊字符口令安全往返 + cap_negotiation 默认开 + 0600 + 通过 check
+    (
+        BIN_PATH="$real"; INIT_SUPPORTED=""; ETC_DIR="$etc"; STATE_DIR="$d/var"; LOG_DIR="$d/log"
+        port=8443; pwd='Zx9"q\$(id)`w-0123456789abcdef'; sni=www.example.com; brutal_rate_mbps=0; pfs_enabled=1
+        cap_neg_bool=true; log_str=warn; server_gui_enabled=false; server_gui_listen=127.0.0.1:9090; server_gui_token=-
+        routing_default=direct; routing_rules='[]'; up_objs=""
+        write_server_config "$etc/config_server.json" 2>/dev/null
+    )
+    local sj="$etc/config_server.json"
+    eq_ "B9.4a server 配置权限 600" "$(stat -c %a "$sj" 2>/dev/null)" "600"
+    has_ "B9.4b server 默认开启 cap_negotiation" "$(cat "$sj" 2>/dev/null)" '"cap_negotiation": true'
+    no_  "B9.4c server 不写静态 tls_padding (由能力协商动态开启)" "$(cat "$sj" 2>/dev/null)" '"tls_padding"'
+    has_ "B9.4d server 开启 PFS" "$(cat "$sj" 2>/dev/null)" '"pfs": true'
+    if command -v python3 >/dev/null 2>&1; then
+        eq_ "B9.4e server 特殊字符口令完整往返" \
+            "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["inbounds"][0]["password"])' "$sj" 2>&1)" 'Zx9"q\$(id)`w-0123456789abcdef'
+    fi
+    eq_ "B9.4f server 配置通过 mirage check" "$("$real" check -c "$sj" >/dev/null 2>&1; echo $?)" "0"
+
+    # B9.5 server 关闭 cap_negotiation → 不写该字段 (与 v0.15~v0.18 客户端互通)
+    (
+        BIN_PATH="$real"; INIT_SUPPORTED=""; ETC_DIR="$etc"; STATE_DIR="$d/var"; LOG_DIR="$d/log"
+        port=8443; pwd='plain-password-0123456789abcdef'; sni=www.example.com; brutal_rate_mbps=0; pfs_enabled=0
+        cap_neg_bool=false; log_str=info; server_gui_enabled=true; server_gui_listen=0.0.0.0:9090; server_gui_token=tok0123456789abcdef
+        routing_default=direct; routing_rules='[]'; up_objs=""
+        write_server_config "$etc/config_server2.json" 2>/dev/null
+    )
+    no_  "B9.5a cap_negotiation=false → 不写该字段" "$(cat "$etc/config_server2.json" 2>/dev/null)" 'cap_negotiation'
+    has_ "B9.5b GUI token 写入" "$(cat "$etc/config_server2.json" 2>/dev/null)" '"token": "tok0123456789abcdef"'
+
+    # B9.6 client (本地代理 + cn 分流 + 入站认证)
+    (
+        BIN_PATH="$real"; INIT_SUPPORTED=""; ETC_DIR="$etc"; STATE_DIR="$d/var"; LOG_DIR="$d/log"
+        srv_host=203.0.113.10; srv_port=443; pwd='client-password-0123456789abcdef'; sni=www.example.com
+        log_str=info; pool_size=50; inbound_listen=0.0.0.0; inbound_port=1080; ib_user=mirage; ib_auth_pair='mirage:pa:ss'
+        client_gui_listen=127.0.0.1:9090; client_gui_enabled=false; client_gui_token=-; udp_mux_bool=true
+        pfs_line=""; cht_line=""; routing_preset=1; CLIENT_IS_GATEWAY=false
+        write_client_config "$etc/config_client.json" 2>/dev/null
+    )
+    local cj="$etc/config_client.json"
+    eq_ "B9.6a client 配置通过 mirage check" "$("$real" check -c "$cj" >/dev/null 2>&1; echo $?)" "0"
+    has_ "B9.6b client 入站认证写入 (口令含冒号不被截断)" "$(cat "$cj" 2>/dev/null)" '"password": "pa:ss"'
+    has_ "B9.6c client UDP mux 开启" "$(cat "$cj" 2>/dev/null)" '"udp_mux": true'
+
+    # B9.7 client 用户名含 ':' → 拒绝 (避免 user:pass 拆分歧义)
+    local rc
+    rc=$( ( BIN_PATH="$real"; INIT_SUPPORTED=""; ib_user='a:b'; write_client_config "$etc/x.json" >/dev/null 2>&1 ); echo $? )
+    eq_ "B9.7  代理用户名含 ':' 被拒绝" "$([[ "$rc" != 0 ]] && echo rejected || echo accepted)" "rejected"
+
+    rm -rf "$d"
+}
+
 echo "== install.sh UI 护甲 =="
 section_b3
 load_install
@@ -407,6 +514,7 @@ section_b5
 section_b6
 section_b7
 section_b8
+section_b9
 echo "----"
 printf 'PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

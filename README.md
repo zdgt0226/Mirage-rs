@@ -341,6 +341,11 @@ mirage-rs service restart -n mirage-rs-server                 # 重启 / stop / 
 mirage-rs service logs   -n mirage-rs-server -l 100 -f        # 查看/持续跟踪日志 (journalctl 或日志文件)
 mirage-rs service errors -n mirage-rs-server                  # 检索启动失败原因 + 内联配置预检 + 根因排障建议
 mirage-rs service install --role server -c /etc/mirage-rs/config_server.json --enable --start
+
+# 生成并校验初始配置 (serde 构建, 口令经环境变量传入不进 argv, check 闸门后 0600 原子写盘; install.sh 内部即调用它)
+MIRAGE_INIT_PASSWORD='你的口令' mirage-rs init --role server --camouflage-host www.apple.com --pfs -o config_server.json
+MIRAGE_INIT_PASSWORD='你的口令' mirage-rs init --role client --server 203.0.113.10 --server-port 443 \
+    --camouflage-host www.apple.com --pfs --routing cn -o config_client.json   # --routing cn|global|none|custom
 ```
 
 > **默认出站与出站组**:
